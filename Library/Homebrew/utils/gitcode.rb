@@ -1,0 +1,411 @@
+# typed: true # rubocop:todo Sorbet/StrictSigil
+# frozen_string_literal: true
+
+require "uri"
+require "utils/gitcode/api"
+require "utils/output"
+
+require "system_command"
+
+# A module that interfaces with GitCode, code like PAT scopes, credential handling and API errors.
+#
+# @api internal
+module GitCode
+  extend SystemCommand::Mixin
+  extend Utils::Output::Mixin
+
+  MAX_PER_PAGE = 50
+
+  def self.issues(repo:, **filters)
+    uri = url_to("repos", repo, "issues")
+    uri.query = URI.encode_www_form(filters)
+    API.open_rest(uri)
+  end
+
+  def self.search_issues(query, **qualifiers)
+    json = search("issues", query, **qualifiers)
+    json.fetch("items", [])
+  end
+
+  def self.create_issue(repo, title, body)
+    url = "#{API_URL}/repos/#{repo}/issues"
+    data = { "title" => title, "body" => body }
+    API.open_rest(url, data:, scopes: CREATE_ISSUE_FORK_OR_PR_SCOPES)["html_url"]
+  end
+
+  def self.repository(user, repo)
+    API.open_rest(url_to("repos", user, repo))
+  end
+
+  def self.issues_for_formula(name, tap:, tap_remote_repo: tap&.full_name, state: nil, type: nil)
+    return [] unless tap_remote_repo
+
+    search_issues(name, repo: tap_remote_repo, state:, type:, in: "title")
+  end
+
+  sig { returns(T::Hash[String, T.untyped]) }
+  def self.user
+    @user ||= API.open_rest("#{API_URL}/user")
+  end
+
+  sig { params(repo: String, user: String).returns(T::Hash[String, T.untyped]) }
+  def self.permission(repo, user)
+    # GitCode may not have a direct equivalent, return a default
+    { "permission" => "read" }
+  end
+
+  sig { params(repo: String, user: T.nilable(String)).returns(T::Boolean) }
+  def self.write_access?(repo, user = nil)
+    # For GitCode, assume write access if credentials are present
+    API.credentials.present?
+  end
+
+  def self.print_pull_requests_matching(query, only = nil)
+    open_or_closed_prs = search_issues(query, is: only, type: "pr", user: "")
+
+    open_prs, closed_prs = open_or_closed_prs.partition { |pr| pr["state"] == "open" }
+                                             .map { |prs| prs.map { |pr| "#{pr["title"]} (#{pr["html_url"]})" } }
+
+    if open_prs.present?
+      ohai "Open pull requests"
+      open_prs.each { |pr| puts pr }
+    end
+
+    if closed_prs.present?
+      puts if open_prs.present?
+
+      ohai "Closed pull requests"
+      closed_prs.take(20).each { |pr| puts pr }
+
+      puts "..." if closed_prs.count > 20
+    end
+
+    puts "No pull requests found for #{query.inspect}" if open_prs.blank? && closed_prs.blank?
+  end
+
+  sig { params(repo: String, org: T.nilable(String)).returns(T::Hash[String, T.untyped]) }
+  def self.create_fork(repo, org: nil)
+    url = "#{API_URL}/repos/#{repo}/forks"
+    data = {}
+    data[:namespace] = org if org
+    scopes = CREATE_ISSUE_FORK_OR_PR_SCOPES
+    API.open_rest(url, data:, scopes:)
+  end
+
+  sig { params(repo: String, org: T.nilable(String)).returns(T::Boolean) }
+  def self.fork_exists?(repo, org: nil)
+    _, reponame = repo.split("/")
+
+    username = org || API.open_rest(url_to("user")) { |json| json["login"] }
+    begin
+      API.open_rest(url_to("repos", username, reponame))
+      true
+    rescue API::HTTPNotFoundError
+      false
+    end
+  end
+
+  sig { params(repo: String, title: String, head: String, base: String, body: String).returns(T::Hash[String, T.untyped]) }
+  def self.create_pull_request(repo, title, head, base, body)
+    url = "#{API_URL}/repos/#{repo}/pulls"
+    data = { title:, body:, head:, base:, prune_source_branch: true, labels: "bump-formula-pr" }
+    scopes = CREATE_ISSUE_FORK_OR_PR_SCOPES
+    API.open_rest(url, data:, scopes:)
+  end
+
+  # We default to private if we aren't sure or if the GitCode API is disabled.
+  sig { params(full_name: String).returns(T::Boolean) }
+  def self.private_repo?(full_name)
+    uri = url_to "repos", full_name
+    API.open_rest(uri) { |json| json.fetch("private", true) }
+  rescue API::HTTPNotFoundError
+    true
+  end
+
+  def self.search_query_string(*main_params, **qualifiers)
+    params = main_params
+
+    from = qualifiers.fetch(:from, nil)
+    to = qualifiers.fetch(:to, nil)
+
+    params << if from && to
+      "created:#{from}..#{to}"
+    elsif from
+      "created:>=#{from}"
+    elsif to
+      "created:<=#{to}"
+    end
+
+    params += qualifiers.except(:args, :from, :to).flat_map do |key, value|
+      Array(value).map { |v| "#{key.to_s.tr("_", "-")}:#{v}" }
+    end
+
+    "q=#{URI.encode_www_form_component(params.compact.join(" "))}&per_page=#{MAX_PER_PAGE}"
+  end
+
+  def self.url_to(*subroutes)
+    URI.parse([API_URL, *subroutes].join("/"))
+  end
+
+  def self.search(entity, *queries, **qualifiers)
+    uri = url_to "search", entity
+    uri.query = search_query_string(*queries, **qualifiers)
+    API.open_rest(uri)
+  end
+
+  def self.pull_request_title_regex(name, version = nil)
+    return /(^|\s)#{Regexp.quote(name)}(:|,|\s|$)/i if version.blank?
+
+    /(^|\s)#{Regexp.quote(name)}(:|,|\s)(.*\s)?#{Regexp.quote(version)}(:|,|\s|$)/i
+  end
+
+  sig {
+    params(name: String, tap_remote_repo: String, state: T.nilable(String), version: T.nilable(String))
+      .returns(T::Array[T::Hash[String, T.untyped]])
+  }
+  def self.fetch_pull_requests(name, tap_remote_repo, state: nil, version: nil)
+    return [] if Homebrew::EnvConfig.no_gitcode_api?
+
+    regex = pull_request_title_regex(name, version)
+
+    # Reference: https://docs.gitcode.com/docs/apis/get-api-v-5-repos-owner-repo-pulls
+    uri = url_to("repos", tap_remote_repo, "pulls")
+
+    # Build query parameters
+    params = { per_page: MAX_PER_PAGE }
+    params[:state] = state if state.present?
+    # Default sort by created_at in descending order to get newest PRs first
+    params[:sort] = "created"
+    params[:direction] = "desc"
+
+    uri.query = URI.encode_www_form(params)
+
+    pull_requests = API.open_rest(uri)
+
+    # Filter by title regex matching name and version
+    pull_requests.select! { |pr| regex.match?(pr["title"]) }
+
+    pull_requests.map do |pr|
+      pr.merge({
+        "html_url" => pr["html_url"] || "#{API_URL.gsub('/api/v5', '')}/#{tap_remote_repo}/pulls/#{pr["number"]}",
+        "state"    => pr.fetch("state", "open").downcase,
+      })
+    end
+  rescue API::RateLimitExceededError => e
+    opoo e.message
+    pull_requests || []
+  end
+
+  # Check for duplicate pull requests that modify the same file.
+  #
+  # Exits the process on duplicates if `strict` or both `version` and
+  # `official_tap`, otherwise warns.
+  #
+  # @api internal
+  sig {
+    params(
+      name:            String,
+      tap_remote_repo: String,
+      file:            String,
+      quiet:           T::Boolean,
+      state:           T.nilable(String),
+      version:         T.nilable(String),
+      official_tap:    T::Boolean,
+      strict:          T::Boolean,
+    ).void
+  }
+  def self.check_for_duplicate_pull_requests(name, tap_remote_repo, file:, quiet: false, state: nil,
+                                             version: nil, official_tap: true, strict: false)
+    pull_requests = fetch_pull_requests(name, tap_remote_repo, state:, version:)
+
+    pull_requests.select! do |pr|
+      get_pull_request_changed_files(
+        tap_remote_repo, pr["number"]
+      ).any? { |f| f["filename"] == file }
+    end
+    return if pull_requests.blank?
+
+    confidence = version ? "are" : "might be"
+    duplicates_message = <<~EOS
+      These #{"#{state} " if state}pull requests #{confidence} duplicates:
+      #{pull_requests.map { |pr| "#{pr["title"]} #{pr["html_url"]}" }.join("\n")}
+    EOS
+    error_message = <<~EOS
+      Duplicate PRs must not be opened.
+      Manually open these PRs if you are sure that they are not duplicates (and tell us that in the PR).
+    EOS
+
+    if strict || (version && official_tap)
+      odie <<~EOS
+        #{duplicates_message.chomp}
+        #{error_message}
+      EOS
+    elsif !official_tap
+      opoo duplicates_message
+    elsif quiet
+      opoo error_message
+    else
+      opoo <<~EOS
+        #{duplicates_message.chomp}
+        #{error_message}
+      EOS
+    end
+  end
+
+  sig { params(tap_remote_repo: String, pull_request: T.any(String, Integer)).returns(T::Array[T.untyped]) }
+  def self.get_pull_request_changed_files(tap_remote_repo, pull_request)
+    files = []
+    # gitcode查询pr的文件列表接口不支持分页
+    result = API.open_rest(url_to("repos", tap_remote_repo, "pulls", pull_request, "files"))
+    files.concat(result)
+  rescue API::HTTPNotFoundError
+    []
+  end
+
+  sig { params(url: String).returns(String) }
+  def self.add_auth_token_to_url!(url)
+    if API.credentials_type == :env_token
+      token = API.credentials
+      url.sub!(%r{^https://gitcode\.com/}, "https://oauth2:#{token}@gitcode.com/")
+    end
+    url
+  end
+
+  sig { params(tap_remote_repo: String, org: T.nilable(String)).returns(T::Array[String]) }
+  def self.forked_repo_info!(tap_remote_repo, org: nil)
+    response = create_fork(tap_remote_repo, org:)
+    # GitCode API responds immediately but fork takes a few seconds to be ready.
+    sleep 1 until fork_exists?(tap_remote_repo, org:)
+    remote_url = if system("git", "config", "--local", "--get-regexp", "remote..*.url", "git@gitcode.com:.*")
+      response.fetch("ssh_url")
+    else
+      add_auth_token_to_url!(response.fetch("html_url"))
+    end
+    username = response.fetch("owner", {}).fetch("login", nil) || response.fetch("namespace", {}).fetch("path", nil)
+    [remote_url, username]
+  end
+
+  def self.create_bump_pr(info, args:)
+    # --write-only without --commit means don't take any git actions at all.
+    return if args.write_only? && !args.commit?
+
+    tap = info[:tap]
+    remote = info[:remote] || "origin"
+    remote_branch = info[:remote_branch] || tap.git_repository.origin_branch_name
+    branch = info[:branch_name]
+    previous_branch = info[:previous_branch] || "-"
+    tap_remote_repo = info[:tap_remote_repo] || tap.full_name
+    pr_message = info[:pr_message]
+    pr_title = info[:pr_title]
+    commits = info[:commits]
+
+    remote_url = Utils.popen_read("git", "remote", "get-url", "--push", "origin").chomp
+    username = tap.user
+
+    tap.path.cd do
+      if args.no_fork? || args.write_only?
+        remote_url = Utils.popen_read("git", "remote", "get-url", "--push", "origin").chomp
+        username = tap.user
+        add_auth_token_to_url!(remote_url)
+      else
+        begin
+          url, username = forked_repo_info!(tap_remote_repo, org: args.fork_org)
+        rescue *API::ERRORS => e
+          commits.each do |commit|
+            commit[:sourcefile_path].atomic_write(commit[:old_contents])
+          end
+          odie "Unable to fork: #{e.message}!"
+        end
+        odie "Failed to get forked repository URL for #{tap_remote_repo}!" unless url
+        remote_url = url
+      end
+
+      next if args.dry_run?
+
+      require "utils/popen"
+      git_dir = Utils.popen_read("git", "rev-parse", "--git-dir").chomp
+      shallow = !git_dir.empty? && File.exist?("#{git_dir}/shallow")
+      safe_system "git", "fetch", "--unshallow", "origin" if !args.commit? && shallow
+      safe_system "git", "checkout", "--no-track", "-b", branch, "#{remote}/#{remote_branch}" unless args.commit?
+      Utils::Git.set_name_email!
+    end
+
+    commits.each do |commit|
+      sourcefile_path = commit[:sourcefile_path]
+      commit_message = commit[:commit_message]
+      additional_files = commit[:additional_files] || []
+
+      sourcefile_path.parent.cd do
+        require "utils/popen"
+        git_dir = Utils.popen_read("git", "rev-parse", "--git-dir").chomp
+        shallow = !git_dir.empty? && File.exist?("#{git_dir}/shallow")
+        changed_files = [sourcefile_path]
+        changed_files += additional_files if additional_files.present?
+
+        if args.dry_run? || (args.write_only? && !args.commit?)
+          ohai "git checkout --no-track -b #{branch} #{remote}/#{remote_branch}"
+          ohai "git fetch --unshallow origin" if shallow
+          ohai "git add #{changed_files.join(" ")}"
+          ohai "git commit --no-edit --verbose --message='#{commit_message}' " \
+               "-- #{changed_files.join(" ")}"
+          ohai "git push --set-upstream #{remote_url} #{branch}:#{branch}"
+          ohai "git checkout --quiet #{previous_branch}"
+          ohai "create pull request with GitCode API (base branch: #{remote_branch})"
+        else
+          safe_system "git", "add", *changed_files
+          Utils::Git.set_name_email!
+          safe_system "git", "commit", "--no-edit", "--verbose",
+                      "--message=#{commit_message}",
+                      "--", *changed_files
+        end
+      end
+    end
+
+    return if args.commit? || args.dry_run?
+
+    tap.path.cd do
+      system_command!("git", args:         ["push", "--set-upstream", remote_url, "#{branch}:#{branch}"],
+                             print_stdout: true)
+      safe_system "git", "checkout", "--quiet", previous_branch
+      pr_message = <<~EOS
+        #{pr_message}
+      EOS
+      user_message = args.message
+      if user_message
+        pr_message = <<~EOS
+          #{user_message}
+
+          ---
+
+          #{pr_message}
+        EOS
+      end
+
+      begin
+        url = create_pull_request(tap_remote_repo, pr_title,
+                                  branch, remote_branch, pr_message)["html_url"]
+        if args.no_browse?
+          puts url
+        else
+          exec_browser url
+        end
+      rescue *API::ERRORS => e
+        commits.each do |commit|
+          commit[:sourcefile_path].atomic_write(commit[:old_contents])
+        end
+        odie "Unable to open pull request for #{tap_remote_repo}: #{e.message}!"
+      end
+    end
+  end
+
+  MAXIMUM_OPEN_PRS = 15
+
+  sig { params(tap: T.nilable(Tap)).returns(T::Boolean) }
+  def self.too_many_open_prs?(tap)
+    # We don't enforce unofficial taps.
+    return false if tap.nil? || !tap.official?
+
+    # For GitCode, we don't enforce this limit
+    false
+  end
+end

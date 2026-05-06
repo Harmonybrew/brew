@@ -307,6 +307,14 @@ module Homebrew
                      "\n\n    *Note:* Homebrew doesn't require permissions for any of the scopes, but some " \
                      "developer commands may require additional permissions.",
       },
+      HOMEBREW_GITCODE_API_TOKEN:                {
+        description: "Use this personal access token for the GitCode API, for features such as " \
+                     "`brew bump-formula-pr`. You can create one at <https://gitcode.com/setting/token-classic>.",
+      },
+      HOMEBREW_NO_GITCODE_API:                   {
+        description: "If set, do not use the GitCode API, e.g. for searches or fetching pull requests. ",
+        boolean:     true,
+      },
       HOMEBREW_GITHUB_PACKAGES_TOKEN:            {
         description: "Use this GitHub personal access token when accessing the GitHub Packages Registry " \
                      "(where bottles may be stored).",
@@ -539,6 +547,10 @@ module Homebrew
       HOMEBREW_VERIFY_ATTESTATIONS:              {
         description: "If set, Homebrew will use the `gh` tool to verify cryptographic attestations " \
                      "of build provenance for bottles from homebrew-core.",
+        boolean:     true,
+      },
+      HOMEBREW_OHOS_BOTTLE_BINARY_SIGN: {
+        description: "If set, automatically sign ELF binaries in bottles for OHOS.",
         boolean:     true,
       },
       SUDO_ASKPASS:                              {

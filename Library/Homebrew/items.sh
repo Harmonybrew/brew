@@ -7,6 +7,8 @@ homebrew-items() {
   local sed_filter="$3"
   local grep_filter="$4"
 
+  [[ -n "${HOMEBREW_OHOS}" ]] && return 
+
   # HOMEBREW_MACOS is set by brew.sh
   # shellcheck disable=SC2154
   if [[ -n "${HOMEBREW_MACOS}" ]]

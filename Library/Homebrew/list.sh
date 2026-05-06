@@ -33,7 +33,7 @@ homebrew-list() {
       1 | l | r | t) ls_args+=("-${arg}") ;;
       -)
         local parsed_index=$((OPTIND - 1)) # Parse full arg to reject e.g. -r-formula
-        case "${!parsed_index}" in
+        case "${(P)parsed_index}" in
           --formula | --formulae) formula=1 ;;
           --cask | --casks) cask=1 ;;
           *) return 1 ;;

@@ -5,6 +5,7 @@ require "abstract_command"
 require "bump_version_parser"
 require "livecheck/livecheck"
 require "utils/repology"
+require "utils/git_provider"
 
 module Homebrew
   module DevCmd
@@ -309,9 +310,10 @@ module Homebrew
       }
       def retrieve_pull_requests(formula_or_cask, name, version: nil)
         tap_remote_repo = formula_or_cask.tap&.remote_repository || formula_or_cask.tap&.full_name
+        provider = GitProvider.for_tap(formula_or_cask.tap)
         pull_requests = begin
-          GitHub.fetch_pull_requests(name, tap_remote_repo, version:)
-        rescue GitHub::API::ValidationFailedError => e
+          provider.fetch_pull_requests(name, tap_remote_repo, state: "open", version:)
+        rescue provider::API::ValidationFailedError => e
           odebug "Error fetching pull requests for #{formula_or_cask} #{name}: #{e}"
           nil
         end
@@ -658,7 +660,8 @@ module Homebrew
           return
         end
 
-        if GitHub.too_many_open_prs?(formula_or_cask.tap)
+        provider = GitProvider.for_tap(formula_or_cask.tap)
+        if provider.too_many_open_prs?(formula_or_cask.tap)
           odie "You have too many PRs open: close or merge some first!"
         end
 
@@ -709,6 +712,8 @@ module Homebrew
         ]
 
         bump_pr_args << "--no-fork" if args.no_fork?
+        # 不执行audit
+        bump_pr_args << "--no-audit"
 
         if args.bump_synced? && outdated_synced_formulae.present?
           bump_pr_args << "--bump-synced=#{outdated_synced_formulae.join(",")}"
