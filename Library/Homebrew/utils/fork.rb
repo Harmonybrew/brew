@@ -120,7 +120,8 @@ module Utils
     if directory
       block.call(directory)
     else
-      Dir.mktmpdir("homebrew-fork", HOMEBREW_TEMP, &block)
+      socket_tmp_dir = Process.euid >= 20000000 ? "/data/storage/el2/base/files" : HOMEBREW_TEMP
+      Dir.mktmpdir("homebrew-fork", socket_tmp_dir, &block)
     end
   end
 end

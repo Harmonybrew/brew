@@ -21,7 +21,7 @@ module Utils
           tag
         else
           @tag ||= T.let(Tag.new(
-                           system: HOMEBREW_SYSTEM.downcase.to_sym,
+                           system: HOMEBREW_OHOS_SYSTEM.downcase.to_sym,
                            arch:   HOMEBREW_PROCESSOR.downcase.to_sym,
                          ), T.nilable(Tag))
         end

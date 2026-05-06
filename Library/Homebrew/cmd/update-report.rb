@@ -217,25 +217,6 @@ module Homebrew
             Reset taps to point to the correct remote branches by running `brew tap --repair`
           EOS
         end
-
-        return if new_tag.blank? || new_tag == old_tag || args.quiet?
-
-        puts
-
-        new_version = ::Version.new(new_tag)
-        if new_version.major_minor > ::Version.new(old_tag || "0").major_minor
-          puts <<~EOS
-            The #{new_version.major_minor}.0 release notes are available on the Homebrew Blog:
-              #{Formatter.url("https://brew.sh/blog/#{new_version.major_minor}.0")}
-          EOS
-        end
-
-        return if new_version.patch.to_i.zero?
-
-        puts <<~EOS
-          The #{new_tag} changelog can be found at:
-            #{Formatter.url("https://github.com/Homebrew/brew/releases/tag/#{new_tag}")}
-        EOS
       end
 
       sig { returns(String) }

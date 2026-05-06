@@ -387,7 +387,7 @@ module Homebrew
 
         return unless formula.core_formula?
 
-        Utils::Analytics.formula_output(formula, args:)
+        # Utils::Analytics.formula_output(formula, args:)
       end
 
       sig { params(dependencies: T::Array[Dependency]).returns(String) }

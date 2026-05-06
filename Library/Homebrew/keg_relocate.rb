@@ -171,6 +171,7 @@ class Keg
 
   sig { returns(T::Array[Pathname]) }
   def replace_locations_with_placeholders
+    return if OS.ohos?
     relocation = prepare_relocation_to_placeholders.freeze
     relocate_dynamic_linkage(relocation, skip_protodesc_cold: true)
     replace_text_in_files(relocation)
@@ -193,6 +194,7 @@ class Keg
 
   sig { params(files: T.nilable(T::Array[Pathname]), skip_linkage: T::Boolean).void }
   def replace_placeholders_with_locations(files, skip_linkage: false)
+    return if OS.ohos?
     relocation = prepare_relocation_to_locations.freeze
     relocate_dynamic_linkage(relocation) unless skip_linkage
     replace_text_in_files(relocation, files:)
@@ -366,7 +368,7 @@ class Keg
       end
       false
     }
-    output, _status = Open3.capture2("xargs -0 file --no-dereference --print0",
+    output, _status = Open3.capture2("xargs -0 file",
                                      stdin_data: files.to_a.join("\0"))
     # `file` output sometimes contains data from the file, which may include
     # invalid UTF-8 entities, so tell Ruby this is just a bytestring
@@ -417,7 +419,7 @@ class Keg
   def self.text_matches_in_file(file, string, ignores, linked_libraries, formula_and_runtime_deps_names)
     text_matches = []
     path_regex = Relocation.path_to_regex(string)
-    Utils.popen_read("strings", "-t", "x", "-", file.to_s) do |io|
+    Utils.popen_read("strings", "-t", "x", file.to_s) do |io|
       until io.eof?
         str = io.readline.chomp
         next if ignores.any? { |i| str.match?(i) }

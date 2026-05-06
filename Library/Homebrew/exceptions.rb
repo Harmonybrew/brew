@@ -506,6 +506,7 @@ class BuildError < RuntimeError
 
   sig { returns(T::Array[T.untyped]) }
   def fetch_issues
+    return [] if OS.ohos?
     return [] if ENV["HOMEBREW_NO_BUILD_ERROR_ISSUES"].present?
 
     GitHub.issues_for_formula(formula.name, tap: formula.tap, state: "open", type: "issue")

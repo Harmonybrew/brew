@@ -528,7 +528,7 @@ module Homebrew
               tab_source_modified_time = [time_at_epoch, tab.source_modified_time].max
               tar_mtime = tab_source_modified_time.strftime("%Y-%m-%d %H:%M:%S")
               tar, tar_args = setup_tar_and_args!(tar_mtime, default_tar: formula.name == "gnu-tar")
-              safe_system tar, "--create", "--numeric-owner",
+              safe_system tar, "--create", "--numeric-owner", "--hard-dereference",
                           *tar_args,
                           "--file", tar_path, "#{formula.name}/#{formula.pkg_version}"
               sudo_purge

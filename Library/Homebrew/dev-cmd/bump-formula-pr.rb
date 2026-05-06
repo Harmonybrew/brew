@@ -6,6 +6,7 @@ require "fileutils"
 require "formula"
 require "utils/inreplace"
 require "utils/tar"
+require "utils/git_provider"
 
 module Homebrew
   module DevCmd
@@ -141,7 +142,8 @@ module Homebrew
           method or 'livecheck' block with 'skip'.)
         EOS
 
-        if !args.write_only? && GitHub.too_many_open_prs?(tap)
+        provider = GitProvider.for_tap(tap)
+        if !args.write_only? && provider.too_many_open_prs?(tap)
           odie "You have too many PRs open: close or merge some first!"
         end
 
@@ -543,7 +545,8 @@ module Homebrew
           tap_remote_repo:,
           pr_message:,
         }
-        GitHub.create_bump_pr(pr_info, args:)
+        provider = GitProvider.for_tap(tap)
+        provider.create_bump_pr(pr_info, args:)
       end
 
       private
@@ -627,8 +630,10 @@ module Homebrew
         tap = formula.tap
         return if tap.nil?
 
+        provider = GitProvider.for_tap(tap)
+
         # if we haven't already found open requests, try for an exact match across all pull requests
-        GitHub.check_for_duplicate_pull_requests(
+        provider.check_for_duplicate_pull_requests(
           formula.name, tap_remote_repo,
           version:,
           state:,

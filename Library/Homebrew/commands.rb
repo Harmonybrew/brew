@@ -155,6 +155,7 @@ module Commands
   def self.find_internal_commands(path)
     find_commands(path).map(&:basename)
                        .map { |basename| basename_without_extension(basename) }
+	    	       .reject { |name| ohos_not_support.include?(name) }
                        .uniq
   end
 
@@ -285,5 +286,11 @@ module Commands
       set.map! { |s| s.tr "_", "-" }
       set - [option] if set.include? option
     end.flatten.compact
+  end
+
+  sig { returns(T::Array[String]) }
+  def self.ohos_not_support
+    cmds_str=ENV.fetch("HOMEBREW_OHOS_NOT_SUPPORT_CMDS", "")
+    cmds_str.split(',')
   end
 end
