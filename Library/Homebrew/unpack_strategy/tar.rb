@@ -46,7 +46,15 @@ module UnpackStrategy
           path
         end
 
+        extract_tool_paths = []
+        ["bzip2", "gzip", "lzip", "xz", "zstd"].each do |dep_name|
+          dep_path = HOMEBREW_PREFIX/"opt/#{dep_name}/bin"
+          extract_tool_paths << dep_path.to_s if dep_path.exist?
+        end
+        extract_tool_paths << ENV["PATH"]
+
         system_command! "tar",
+                        env:     {"PATH" => extract_tool_paths.join(":")}
                         args:    ["--extract", "--no-same-owner",
                                   "--file", tar_path,
                                   "--directory", unpack_dir],
