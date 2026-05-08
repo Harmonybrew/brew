@@ -54,7 +54,7 @@ module UnpackStrategy
         extract_tool_paths << ENV["PATH"]
 
         system_command! "tar",
-                        env:     {"PATH" => extract_tool_paths.join(":")}
+                        env:     {"PATH" => extract_tool_paths.join(":")},
                         args:    ["--extract", "--no-same-owner",
                                   "--file", tar_path,
                                   "--directory", unpack_dir],
