@@ -273,7 +273,7 @@ then
 fi
 
 # filter the user environment
-PATH="${HOMEBREW_PREFIX}/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+PATH="/usr/bin:/bin:/usr/sbin:/sbin"
 
 FILTERED_ENV=()
 ENV_VAR_NAMES=(
