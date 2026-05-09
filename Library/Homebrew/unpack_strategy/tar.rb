@@ -46,19 +46,10 @@ module UnpackStrategy
           path
         end
 
-        dependencies = []
-        dependencies << Formula["bzip2"] if Bzip2.can_extract?(path)
-        dependencies << Formula["lzip"] if Lzip.can_extract?(path)
-        dependencies << Formula["xz"] if Xz.can_extract?(path)
-        dependencies << Formula["zstd"] if Zstd.can_extract?(path)
-
-        dependency_paths = dependencies.map { |f| begin f.opt_bin rescue nil end }.compact
-
         system_command! "tar",
                         args:    ["--extract", "--no-same-owner",
                                   "--file", tar_path,
                                   "--directory", unpack_dir],
-                        env:     { "PATH" => PATH.new(*dependency_paths, ENV.fetch("PATH")).to_s },
                         verbose:
       end
     end
