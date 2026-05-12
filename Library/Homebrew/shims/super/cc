@@ -335,6 +335,7 @@ class Cmd
     # and detecting the version dynamically based on what `HOMEBREW_CC` may have been rewritten to point to is awkward
     args << "-fdebug-prefix-map=#{formula_buildpath}=." if formula_buildpath && !debug_symbols?
     args << "-mbranch-protection=standard" if branch_protection?
+    args << "-D__MUSL__"
     args
   end
 
