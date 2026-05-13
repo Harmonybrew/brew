@@ -254,7 +254,7 @@ merge_or_rebase() {
   then
     UPSTREAM_TAG="$(
       git tag --list --sort=-version:refname |
-        grep -m 1 '^[0-9]*\.[0-9]*\.[0-9]*(_[0-9*])?$'
+        grep -m 1 '^[0-9]*\.[0-9]*\.[0-9]*'
     )"
   else
     UPSTREAM_TAG=""
