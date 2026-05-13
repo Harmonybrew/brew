@@ -52,15 +52,8 @@ module Homebrew
           # Portable Ruby bottles are handled differently.
           next if testing_portable_ruby?
 
-          # TODO: move to extend/os
-          # rubocop:todo Homebrew/MoveToExtendOS
-          bottle_specifier = if OS.linux?
-            "{linux,ubuntu}"
-          else
-            "{macos-#{MacOS.version},#{MacOS.version}-#{Hardware::CPU.arch}}"
-          end
-          # rubocop:enable Homebrew/MoveToExtendOS
-          download_artifacts_from_previous_run!("bottles{,_#{bottle_specifier}*}", dry_run: args.dry_run?)
+          download_artifacts_from_previous_run!("bottles{,_#{previous_run_artifact_specifier}*}",
+                                                dry_run: args.dry_run?)
         end
         @bottle_checksums.merge!(
           bottle_glob("*", artifact_cache, ".{json,tar.gz}", bottle_tag: "*").to_h do |bottle_file|
@@ -135,7 +128,7 @@ module Homebrew
 
       sig { params(formula: Formula, formula_name: String, args: Homebrew::Cmd::TestBotCmd::Args).void }
       def setup_formulae_deps_instances(formula, formula_name, args:)
-        conflicts = formula.conflicts
+        conflicts = T.let(formula.conflicts, T::Array[T.any(Formula, Formula::FormulaConflict)])
         formula_recursive_dependencies = formula.recursive_dependencies.map(&:to_formula)
         formula_recursive_dependencies.each do |dependency|
           conflicts += dependency.conflicts
@@ -291,13 +284,7 @@ module Homebrew
           "#{T.must(tap).default_remote}/releases/download/#{formula.name}-#{formula.pkg_version}"
         end
 
-        # This is needed where sparse files may be handled (bsdtar >=3.0).
-        # We use gnu-tar with sparse files disabled when --only-json-tab is passed.
-        #
-        # TODO: move to extend/os
-        # rubocop:todo Homebrew/MoveToExtendOS
-        ENV["HOMEBREW_BOTTLE_SUDO_PURGE"] = "1" if OS.mac? && MacOS.version >= :catalina && !args.only_json_tab?
-        # rubocop:enable Homebrew/MoveToExtendOS
+        setup_bottle_sudo_purge!(args:)
 
         bottle_args = ["--verbose", "--json", formula.full_name]
         bottle_args << "--keep-old" if args.keep_old? && !new_formula
@@ -367,6 +354,9 @@ module Homebrew
 
         !args.build_from_source?
       end
+
+      sig { params(args: Homebrew::Cmd::TestBotCmd::Args).void }
+      def setup_bottle_sudo_purge!(args:); end
 
       sig { params(formula: Formula).void }
       def livecheck(formula)
@@ -672,11 +662,11 @@ module Homebrew
         bottled_dep_allowlist = /\A(?:glibc|linux-headers)@/
         deps = Dependency.expand(Formula[formula_name],
                                  cache_key: "portable-package-#{formula_name}") do |_dependent, dep|
-          Dependency.prune if dep.test? || dep.optional?
+          next Dependable::PRUNE if dep.test? || dep.optional?
 
           next unless bottled_dep_allowlist.match?(dep.name)
 
-          Dependency.keep_but_prune_recursive_deps
+          next Dependable::KEEP_BUT_PRUNE_RECURSIVE_DEPS
         end.map(&:name)
 
         bottled_deps, deps = deps.partition { |dep| bottled_dep_allowlist.match?(dep) }

@@ -2,15 +2,50 @@
 # frozen_string_literal: true
 
 require "abstract_command"
+require "etc"
+require "bundle/dsl"
+require "bundle/extensions"
 
 module Homebrew
   module Cmd
     class Bundle < AbstractCommand
+      sig { params(args: Args, extension: T.class_of(Homebrew::Bundle::Extension)).returns(T::Boolean) }
+      def self.extension_selected?(args, extension)
+        args.public_send(extension.predicate_method)
+      end
+
+      sig { params(args: Args, extension: T.class_of(Homebrew::Bundle::Extension)).returns(T::Boolean) }
+      def self.extension_dump_disabled?(args, extension)
+        args.public_send(extension.dump_disable_predicate_method)
+      end
+
+      BUNDLE_EXTENSIONS = T.let(Homebrew::Bundle.extensions.dup.freeze, T::Array[T.class_of(Homebrew::Bundle::Extension)])
+      BUNDLE_SOURCES_DESCRIPTION = T.let(
+        [
+          "Homebrew",
+          "Homebrew Cask",
+          *BUNDLE_EXTENSIONS.map(&:banner_name),
+        ].to_sentence.freeze,
+        String,
+      )
+      BUNDLE_ADD_FLAGS_DESCRIPTION = T.let(
+        ["`--cask`", "`--tap`", *BUNDLE_EXTENSIONS.select(&:add_supported?).map do |extension|
+          "`--#{extension.flag}`"
+        end].to_sentence.freeze,
+        String,
+      )
+      BUNDLE_REMOVE_FLAGS_DESCRIPTION = T.let(
+        ["`--formula`", "`--cask`", "`--tap`", *BUNDLE_EXTENSIONS.select(&:remove_supported?).map do |extension|
+          "`--#{extension.flag}`"
+        end].to_sentence.freeze,
+        String,
+      )
+
       cmd_args do
         usage_banner <<~EOS
           `bundle` [<subcommand>]
 
-          Bundler for non-Ruby dependencies from Homebrew, Homebrew Cask, Mac App Store, Visual Studio Code (and forks/variants), Go packages, Cargo packages, uv tools and Flatpak.
+          Bundler for non-Ruby dependencies from #{BUNDLE_SOURCES_DESCRIPTION}.
 
           Note: Flatpak support is only available on Linux.
 
@@ -48,10 +83,10 @@ module Homebrew
           Edit the `Brewfile` in your editor.
 
           `brew bundle add` <name> [...]:
-          Add entries to your `Brewfile`. Adds formulae by default. Use `--cask`, `--tap`, `--vscode` or `--uv` to add the corresponding entry instead.
+          Add entries to your `Brewfile`. Adds formulae by default. Use #{BUNDLE_ADD_FLAGS_DESCRIPTION} to add the corresponding entry instead.
 
           `brew bundle remove` <name> [...]:
-          Remove entries that match `name` from your `Brewfile`. Use `--formula`, `--cask`, `--tap`, `--mas`, `--vscode` or `--uv` to remove only entries of the corresponding type. Passing `--formula` also removes matches against formula aliases and old formula names.
+          Remove entries that match `name` from your `Brewfile`. Use #{BUNDLE_REMOVE_FLAGS_DESCRIPTION} to remove only entries of the corresponding type. Passing `--formula` also removes matches against formula aliases and old formula names.
 
           `brew bundle exec` [`--check`] [`--no-secrets`] <command>:
           Run an external command in an isolated build environment based on the `Brewfile` dependencies.
@@ -87,6 +122,10 @@ module Homebrew
                             "even if `$HOMEBREW_BUNDLE_NO_UPGRADE` is set."
         switch "--install",
                description: "Run `install` before continuing to other operations, e.g. `exec`."
+        # odeprecated: change default for 5.2 and document HOMEBREW_BUNDLE_JOBS
+        flag   "--jobs=",
+               description: "`install` runs up to this many formula installations in parallel. " \
+                            "Defaults to 1 (sequential). Use `auto` for the number of CPU cores (max 4)."
         switch "--services",
                description: "Temporarily start services while running the `exec` or `sh` command.",
                env:         :bundle_services
@@ -105,37 +144,19 @@ module Homebrew
                description: "`list`, `dump` or `cleanup` Homebrew cask dependencies."
         switch "--tap", "--taps",
                description: "`list`, `dump` or `cleanup` Homebrew tap dependencies."
-        switch "--mas",
-               description: "`list` or `dump` Mac App Store dependencies."
-        switch "--vscode",
-               description: "`list`, `dump` or `cleanup` VSCode (and forks/variants) extensions."
-        switch "--go",
-               description: "`list` or `dump` Go packages."
-        switch "--cargo",
-               description: "`list` or `dump` Cargo packages."
-        switch "--uv",
-               description: "`list` or `dump` uv tools."
-        switch "--flatpak",
-               description: "`list` or `dump` Flatpak packages. Note: Linux only."
-        switch "--no-vscode",
-               description: "`dump` without VSCode (and forks/variants) extensions.",
-               env:         :bundle_dump_no_vscode
-        switch "--no-go",
-               description: "`dump` without Go packages.",
-               env:         :bundle_dump_no_go
-        switch "--no-cargo",
-               description: "`dump` without Cargo packages.",
-               env:         :bundle_dump_no_cargo
-        switch "--no-uv",
-               description: "`dump` without uv tools.",
-               env:         :bundle_dump_no_uv
-        switch "--no-flatpak",
-               description: "`dump` without Flatpak packages.",
-               env:         :bundle_dump_no_flatpak
+        BUNDLE_EXTENSIONS.each do |extension|
+          switch "--#{extension.flag}",
+                 description: extension.switch_description
+        end
+        BUNDLE_EXTENSIONS.select(&:dump_disable_supported?).each do |extension|
+          switch "--no-#{extension.flag}",
+                 description: extension.dump_disable_description,
+                 env:         extension.dump_disable_env
+        end
         switch "--describe",
-               description: "`dump` adds a description comment above each line, unless the " \
+               description: "`dump` and `add` add a description comment above each line, unless the " \
                             "dependency does not have a description.",
-               env:         :bundle_dump_describe
+               env:         :bundle_describe
         switch "--no-restart",
                description: "`dump` does not add `restart_service` to formula lines."
         switch "--zap",
@@ -148,16 +169,10 @@ module Homebrew
                description: "Attempt to remove secrets from the environment before `exec`, `sh`, or `env`.",
                env:         :bundle_no_secrets
 
-        conflicts "--all", "--no-vscode"
-        conflicts "--vscode", "--no-vscode"
-        conflicts "--all", "--no-go"
-        conflicts "--go", "--no-go"
-        conflicts "--all", "--no-cargo"
-        conflicts "--cargo", "--no-cargo"
-        conflicts "--all", "--no-uv"
-        conflicts "--uv", "--no-uv"
-        conflicts "--all", "--no-flatpak"
-        conflicts "--flatpak", "--no-flatpak"
+        BUNDLE_EXTENSIONS.select(&:dump_disable_supported?).each do |extension|
+          conflicts "--all", "--no-#{extension.flag}"
+          conflicts "--#{extension.flag}", "--no-#{extension.flag}"
+        end
         conflicts "--install", "--upgrade"
         conflicts "--file", "--global"
 
@@ -187,6 +202,12 @@ module Homebrew
           raise UsageError, "`--no-secrets` can be used only with #{BUNDLE_EXEC_COMMANDS.join(", ")}."
         end
 
+        if !args.describe? && (dump_describe = ENV["HOMEBREW_BUNDLE_DUMP_DESCRIBE"].presence)
+          opoo "`HOMEBREW_BUNDLE_DUMP_DESCRIBE` is deprecated. Use `HOMEBREW_BUNDLE_DESCRIBE` instead."
+          # odeprecated "HOMEBREW_BUNDLE_DUMP_DESCRIBE", "HOMEBREW_BUNDLE_DESCRIBE"
+          ENV["HOMEBREW_BUNDLE_DESCRIBE"] = dump_describe
+        end
+
         global = args.global?
         file = args.file
         no_upgrade = if args.upgrade? || subcommand == "upgrade"
@@ -196,11 +217,18 @@ module Homebrew
         end
         verbose = args.verbose?
         force = args.force?
+        jobs_arg = args.jobs || ENV.fetch("HOMEBREW_BUNDLE_JOBS", nil)
+        jobs = if jobs_arg == "auto"
+          [Etc.nprocessors, 4].min
+        else
+          jobs_arg&.to_i || 1
+        end
+        jobs = [jobs, 1].max
         zap = args.zap?
         Homebrew::Bundle.upgrade_formulae = args.upgrade_formulae
 
-        no_type_args = [args.formulae?, args.casks?, args.taps?, args.mas?, args.vscode?, args.go?,
-                        args.cargo?, args.uv?, args.flatpak?].none?
+        no_type_args = ([args.formulae?, args.casks?, args.taps?] +
+                        BUNDLE_EXTENSIONS.map { |extension| self.class.extension_selected?(args, extension) }).none?
 
         if args.install?
           if [nil, "install", "upgrade"].include?(subcommand)
@@ -209,14 +237,15 @@ module Homebrew
 
           require "bundle/commands/install"
           redirect_stdout($stderr) do
-            Homebrew::Bundle::Commands::Install.run(global:, file:, no_upgrade:, verbose:, force:, quiet: true)
+            Homebrew::Bundle::Commands::Install.run(global:, file:, no_upgrade:, verbose:, force:, jobs:, quiet: true)
           end
         end
 
         case subcommand
         when nil, "install", "upgrade"
           require "bundle/commands/install"
-          Homebrew::Bundle::Commands::Install.run(global:, file:, no_upgrade:, verbose:, force:, quiet: args.quiet?)
+          Homebrew::Bundle::Commands::Install.run(global:, file:, no_upgrade:, verbose:, force:, jobs:,
+                                                  quiet: args.quiet?)
 
           cleanup = if ENV.fetch("HOMEBREW_BUNDLE_INSTALL_CLEANUP", nil)
             args.global?
@@ -235,46 +264,6 @@ module Homebrew
             )
           end
         when "dump"
-          vscode = if args.no_vscode?
-            false
-          elsif args.vscode?
-            true
-          else
-            no_type_args
-          end
-
-          go = if args.no_go?
-            false
-          elsif args.go?
-            true
-          else
-            no_type_args
-          end
-
-          cargo = if args.no_cargo?
-            false
-          elsif args.cargo?
-            true
-          else
-            no_type_args
-          end
-
-          uv = if args.no_uv?
-            false
-          elsif args.uv?
-            true
-          else
-            no_type_args
-          end
-
-          flatpak = if args.no_flatpak?
-            false
-          elsif args.flatpak?
-            true
-          else
-            no_type_args
-          end
-
           require "bundle/commands/dump"
           Homebrew::Bundle::Commands::Dump.run(
             global:, file:, force:,
@@ -283,12 +272,11 @@ module Homebrew
             taps:       args.taps? || no_type_args,
             formulae:   args.formulae? || no_type_args,
             casks:      args.casks? || no_type_args,
-            mas:        args.mas? || no_type_args,
-            vscode:,
-            go:,
-            cargo:,
-            uv:,
-            flatpak:
+            extension_types: BUNDLE_EXTENSIONS.select(&:dump_supported?).to_h do |extension|
+              disabled = extension.dump_disable_supported? && self.class.extension_dump_disabled?(args, extension)
+              enabled = !disabled && (self.class.extension_selected?(args, extension) || no_type_args)
+              [extension.type, enabled]
+            end
           )
         when "edit"
           require "bundle/brewfile"
@@ -300,41 +288,38 @@ module Homebrew
             formulae:        args.formulae? || no_type_args,
             casks:           args.casks? || no_type_args,
             taps:            args.taps? || no_type_args,
-            vscode:          args.vscode? || no_type_args,
-            flatpak:         args.flatpak? || no_type_args
+            extension_types: BUNDLE_EXTENSIONS.select(&:cleanup_supported?).to_h do |extension|
+              [extension.type, self.class.extension_selected?(args, extension) || no_type_args]
+            end
           )
         when "check"
           require "bundle/commands/check"
           Homebrew::Bundle::Commands::Check.run(global:, file:, no_upgrade:, verbose:)
         when "list"
+          extension_list_options = BUNDLE_EXTENSIONS.to_h do |extension|
+            [extension.type, self.class.extension_selected?(args, extension) || args.all?]
+          end
+
           require "bundle/commands/list"
           Homebrew::Bundle::Commands::List.run(
             global:,
             file:,
-            formulae: args.formulae? || args.all? || no_type_args,
-            casks:    args.casks? || args.all?,
-            taps:     args.taps? || args.all?,
-            mas:      args.mas? || args.all?,
-            vscode:   args.vscode? || args.all?,
-            go:       args.go? || args.all?,
-            cargo:    args.cargo? || args.all?,
-            uv:       args.uv? || args.all?,
-            flatpak:  args.flatpak? || args.all?,
+            formulae:        args.formulae? || args.all? || no_type_args,
+            casks:           args.casks? || args.all?,
+            taps:            args.taps? || args.all?,
+            extension_types: extension_list_options,
           )
         when "add", "remove"
           # We intentionally omit the s from `brews`, `casks`, and `taps` for ease of handling later.
           type_hash = {
-            brew:    args.formulae?,
-            cask:    args.casks?,
-            tap:     args.taps?,
-            mas:     args.mas?,
-            vscode:  args.vscode?,
-            go:      args.go?,
-            cargo:   args.cargo?,
-            uv:      args.uv?,
-            flatpak: args.flatpak?,
-            none:    no_type_args,
+            brew: args.formulae?,
+            cask: args.casks?,
+            tap:  args.taps?,
           }
+          BUNDLE_EXTENSIONS.each do |extension|
+            type_hash[extension.type] = self.class.extension_selected?(args, extension)
+          end
+          type_hash[:none] = no_type_args
           selected_types = type_hash.select { |_, v| v }.keys
           raise UsageError, "`#{subcommand}` supports only one type of entry at a time." if selected_types.count != 1
 
@@ -346,8 +331,14 @@ module Homebrew
             else t
             end
 
+            extension = Homebrew::Bundle.extension(type)
+            if extension && !extension.add_supported?
+              raise UsageError,
+                    "`add` does not support `--#{extension.flag}`."
+            end
+
             require "bundle/commands/add"
-            Homebrew::Bundle::Commands::Add.run(*named_args, type:, global:, file:)
+            Homebrew::Bundle::Commands::Add.run(*named_args, type:, global:, file:, describe: args.describe?)
           else
             require "bundle/commands/remove"
             Homebrew::Bundle::Commands::Remove.run(*named_args, type: selected_types.first, global:, file:)

@@ -1,4 +1,4 @@
-# typed: true
+# typed: strict
 # frozen_string_literal: true
 
 require "English"
@@ -53,6 +53,7 @@ module Homebrew
           raise UsageError, "No command to execute was specified!" if command.blank?
 
           require "bundle/brewfile"
+          @dsl ||= T.let(nil, T.nilable(Homebrew::Bundle::Dsl))
           @dsl = Brewfile.read(global:, file:)
 
           require "formula"
@@ -227,7 +228,7 @@ module Homebrew
               entry:                Homebrew::Bundle::Dsl::Entry,
               info:                 T::Hash[String, T.untyped],
               service_file:         Pathname,
-              conflicting_services: T::Array[T::Hash[String, T.anything]],
+              conflicting_services: T::Array[T::Hash[String, T.untyped]],
             ).void,
           ).void
         }
@@ -269,7 +270,7 @@ module Homebrew
           )
 
           entries_formulae.filter_map do |entry, formula|
-            service_file = Bundle::BrewServices.versioned_service_file(entry.name)
+            service_file = Bundle::Brew::Services.versioned_service_file(entry.name)
 
             unless service_file&.file?
               prefix = formula.any_installed_prefix
@@ -307,19 +308,19 @@ module Homebrew
             loaded_file = Pathname.new(info["loaded_file"].to_s)
             next if info["running"] && loaded_file.file? && loaded_file.realpath == service_file.realpath
 
-            if info["running"] && !Bundle::BrewServices.stop(info["name"], keep: true)
+            if info["running"] && !Bundle::Brew::Services.stop(info["name"], keep: true)
               opoo "Failed to stop #{info["name"]} service"
             end
 
             conflicting_services.each do |conflict|
-              if Bundle::BrewServices.stop(conflict["name"], keep: true)
+              if Bundle::Brew::Services.stop(conflict["name"], keep: true)
                 services_to_restart << conflict["name"] if conflict["registered"]
               else
                 opoo "Failed to stop #{conflict["name"]} service"
               end
             end
 
-            unless Bundle::BrewServices.run(info["name"], file: service_file)
+            unless Bundle::Brew::Services.run(info["name"], file: service_file)
               opoo "Failed to start #{info["name"]} service"
             end
 
@@ -335,7 +336,7 @@ module Homebrew
             stop_services(entries_to_stop)
 
             services_to_restart.each do |service|
-              next if Bundle::BrewServices.run(service)
+              next if Bundle::Brew::Services.run(service)
 
               opoo "Failed to restart #{service} service"
             end
@@ -350,7 +351,7 @@ module Homebrew
             # Try avoid services not started by `brew bundle services`
             next if Homebrew::Services::System.launchctl? && info["registered"]
 
-            if info["running"] && !Bundle::BrewServices.stop(info["name"], keep: true)
+            if info["running"] && !Bundle::Brew::Services.stop(info["name"], keep: true)
               opoo "Failed to stop #{info["name"]} service"
             end
           end

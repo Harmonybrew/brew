@@ -1,3 +1,4 @@
+# typed: false
 # frozen_string_literal: true
 
 require "formula"
@@ -83,6 +84,23 @@ RSpec.describe FormulaInstaller do
     end
   end
 
+  describe "#verify_deps_exist" do
+    it "does not install an untapped dependency tap" do
+      formula = Testball.new
+      installer = described_class.new(formula)
+      tap = instance_double(Tap, user: "user", repository: "repo", to_s: "user/repo", installed?: false)
+
+      allow(installer).to receive(:compute_dependencies).and_raise(TapFormulaUnavailableError.new(tap, "foo"))
+
+      expect(tap).not_to receive(:ensure_installed!)
+
+      expect { installer.send(:verify_deps_exist) }
+        .to raise_error(TapFormulaUnavailableError, /If you trust this tap/) { |error|
+          expect(error.dependent).to eq(formula.full_name)
+        }
+    end
+  end
+
   describe "linking defaults" do
     it "links non-keg-only formulae when link_keg is false" do
       ordinary_formula = formula "homebrew-link-default" do
@@ -119,7 +137,7 @@ RSpec.describe FormulaInstaller do
 
       installer.send(:install_dependency, dependency)
 
-      expect(child_installer).to be_installed_as_dependency
+      expect(child_installer).not_to be_installed_on_request
       expect(child_installer&.link_keg).to be true
     end
   end
@@ -135,11 +153,18 @@ RSpec.describe FormulaInstaller do
     end
 
     before do
-      allow(keg_only_formula).to receive_messages(any_version_installed?: false, link_overwrite_formulae: [])
+      allow(keg_only_formula).to receive_messages(any_version_installed?:  false,
+                                                  link_overwrite_formulae: [])
+    end
+
+    it "does not link by default when it is not installed on request" do
+      fi = described_class.new(keg_only_formula)
+
+      expect(fi.link_keg).to be false
     end
 
     it "links by default when no sibling variants are installed" do
-      fi = described_class.new(keg_only_formula)
+      fi = described_class.new(keg_only_formula, installed_on_request: true)
 
       expect(fi.link_keg).to be true
     end
@@ -178,6 +203,18 @@ RSpec.describe FormulaInstaller do
         url "foo-1.0"
       end
       allow(unversioned_formula).to receive(:any_version_installed?).and_return(true)
+      allow(keg_only_formula).to receive(:link_overwrite_formulae).and_return([unversioned_formula])
+
+      fi = described_class.new(keg_only_formula)
+
+      expect(fi.link_keg).to be false
+    end
+
+    it "does not link by default when the unversioned sibling is keg-only" do
+      unversioned_formula = formula base_name do
+        url "foo-1.0"
+        keg_only "some reason"
+      end
       allow(keg_only_formula).to receive(:link_overwrite_formulae).and_return([unversioned_formula])
 
       fi = described_class.new(keg_only_formula)
@@ -283,7 +320,7 @@ RSpec.describe FormulaInstaller do
       allow(keg_only_formula).to receive_messages(any_version_installed?: false, linked?: false,
                                                   link_overwrite_formulae: [unversioned_formula])
 
-      installer = described_class.new(keg_only_formula)
+      installer = described_class.new(keg_only_formula, installed_on_request: true)
 
       expect(installer.send(:link_manual_command_warning)).to eq <<~EOS
         #{formula_name} was installed but not linked because #{base_name} is already linked.
@@ -753,6 +790,48 @@ RSpec.describe FormulaInstaller do
       end.not_to output(/Error: Failed to install service files/).to_stderr
 
       expect(path).not_to exist
+    end
+  end
+
+  describe "#build" do
+    it "attempts source download when formula is loaded from API" do
+      formula = Testball.new
+      allow(formula).to receive(:loaded_from_api?).and_return(true)
+
+      source_formula = Testball.new
+      allow(source_formula).to receive(:loaded_from_api?).and_return(false)
+
+      expect(Homebrew::API::Formula).to receive(:source_download_formula)
+        .with(formula)
+        .and_return(source_formula)
+
+      installer = described_class.new(formula)
+
+      # Stub out the actual build subprocess since we only care about the guard
+      allow(installer).to receive(:build_argv).and_return([])
+      allow(Utils).to receive(:safe_fork)
+      allow(source_formula).to receive_messages(logs: mktmpdir, update_head_version: nil, prefix: mktmpdir,
+                                                network_access_allowed?: true)
+      allow(Keg).to receive(:new).and_return(instance_double(Keg, empty_installation?: false))
+
+      installer.build
+
+      expect(installer.formula).to eq(source_formula)
+    end
+
+    it "raises when formula is loaded from API and source download fails" do
+      formula = Testball.new
+      allow(formula).to receive(:loaded_from_api?).and_return(true)
+
+      expect(Homebrew::API::Formula).to receive(:source_download_formula)
+        .with(formula)
+        .and_raise(CannotInstallFormulaError, "source code not found")
+
+      installer = described_class.new(formula)
+
+      expect do
+        installer.build
+      end.to raise_error(CannotInstallFormulaError, /source code not found/)
     end
   end
 end

@@ -1,3 +1,4 @@
+# typed: false
 # frozen_string_literal: true
 
 RSpec.describe Cask::Installer, :cask do
@@ -83,6 +84,13 @@ RSpec.describe Cask::Installer, :cask do
       expect do
         described_class.new(no_checksum, require_sha: true).install
       end.to raise_error(/--require-sha/)
+    end
+
+    it "fails to install if Linux is required" do
+      linux_cask = Cask::CaskLoader.load("with-depends-on-linux-bare")
+      expect do
+        described_class.new(linux_cask).check_stanza_os_requirements
+      end.to raise_error(Cask::CaskError, "Linux is required for this software.")
     end
 
     it "installs fine if sha256 :no_check is used with --require-sha and --force" do
@@ -243,6 +251,34 @@ RSpec.describe Cask::Installer, :cask do
 
         described_class.new(caffeine).install
         expect(Cask::CaskLoader.load(path)).to be_installed
+      end
+    end
+
+    context "when loaded from the api with unsupported requirements" do
+      let(:cask) { Cask::CaskLoader.load(cask_path("with-preflight")) }
+      let(:download_queue) { instance_double(Homebrew::DownloadQueue, enqueue: nil) }
+      let(:macos_requirement) { cask.depends_on.macos }
+
+      before do
+        allow(macos_requirement).to receive(:satisfied?).and_return(false)
+        allow(macos_requirement).to receive(:message).with(type: :cask).and_return("macOS is required")
+        allow(cask).to receive(:loaded_from_api?).and_return(true)
+      end
+
+      it "checks requirements before enqueueing downloads" do
+        expect(Homebrew::API::Cask).not_to receive(:source_download)
+
+        expect do
+          described_class.new(cask, download_queue:).enqueue_downloads
+        end.to raise_error(Cask::CaskError, "macOS is required")
+      end
+
+      it "checks requirements before loading the source cask during fetch" do
+        expect(Homebrew::API::Cask).not_to receive(:source_download_cask)
+
+        expect do
+          described_class.new(cask).fetch
+        end.to raise_error(Cask::CaskError, "macOS is required")
       end
     end
 

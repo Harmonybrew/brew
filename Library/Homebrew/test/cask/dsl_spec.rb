@@ -1,3 +1,4 @@
+# typed: false
 # frozen_string_literal: true
 
 RSpec.describe Cask::DSL, :cask, :no_api do
@@ -156,6 +157,29 @@ RSpec.describe Cask::DSL, :cask, :no_api do
       it "returns false" do
         expect(cask.autobump?).to be(false)
         expect(cask.no_autobump_message).to eq("some reason")
+      end
+    end
+
+    context "when used in an unofficial tap" do
+      it "raises an error" do
+        expect do
+          Cask::Cask.new("test-cask", tap: Tap.fetch("someone", "repo")) do
+            no_autobump! because: "some reason"
+          end
+        end.to raise_error(Cask::CaskInvalidError, /official Homebrew taps/)
+      end
+
+      it "does not raise for internal no_autobump! usage from common DSL stanzas" do
+        expect do
+          Cask::Cask.new("test-cask", tap: Tap.fetch("someone", "repo")) do
+            version :latest
+            url "https://brew.sh/TestCask.dmg"
+            livecheck do
+              url "https://brew.sh/TestCask.plist"
+              strategy :extract_plist
+            end
+          end
+        end.not_to raise_error
       end
     end
   end
@@ -414,6 +438,25 @@ RSpec.describe Cask::DSL, :cask, :no_api do
   end
 
   describe "depends_on macos" do
+    context "when bare :macos is used without a version" do
+      let(:token) { "with-depends-on-macos-bare" }
+
+      it "creates a MacOSRequirement without a version" do
+        macos_requirement = cask.depends_on.macos
+        expect(macos_requirement).to be_a(MacOSRequirement)
+        expect(macos_requirement.version_specified?).to be false
+        expect(macos_requirement.to_h).to eq({})
+      end
+    end
+
+    context "when a symbol is used" do
+      let(:token) { "with-depends-on-macos-symbol" }
+
+      it "creates a minimum MacOSRequirement" do
+        expect(cask.depends_on.macos).to eq(MacOSRequirement.new([MacOS.version.to_sym], comparator: ">="))
+      end
+    end
+
     context "when the depends_on macos value is invalid" do
       let(:token) { "invalid-depends-on-macos-bad-release" }
 
@@ -424,6 +467,58 @@ RSpec.describe Cask::DSL, :cask, :no_api do
 
     context "when there are conflicting depends_on macos forms" do
       let(:token) { "invalid-depends-on-macos-conflicting-forms" }
+
+      it "refuses to load" do
+        expect { cask }.to raise_error(Cask::CaskInvalidError)
+      end
+    end
+
+    context "when bare macOS and a macOS version are used" do
+      let(:token) { "invalid-depends-on-macos-bare-and-version" }
+
+      it "refuses to load" do
+        expect { cask }.to raise_error(Cask::CaskInvalidError)
+      end
+    end
+  end
+
+  describe "depends_on linux" do
+    context "when bare :linux is used" do
+      let(:token) { "with-depends-on-linux-bare" }
+
+      it "creates a LinuxRequirement" do
+        expect(cask.depends_on.linux).to be_a(LinuxRequirement)
+      end
+    end
+
+    context "when macOS and Linux are both required" do
+      let(:token) { "invalid-depends-on-macos-and-linux" }
+
+      it "refuses to load" do
+        expect { cask }.to raise_error(Cask::CaskInvalidError)
+      end
+    end
+  end
+
+  describe "depends_on maximum_macos" do
+    context "when a symbol is used" do
+      let(:token) { "with-depends-on-maximum-macos" }
+
+      it "creates a maximum MacOSRequirement" do
+        expect(cask.depends_on.maximum_macos).to eq(MacOSRequirement.new([:tahoe], comparator: "<="))
+      end
+    end
+
+    context "when the comparator is not an upper bound" do
+      let(:token) { "invalid-depends-on-maximum-macos-comparator" }
+
+      it "refuses to load" do
+        expect { cask }.to raise_error(Cask::CaskInvalidError)
+      end
+    end
+
+    context "when multiple values are used" do
+      let(:token) { "invalid-depends-on-maximum-macos-array" }
 
       it "refuses to load" do
         expect { cask }.to raise_error(Cask::CaskInvalidError)

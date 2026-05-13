@@ -2,6 +2,7 @@
 # frozen_string_literal: true
 
 require "digest/sha2"
+require "uri"
 require "cachable"
 require "tab"
 require "utils"
@@ -10,7 +11,6 @@ require "utils/output"
 require "utils/path"
 require "service"
 require "utils/curl"
-require "deprecate_disable"
 require "extend/hash/deep_transform_values"
 require "extend/hash/keys"
 require "tap"
@@ -19,9 +19,15 @@ require "tap"
 # It is not meant to be used directly from formulae.
 module Formulary
   extend Context
+  extend T::Generic
   extend Cachable
   extend Utils::Output::Mixin
   include Utils::Output::Mixin
+
+  # Sorbet type members are mutable by design and cannot be frozen.
+  # rubocop:disable Style/MutableConstant
+  Cache = type_template { { fixed: T::Hash[String, T.untyped] } }
+  # rubocop:enable Style/MutableConstant
 
   ALLOWED_URL_SCHEMES = %w[file].freeze
   private_constant :ALLOWED_URL_SCHEMES
@@ -208,9 +214,10 @@ module Formulary
       api_source:     T::Hash[String, T.untyped],
       tap_git_head:   String,
       flags:          T::Array[String],
+      internal_api:   T::Boolean,
     ).returns(T.class_of(Formula))
   }
-  def self.load_formula_from_struct!(name, formula_struct, api_source:, tap_git_head:, flags:)
+  def self.load_formula_from_struct!(name, formula_struct, api_source:, tap_git_head:, flags:, internal_api: false)
     namespace = :"FormulaNamespaceAPI#{namespace_key(api_source.to_json)}"
 
     mod = Module.new
@@ -224,6 +231,7 @@ module Formulary
 
     klass = Class.new(::Formula) do
       @loaded_from_api = T.let(true, T.nilable(T::Boolean))
+      @loaded_from_internal_api = T.let(internal_api, T.nilable(T::Boolean))
       @api_source = T.let(api_source, T.nilable(T::Hash[String, T.untyped]))
 
       desc formula_struct.desc
@@ -375,7 +383,7 @@ module Formulary
         f.active_spec = resolved_spec if f.send(resolved_spec)
         f.build = tab
         if f.head? && tab.tabfile
-          k = Keg.new(tab.tabfile.parent)
+          k = Keg.new(T.must(tab.tabfile).parent)
           f.version.update_commit(k.version.version.commit) if k.version.head?
         end
       end
@@ -671,6 +679,13 @@ module Formulary
 
       return unless (name_tap_type = Formulary.tap_formula_name_type(ref, warn:))
 
+      loader_from_name_tap_type(ref, name_tap_type)
+    end
+
+    sig {
+      params(ref: String, name_tap_type: [String, Tap, T.nilable(Symbol)]).returns(T.nilable(T.attached_class))
+    }
+    def self.loader_from_name_tap_type(ref, name_tap_type)
       name, tap, type = name_tap_type
       path = Formulary.find_formula_in_tap(name, tap)
 
@@ -724,6 +739,8 @@ module Formulary
 
   # Loads a formula from a name, as long as it exists only in a single tap.
   class FromNameLoader < FromTapLoader
+    extend ::Utils::Output::Mixin
+
     sig {
       override.params(ref: T.any(String, Pathname, URI::Generic), from: T.nilable(Symbol), warn: T::Boolean)
               .returns(T.nilable(T.attached_class))
@@ -732,12 +749,23 @@ module Formulary
       return unless ref.is_a?(String)
       return unless ref.match?(/\A#{HOMEBREW_TAP_FORMULA_NAME_REGEX}\Z/o)
 
-      name = ref
+      name = ref.downcase
 
       # If it exists in the default tap, never treat it as ambiguous with another tap.
-      if (core_tap = CoreTap.instance).installed? &&
-         (core_loader = super("#{core_tap}/#{name}", warn:))&.path&.exist?
-        return core_loader
+      if (core_tap = CoreTap.instance).installed? && (name_tap_type = Formulary.tap_formula_name_type(
+        "#{core_tap}/#{name}", warn: false
+      ))
+        migrated_name, migrated_tap, type = name_tap_type
+
+        if warn && [:rename, :migration].include?(type) &&
+           !(type == :migration && migrated_tap.core_cask_tap?)
+          opoo "Formula #{name} was renamed to " \
+               "#{migrated_tap.core_tap? ? migrated_name : "#{migrated_tap}/#{migrated_name}"}."
+        end
+
+        if (core_loader = loader_from_name_tap_type("#{core_tap}/#{name}", name_tap_type))&.path&.exist?
+          return core_loader
+        end
       end
 
       loaders = Tap.select { |tap| tap.installed? && !tap.core_tap? }
@@ -905,7 +933,8 @@ module Formulary
 
       raise FormulaUnavailableError, name if api_source.nil?
 
-      Formulary.load_formula_from_struct!(name, formula_struct, api_source:, tap_git_head:, flags:)
+      Formulary.load_formula_from_struct!(name, formula_struct, api_source:, tap_git_head:, flags:,
+                                          internal_api: true)
     end
   end
 
@@ -1085,31 +1114,6 @@ module Formulary
                          .get_formula(spec, alias_path:, force_bottle:, flags:, ignore_errors:)
   end
 
-  # Return a {Formula} instance directly from JSON contents.
-  sig {
-    params(
-      name:          String,
-      contents:      T::Hash[String, T.untyped],
-      spec:          Symbol,
-      alias_path:    T.nilable(Pathname),
-      force_bottle:  T::Boolean,
-      flags:         T::Array[String],
-      ignore_errors: T::Boolean,
-    ).returns(Formula)
-  }
-  def self.from_json_contents(
-    name,
-    contents,
-    spec = :stable,
-    alias_path: nil,
-    force_bottle: false,
-    flags: [],
-    ignore_errors: false
-  )
-    FormulaJSONContentsLoader.new(name, contents)
-                             .get_formula(spec, alias_path:, force_bottle:, flags:, ignore_errors:)
-  end
-
   sig { params(ref: String).returns(Pathname) }
   def self.to_rack(ref)
     # If using a fully-scoped reference, check if the formula can be resolved.
@@ -1152,7 +1156,7 @@ module Formulary
     if (possible_alias = tap.alias_table[alias_table_key].presence)
       # FIXME: Remove the need to split the name and instead make
       #        the alias table only contain short names.
-      name = possible_alias.split("/").fetch(-1)
+      name = Utils.name_from_full_name(possible_alias)
       type = :alias
     elsif (new_name = tap.formula_renames[name].presence)
       old_name = tap.core_tap? ? name : tapped_name
@@ -1170,7 +1174,6 @@ module Formulary
           new_name = new_tap_name
         end
       end
-      new_tap.ensure_installed!
       new_tapped_name = "#{new_tap}/#{new_name}"
 
       if tapped_name != new_tapped_name

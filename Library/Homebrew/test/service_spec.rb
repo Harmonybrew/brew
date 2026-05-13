@@ -1,3 +1,4 @@
+# typed: false
 # frozen_string_literal: true
 
 require "formula"
@@ -1071,7 +1072,7 @@ RSpec.describe Homebrew::Service do
         WantedBy=timers.target
 
         [Timer]
-        Unit=homebrew.formula_name
+        Unit=homebrew.formula_name.service
         OnUnitActiveSec=5
       SYSTEMD
       expect(unit).to eq(unit_expect)
@@ -1094,7 +1095,7 @@ RSpec.describe Homebrew::Service do
         WantedBy=timers.target
 
         [Timer]
-        Unit=homebrew.formula_name
+        Unit=homebrew.formula_name.service
 
       SYSTEMD
       expect(unit).to eq(unit_expect)
@@ -1116,13 +1117,13 @@ RSpec.describe Homebrew::Service do
 
     it "returns valid cron timers" do
       styles = {
-        "@hourly":   "*-*-*-* *:00:00",
-        "@daily":    "*-*-*-* 00:00:00",
-        "@weekly":   "0-*-*-* 00:00:00",
-        "@monthly":  "*-*-*-1 00:00:00",
-        "@yearly":   "*-*-1-1 00:00:00",
-        "@annually": "*-*-1-1 00:00:00",
-        "5 5 5 5 5": "5-*-5-5 05:05:00",
+        "@hourly":   "*-*-* *:00:00",
+        "@daily":    "*-*-* 00:00:00",
+        "@weekly":   "Sun *-*-* 00:00:00",
+        "@monthly":  "*-*-1 00:00:00",
+        "@yearly":   "*-1-1 00:00:00",
+        "@annually": "*-1-1 00:00:00",
+        "5 5 5 5 5": "Fri *-5-5 05:05:00",
       }
 
       styles.each do |cron, calendar|
@@ -1143,7 +1144,7 @@ RSpec.describe Homebrew::Service do
           WantedBy=timers.target
 
           [Timer]
-          Unit=homebrew.formula_name
+          Unit=homebrew.formula_name.service
           Persistent=true
           OnCalendar=#{calendar}
         SYSTEMD
@@ -1234,76 +1235,92 @@ RSpec.describe Homebrew::Service do
       expect(command).to eq(["#{HOMEBREW_PREFIX}/opt/#{name}/bin/beanstalkd", "test"])
     end
 
-    it "returns @run data on Linux", :needs_linux do
-      f = stub_formula do
-        service do
-          run linux: [opt_bin/"beanstalkd", "test"]
-          run_type :immediate
+    context "when simulating Linux" do
+      around do |example|
+        Homebrew::SimulateSystem.with(os: :linux) do
+          example.run
         end
       end
 
-      command = f.service.command
-      expect(command).to eq(["#{HOMEBREW_PREFIX}/opt/#{name}/bin/beanstalkd", "test"])
+      it "returns @run data" do
+        f = stub_formula do
+          service do
+            run linux: [opt_bin/"beanstalkd", "test"]
+            run_type :immediate
+          end
+        end
+
+        command = f.service.command
+        expect(command).to eq(["#{HOMEBREW_PREFIX}/opt/#{name}/bin/beanstalkd", "test"])
+      end
+
+      it "returns empty for macOS-only commands" do
+        f = stub_formula do
+          service do
+            run macos: [opt_bin/"beanstalkd", "test"]
+            run_type :immediate
+          end
+        end
+
+        command = f.service.command
+        expect(command).to be_empty
+      end
+
+      it "returns the Linux command when both OS commands are defined" do
+        f = stub_formula do
+          service do
+            run macos: [opt_bin/"beanstalkd", "test", "macos"], linux: [opt_bin/"beanstalkd", "test", "linux"]
+            run_type :immediate
+          end
+        end
+
+        command = f.service.command
+        expect(command).to eq(["#{HOMEBREW_PREFIX}/opt/#{name}/bin/beanstalkd", "test", "linux"])
+      end
     end
 
-    it "returns empty on Linux", :needs_linux do
-      f = stub_formula do
-        service do
-          run macos: [opt_bin/"beanstalkd", "test"]
-          run_type :immediate
+    context "when simulating macOS" do
+      around do |example|
+        Homebrew::SimulateSystem.with(os: :macos) do
+          example.run
         end
       end
 
-      command = f.service.command
-      expect(command).to be_empty
-    end
-
-    it "returns @run data on macOS", :needs_macos do
-      f = stub_formula do
-        service do
-          run macos: [opt_bin/"beanstalkd", "test"]
-          run_type :immediate
+      it "returns @run data" do
+        f = stub_formula do
+          service do
+            run macos: [opt_bin/"beanstalkd", "test"]
+            run_type :immediate
+          end
         end
+
+        command = f.service.command
+        expect(command).to eq(["#{HOMEBREW_PREFIX}/opt/#{name}/bin/beanstalkd", "test"])
       end
 
-      command = f.service.command
-      expect(command).to eq(["#{HOMEBREW_PREFIX}/opt/#{name}/bin/beanstalkd", "test"])
-    end
-
-    it "returns empty on macOS", :needs_macos do
-      f = stub_formula do
-        service do
-          run linux: [opt_bin/"beanstalkd", "test"]
-          run_type :immediate
+      it "returns empty for Linux-only commands" do
+        f = stub_formula do
+          service do
+            run linux: [opt_bin/"beanstalkd", "test"]
+            run_type :immediate
+          end
         end
+
+        command = f.service.command
+        expect(command).to be_empty
       end
 
-      command = f.service.command
-      expect(command).to be_empty
-    end
-
-    it "returns appropriate @run data on Linux", :needs_linux do
-      f = stub_formula do
-        service do
-          run macos: [opt_bin/"beanstalkd", "test", "macos"], linux: [opt_bin/"beanstalkd", "test", "linux"]
-          run_type :immediate
+      it "returns the macOS command when both OS commands are defined" do
+        f = stub_formula do
+          service do
+            run macos: [opt_bin/"beanstalkd", "test", "macos"], linux: [opt_bin/"beanstalkd", "test", "linux"]
+            run_type :immediate
+          end
         end
+
+        command = f.service.command
+        expect(command).to eq(["#{HOMEBREW_PREFIX}/opt/#{name}/bin/beanstalkd", "test", "macos"])
       end
-
-      command = f.service.command
-      expect(command).to eq(["#{HOMEBREW_PREFIX}/opt/#{name}/bin/beanstalkd", "test", "linux"])
-    end
-
-    it "returns appropriate @run data on macOS", :needs_macos do
-      f = stub_formula do
-        service do
-          run macos: [opt_bin/"beanstalkd", "test", "macos"], linux: [opt_bin/"beanstalkd", "test", "linux"]
-          run_type :immediate
-        end
-      end
-
-      command = f.service.command
-      expect(command).to eq(["#{HOMEBREW_PREFIX}/opt/#{name}/bin/beanstalkd", "test", "macos"])
     end
   end
 

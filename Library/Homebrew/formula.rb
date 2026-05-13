@@ -14,6 +14,7 @@ require "utils/gzip"
 require "utils/inreplace"
 require "utils/shebang"
 require "utils/shell"
+require "utils/shell_completion"
 require "utils/git_repository"
 require "build_environment"
 require "build_options"
@@ -43,6 +44,7 @@ require "api"
 require "api_hashable"
 require "utils/output"
 require "pypi_packages"
+require "time"
 
 # A formula provides instructions and metadata for Homebrew to install a piece
 # of software. Every Homebrew formula is a {Formula}.
@@ -82,10 +84,16 @@ class Formula
   include OnSystem::MacOSAndLinux
   include Homebrew::Livecheck::Constants
   extend Forwardable
+  extend T::Generic
   extend Cachable
   extend APIHashable
   extend T::Helpers
   extend Utils::Output::Mixin
+
+  # Sorbet type members are mutable by design and cannot be frozen.
+  # rubocop:disable Style/MutableConstant
+  Cache = type_template { { fixed: T::Hash[Symbol, T.untyped] } }
+  # rubocop:enable Style/MutableConstant
 
   abstract!
 
@@ -138,7 +146,7 @@ class Formula
   # The {Tap} instance associated with this {Formula}.
   # If it's `nil`, then this formula is loaded from a path or URL.
   #
-  # @api internal
+  # @api public
   sig { returns(T.nilable(Tap)) }
   attr_reader :tap
 
@@ -146,7 +154,7 @@ class Formula
   # This contains all the attributes (e.g. URL, checksum) that apply to the
   # stable version of this formula.
   #
-  # @api internal
+  # @api public
   sig { returns(T.nilable(SoftwareSpec)) }
   attr_reader :stable
 
@@ -156,6 +164,7 @@ class Formula
   # commit in the version control system.
   # `nil` if there is no HEAD version.
   #
+  # @api public
   # @see #stable
   sig { returns(T.nilable(SoftwareSpec)) }
   attr_reader :head
@@ -179,27 +188,37 @@ class Formula
 
   # Used for creating new Homebrew versions of software without new upstream
   # versions.
+  #
+  # @api public
   # @see .revision=
   sig { returns(Integer) }
   attr_reader :revision
 
   # Used to change version schemes for packages.
+  #
+  # @api public
   # @see .version_scheme=
   sig { returns(Integer) }
   attr_reader :version_scheme
 
   # Used to indicate API/ABI compatibility for dependencies.
+  #
+  # @api public
   # @see .compatibility_version=
   sig { returns(T.nilable(Integer)) }
   attr_reader :compatibility_version
 
   # The current working directory during builds.
   # Will only be non-`nil` inside {#install}.
+  #
+  # @api public
   sig { returns(T.nilable(Pathname)) }
   attr_reader :buildpath
 
   # The current working directory during tests.
   # Will only be non-`nil` inside {.test}.
+  #
+  # @api public
   sig { returns(T.nilable(Pathname)) }
   attr_reader :testpath
 
@@ -266,7 +285,7 @@ class Formula
 
     @force_bottle = force_bottle
 
-    @tap = T.let(tap, T.nilable(Tap))
+    @tap = tap
     @tap ||= if path == Formulary.core_path(name)
       CoreTap.instance
     else
@@ -434,6 +453,11 @@ class Formula
   sig { returns(T.nilable(String)) }
   def full_installed_alias_name = full_name_with_optional_tap(installed_alias_name)
 
+  sig { returns(Tap) }
+  def tap!
+    tap || raise("Formula tap is nil")
+  end
+
   sig { returns(Pathname) }
   def tap_path
     return path unless (t = tap)
@@ -446,6 +470,7 @@ class Formula
   # The path that was specified to find this formula.
   sig { returns(T.nilable(Pathname)) }
   def specified_path
+    return Homebrew::API::Internal.cached_packages_json_file_path if loaded_from_internal_api?
     return Homebrew::API::Formula.cached_json_file_path if loaded_from_api?
     return alias_path if alias_path&.exist?
 
@@ -559,11 +584,6 @@ class Formula
   # @see .autobump?
   delegate autobump?: :"self.class"
 
-  # Is a `no_autobump!` method defined?
-  # @!method no_autobump_defined?
-  # @see .no_autobump_defined?
-  delegate no_autobump_defined?: :"self.class"
-
   delegate no_autobump_message: :"self.class"
 
   # Is a service specification defined for the software?
@@ -589,6 +609,11 @@ class Formula
   # @!method loaded_from_api?
   # @see .loaded_from_api?
   delegate loaded_from_api?: :"self.class"
+
+  # Whether this formula was loaded using the internal formulae.brew.sh API.
+  # @!method loaded_from_internal_api?
+  # @see .loaded_from_internal_api?
+  delegate loaded_from_internal_api?: :"self.class"
 
   # The API source data used to load this formula.
   # Returns `nil` if the formula was not loaded from the API.
@@ -760,7 +785,7 @@ class Formula
       Formula[formula_name]
     rescue FormulaUnavailableError
       nil
-    end
+    end.uniq(&:full_name)
   end
 
   sig { params(path: Pathname).returns(T.nilable(T.any(String, Symbol))) }
@@ -851,7 +876,7 @@ class Formula
   def aliases
     @aliases ||= T.let(
       if (tap = self.tap)
-        tap.alias_reverse_table.fetch(full_name, []).map { it.split("/").fetch(-1) }
+        tap.alias_reverse_table.fetch(full_name, []).map { Utils.name_from_full_name(it) }
       else
         []
       end, T.nilable(T::Array[String])
@@ -864,7 +889,7 @@ class Formula
 
   # The {Dependency}s for the currently active {SoftwareSpec}.
   #
-  # @api internal
+  # @api public
   delegate deps: :active_spec
 
   # The declared {Dependency}s for the currently active {SoftwareSpec} (i.e. including those provided by macOS).
@@ -903,7 +928,7 @@ class Formula
   # exists and is not empty.
   sig { returns(T::Boolean) }
   def latest_version_installed?
-    (dir = latest_installed_prefix).directory? && !dir.children.empty?
+    (dir = latest_installed_prefix).directory? && !dir.empty?
   end
 
   # If at least one version of {Formula} is installed.
@@ -1457,6 +1482,8 @@ class Formula
   def systemd_timer_path = (any_installed_prefix || opt_prefix)/"#{service_name}.timer"
 
   # The service specification for the software.
+  #
+  # @api public
   sig { returns(Homebrew::Service) }
   def service
     @service ||= T.let(Homebrew::Service.new(self, &self.class.service), T.nilable(Homebrew::Service))
@@ -1770,6 +1797,9 @@ class Formula
     false
   end
 
+  # Applies all patches in the {.patchlist} to the source tree.
+  #
+  # @api public
   sig { void }
   def patch
     return if patchlist.empty?
@@ -1995,6 +2025,8 @@ class Formula
     [name, *oldnames, *aliases].compact
   end
 
+  # The string representation of this {Formula}, returning its {#name}.
+  #
   # @api public
   sig { returns(String) }
   def to_s = name
@@ -2125,6 +2157,9 @@ class Formula
   }
   def std_pip_args(prefix: self.prefix, build_isolation: false)
     args = ["--verbose", "--no-deps", "--no-binary=:all:", "--ignore-installed", "--no-compile"]
+    # Delay packages published in the last day so builds are less likely to
+    # install a freshly compromised PyPI release.
+    args << "--uploaded-prior-to=#{(Time.now.utc - (24 * 60 * 60)).iso8601(0)}"
     args << "--prefix=#{prefix}" if prefix
     args << "--no-build-isolation" unless build_isolation
     args
@@ -2407,7 +2442,7 @@ class Formula
   def generate_completions_from_executable(*commands,
                                            base_name: nil,
                                            shell_parameter_format: nil,
-                                           shells: default_completion_shells(shell_parameter_format))
+                                           shells: Utils::ShellCompletion.default_completion_shells(shell_parameter_format))
     executable = commands.first.to_s
     base_name ||= File.basename(executable) if executable.start_with?(bin.to_s, sbin.to_s)
     base_name ||= name
@@ -2423,75 +2458,17 @@ class Formula
       popen_read_env = { "SHELL" => shell.to_s }
       script_path = completion_script_path_map[shell]
 
-      shell_parameter = completion_shell_parameter(
+      shell_parameter = Utils::ShellCompletion.completion_shell_parameter(
         shell_parameter_format,
         shell,
         executable,
         popen_read_env,
       )
 
-      popen_read_args = %w[]
-      popen_read_args << commands
-      popen_read_args << shell_parameter if shell_parameter.present?
-      popen_read_args.flatten!
-
-      popen_read_options = {}
-      popen_read_options[:err] = :err unless ENV["HOMEBREW_STDERR"]
-
       script_path.dirname.mkpath
-      script_path.write Utils.safe_popen_read(popen_read_env, *popen_read_args, **popen_read_options)
+      script_path.write Utils::ShellCompletion.generate_completion_output(commands, shell_parameter, popen_read_env)
     end
   end
-
-  sig { params(format: T.nilable(T.any(Symbol, String))).returns(T::Array[Symbol]) }
-  def default_completion_shells(format)
-    case format
-    when :cobra, :typer
-      [:bash, :zsh, :fish, :pwsh]
-    else
-      [:bash, :zsh, :fish]
-    end
-  end
-  private :default_completion_shells
-
-  sig {
-    params(
-      format:     T.nilable(T.any(Symbol, String)),
-      shell:      Symbol,
-      executable: String,
-      env:        T::Hash[String, String],
-    ).returns(T.nilable(T.any(String, T::Array[String])))
-  }
-  def completion_shell_parameter(format, shell, executable, env)
-    # Go's cobra and Rust's clap accept "powershell".
-    shell_parameter = (shell == :pwsh) ? "powershell" : shell.to_s
-
-    case format
-    when nil
-      shell_parameter
-    when :arg
-      "--shell=#{shell_parameter}"
-    when :clap
-      env["COMPLETE"] = shell_parameter
-      nil
-    when :click
-      prog_name = File.basename(executable).upcase.tr("-", "_")
-      env["_#{prog_name}_COMPLETE"] = "#{shell_parameter}_source"
-      nil
-    when :cobra
-      ["completion", shell_parameter]
-    when :flag
-      "--#{shell_parameter}"
-    when :none
-      nil
-    when :typer
-      env["_TYPER_COMPLETE_TEST_DISABLE_SHELL_DETECTION"] = "1"
-      ["--show-completion", shell_parameter]
-    else
-      "#{format}#{shell}"
-    end
-  end
-  private :completion_shell_parameter
 
   # An array of all core {Formula} names.
   sig { returns(T::Array[String]) }
@@ -2515,7 +2492,7 @@ class Formula
   sig { returns(T::Array[String]) }
   def self.names
     @names ||= T.let((core_names + tap_names.map do |name|
-      name.split("/").fetch(-1)
+      Utils.name_from_full_name(name)
     end).uniq.sort, T.nilable(T::Array[String]))
   end
 
@@ -2535,7 +2512,7 @@ class Formula
 
     (core_names + tap_files).filter_map do |name_or_file|
       Formulary.factory(name_or_file)
-    rescue FormulaUnavailableError, FormulaUnreadableError => e
+    rescue FormulaUnavailableError, FormulaUnreadableError, FormulaSpecificationError => e
       # Don't let one broken formula break commands. But do complain.
       onoe "Failed to import: #{name_or_file}"
       $stderr.puts e
@@ -2601,7 +2578,7 @@ class Formula
   sig { returns(T::Array[String]) }
   def self.aliases
     @aliases ||= T.let((core_aliases + tap_aliases.map do |name|
-      name.split("/").fetch(-1)
+      Utils.name_from_full_name(name)
     end).uniq.sort, T.nilable(T::Array[String]))
   end
 
@@ -2642,7 +2619,22 @@ class Formula
   # Redefined in `extend/os`.
   sig { returns(T::Boolean) }
   def valid_platform?
-    requirements.none?(MacOSRequirement) && requirements.none?(LinuxRequirement)
+    supports_macos? && supports_linux?
+  end
+
+  sig { returns(T::Boolean) }
+  def supports_macos?
+    return false if active_spec.depends_on_linux_set_top_level
+
+    requirements.none?(LinuxRequirement)
+  end
+
+  sig { returns(T::Boolean) }
+  def supports_linux?
+    return true if active_spec.depends_on_linux_set_top_level
+    return false if active_spec.depends_on_macos_set_top_level?
+
+    requirements.none? { |r| r.is_a?(MacOSRequirement) && !r.version_specified? }
   end
 
   sig { params(options: T::Hash[Symbol, String]).void }
@@ -2673,7 +2665,17 @@ class Formula
   # means if `a` depends on `b` then `b` will be ordered before `a` in this list.
   #
   # @api internal
-  sig { params(block: T.nilable(T.proc.params(arg0: Formula, arg1: Dependency).void)).returns(T::Array[Dependency]) }
+  T::Sig::WithoutRuntime.sig {
+    # CaskDependent may not be initialized yet, so we don't use a runtime sig
+    params(
+      block: T.nilable(
+        T.proc.params(
+          arg0: T.any(Formula, CaskDependent),
+          arg1: Dependency,
+        ).returns(T.nilable(Symbol)),
+      ),
+    ).returns(T::Array[Dependency])
+  }
   def recursive_dependencies(&block)
     cache_key = "Formula#recursive_dependencies"
     if block
@@ -2688,7 +2690,17 @@ class Formula
   # The full set of {Requirements} for this formula's dependency tree.
   #
   # @api internal
-  sig { params(block: T.nilable(T.proc.params(arg0: Formula, arg1: Requirement).void)).returns(Requirements) }
+  T::Sig::WithoutRuntime.sig {
+    # CaskDependent may not be initialized yet, so we don't use a runtime sig
+    params(
+      block: T.nilable(
+        T.proc.params(
+          arg0: T.any(Formula, CaskDependent, SoftwareSpec),
+          arg1: Requirement,
+        ).returns(T.nilable(Symbol)),
+      ),
+    ).returns(Requirements)
+  }
   def recursive_requirements(&block)
     cache_key = "Formula#recursive_requirements" unless block
     Requirement.expand(self, cache_key:, &block)
@@ -2803,16 +2815,28 @@ class Formula
   end
 
   # Returns a list of formulae depended on by this formula that aren't
-  # installed.
+  # installed. Only trusts tab data for dependency information; when the tab
+  # has no runtime dependency data (nil or empty), returns empty rather
+  # than falling back to formula definitions.
+  # This prevents stale or missing tab data from incorrectly blocking
+  # uninstalls.
   sig { params(hide: T::Array[String]).returns(T::Array[Dependency]) }
   def missing_dependencies(hide: [])
-    runtime_dependencies(read_from_tab: true, undeclared: true).select do |f|
-      hide.include?(f.name) || f.to_installed_formula.installed_prefixes.none?
+    tab_deps = any_installed_keg&.runtime_dependencies
+    return [] if tab_deps.blank?
+
+    tab_deps.filter_map do |d|
+      full_name = d["full_name"]
+      next if full_name.blank?
+
+      # Use base name to check the cellar directly, avoiding Formulary.resolve.
+      # A dep is "missing" if it's in the hide list (pretend uninstalled) or
+      # genuinely not installed in the cellar.
+      base_name = Utils.name_from_full_name(full_name)
+      next if hide.exclude?(base_name) && (HOMEBREW_CELLAR/base_name).directory?
+
+      Dependency.new(full_name)
     end
-  # If we're still getting unavailable formulae at this stage the best we can
-  # do is just return no results.
-  rescue FormulaUnavailableError
-    []
   end
 
   sig { returns(T.nilable(String)) }
@@ -2916,14 +2940,13 @@ class Formula
     hsh["installed"] = installed_kegs.sort_by(&:scheme_and_version).map do |keg|
       tab = keg.tab
       {
-        "version"                 => keg.version.to_s,
-        "used_options"            => tab.used_options.as_flags,
-        "built_as_bottle"         => tab.built_as_bottle,
-        "poured_from_bottle"      => tab.poured_from_bottle,
-        "time"                    => tab.time,
-        "runtime_dependencies"    => tab.runtime_dependencies,
-        "installed_as_dependency" => tab.installed_as_dependency,
-        "installed_on_request"    => tab.installed_on_request,
+        "version"              => keg.version.to_s,
+        "used_options"         => tab.used_options.as_flags,
+        "built_as_bottle"      => tab.built_as_bottle,
+        "poured_from_bottle"   => tab.poured_from_bottle,
+        "time"                 => tab.time,
+        "runtime_dependencies" => tab.runtime_dependencies,
+        "installed_on_request" => tab.installed_on_request,
       }
     end
 
@@ -2938,6 +2961,10 @@ class Formula
 
   sig { returns(T::Hash[String, T.untyped]) }
   def to_hash_with_variations
+    if loaded_from_internal_api?
+      raise UsageError, "Cannot call #to_hash_with_variations on formulae loaded from the internal API"
+    end
+
     hash = to_hash
 
     # Take from API, merging in local install status.
@@ -3202,6 +3229,10 @@ class Formula
     method(:test).owner != Formula
   end
 
+  # This method is overridden in {Formula} subclasses to provide the
+  # test instructions. Called by `brew test`.
+  #
+  # @api public
   sig {
     # TODO: replace `returns(BasicObject)` with `void` after dropping `return false` handling in test
     returns(BasicObject)
@@ -3226,6 +3257,8 @@ class Formula
   #   system "make", "install"
   # end
   # ```
+  #
+  # @api public
   sig { void }
   def install; end
 
@@ -3288,13 +3321,13 @@ class Formula
       cache_timestamp = Time.now
     end
     Dependency.expand(self, cache_key:, cache_timestamp:) do |_, dependency|
-      Dependency.prune if dependency.build?
+      next Dependable::PRUNE if dependency.build?
       next if dependency.required?
 
       if build.any_args_or_options?
-        Dependency.prune if build.without?(dependency)
+        next Dependable::PRUNE if build.without?(dependency)
       elsif !dependency.recommended?
-        Dependency.prune
+        next Dependable::PRUNE
       end
     end
   ensure
@@ -3311,7 +3344,8 @@ class Formula
     return [] unless keg
 
     CacheStoreDatabase.use(:linkage) do |db|
-      linkage_checker = LinkageChecker.new(keg, self, cache_db: db)
+      typed_db = T.cast(db, CacheStoreDatabase[String, T::Hash[T.any(String, Symbol), T.anything]])
+      linkage_checker = LinkageChecker.new(keg, self, cache_db: typed_db)
       linkage_checker.undeclared_deps.map { |n| Dependency.new(n) }
     end
   end
@@ -3690,6 +3724,7 @@ class Formula
         @skip_clean_paths = T.let(Set.new, T.nilable(T::Set[T.any(String, Symbol)]))
         @link_overwrite_paths = T.let(Set.new, T.nilable(T::Set[String]))
         @loaded_from_api = T.let(false, T.nilable(T::Boolean))
+        @loaded_from_internal_api = T.let(false, T.nilable(T::Boolean))
         @api_source = T.let(nil, T.nilable(T::Hash[String, T.untyped]))
         @on_system_blocks_exist = T.let(false, T.nilable(T::Boolean))
         @network_access_allowed = T.let(SUPPORTED_NETWORK_ACCESS_PHASES.to_h do |phase|
@@ -3717,6 +3752,10 @@ class Formula
     # Whether this formula was loaded using the formulae.brew.sh API.
     sig { returns(T::Boolean) }
     def loaded_from_api? = !!@loaded_from_api
+
+    # Whether this formula was loaded using the internal formulae.brew.sh API.
+    sig { returns(T::Boolean) }
+    def loaded_from_internal_api? = !!@loaded_from_internal_api
 
     # Whether this formula was loaded using the formulae.brew.sh API.
     sig { returns(T.nilable(T::Hash[String, T.untyped])) }
@@ -4164,6 +4203,8 @@ class Formula
     # ```ruby
     # head "https://hg.is.awesome.but.git.has.won.example.com/", using: :hg
     # ```
+    #
+    # @api public
     sig {
       params(val: T.nilable(String), specs: T::Hash[Symbol, T.untyped], block: T.nilable(T.proc.void))
         .returns(T.untyped)
@@ -4310,7 +4351,8 @@ class Formula
     # @api public
     sig { params(dep: T.any(String, Symbol, T::Hash[T.any(String, Symbol, T::Class[Requirement]), T.untyped], T::Class[Requirement])).void }
     def depends_on(dep)
-      specs.each { |spec| spec.depends_on(dep) }
+      set_in_block = instance_variable_get(:@called_in_on_system_block) == true
+      specs.each { |spec| spec.depends_on(dep, set_in_block:) }
     end
 
     # Indicates use of dependencies provided by macOS.
@@ -4656,12 +4698,15 @@ class Formula
 
     # Exclude the formula from the autobump list.
     #
-    # TODO: limit this method to the official taps only
-    #       (e.g. raise an error if `!tap.official?`)
-    #
     # @api public
     sig { params(because: T.any(String, Symbol)).void }
     def no_autobump!(because:)
+      caller_path = caller_locations(1, 1)&.first&.path
+      if caller_path
+        tap = Tap.from_path(caller_path)
+        raise ArgumentError, "no_autobump! can only be used in official Homebrew taps." if tap && !tap.official?
+      end
+
       if because.is_a?(Symbol) && !NO_AUTOBUMP_REASONS_LIST.key?(because)
         raise ArgumentError, "'because' argument should use valid symbol or a string!"
       end
@@ -4678,10 +4723,6 @@ class Formula
     def autobump?
       @autobump != false # @autobump may be `nil`
     end
-
-    # Is a `no_autobump!` method defined?
-    sig { returns(T::Boolean) }
-    def no_autobump_defined? = @no_autobump_defined == true
 
     # Message that explains why the formula was excluded from the autobump list.
     # Returns `nil` if no message is specified.
@@ -4802,7 +4843,7 @@ class Formula
     # ```
     # TODO: replace legacy `replacement` with `replacement_formula` or `replacement_cask`
     #
-    # @see https://docs.brew.sh/Deprecating-Disabling-and-Removing-Formulae
+    # @see https://docs.brew.sh/Deprecating-Disabling-and-Removing#formulae-and-casks
     # @see DeprecateDisable::FORMULA_DEPRECATE_DISABLE_REASONS
     # @api public
     sig {
@@ -4912,7 +4953,7 @@ class Formula
     # ```
     #  TODO: replace legacy `replacement` with `replacement_formula` or `replacement_cask`
     #
-    # @see https://docs.brew.sh/Deprecating-Disabling-and-Removing-Formulae
+    # @see https://docs.brew.sh/Deprecating-Disabling-and-Removing#formulae-and-casks
     # @see DeprecateDisable::FORMULA_DEPRECATE_DISABLE_REASONS
     # @api public
     sig {

@@ -3,6 +3,7 @@
 
 require "utils/bottles"
 require "utils/output"
+require "installed_dependents"
 
 require "formula"
 require "cask/cask_loader"
@@ -82,22 +83,36 @@ module Homebrew
       def stale_api_source?(pathname, scrub)
         return true if scrub
 
-        org, repo, git_head, type, basename = pathname.each_filename.to_a.last(5)
+        path_parts = pathname.each_filename.to_a
+        api_source_index = path_parts.rindex("api-source")
+        return false if api_source_index.nil?
 
-        name = "#{org}/#{repo}/#{File.basename(T.must(basename), ".rb")}"
-        package = if type == "Cask"
+        relative_path_parts = path_parts.drop(api_source_index + 1)
+        return false if relative_path_parts.length < 4
+
+        org = relative_path_parts.fetch(0)
+        repo = relative_path_parts.fetch(1)
+        git_head = relative_path_parts.fetch(2)
+        type = relative_path_parts.fetch(3)
+        basename = relative_path_parts.fetch(-1)
+        return false unless basename.end_with?(".rb")
+
+        name = "#{org}/#{repo}/#{File.basename(basename, ".rb")}"
+        package = case type
+        when "Cask"
           begin
             Cask::CaskLoader.load(name)
           rescue Cask::CaskError
             nil
           end
-        else
+        when "Formula"
           begin
             Formulary.factory(name)
           rescue FormulaUnavailableError
             nil
           end
         end
+        return false if package.nil? && %w[Cask Formula].exclude?(type)
         return true if package.nil?
 
         package.tap_git_head != git_head
@@ -449,7 +464,7 @@ module Homebrew
     def cache_files
       files = cache.directory? ? cache.children : []
       cask_files = (cache/"Cask").directory? ? (cache/"Cask").children : []
-      api_source_files = (cache/"api-source").glob("*/*/*/*/*") # `<org>/<repo>/<git_head>/<type>/<token>.rb`
+      api_source_files = (cache/"api-source").glob("*/*/*/**/*").select { |path| path.file? || path.symlink? }
       gh_actions_artifacts = (cache/"gh-actions-artifact").directory? ? (cache/"gh-actions-artifact").children : []
 
       files.map { |path| { path:, type: nil } } +
@@ -628,10 +643,14 @@ module Homebrew
         break unless db.created?
 
         db.each_key do |keg|
+          keg = T.cast(keg, String)
           next if rack.present? && !keg.start_with?("#{rack}/")
           next if File.directory?(keg)
 
-          LinkageCacheStore.new(keg, db).delete!
+          LinkageCacheStore.new(
+            keg,
+            T.cast(db, CacheStoreDatabase[String, T::Hash[T.any(String, Symbol), T.anything]]),
+          ).delete!
         end
       end
     end
@@ -782,6 +801,11 @@ module Homebrew
       casks = Cask::Caskroom.casks
 
       removable_formulae = Utils::Autoremove.removable_formulae(formulae, casks)
+      if (candidate_kegs = removable_formulae.filter_map(&:any_installed_keg).presence) &&
+         (required_kegs, = InstalledDependents.find_some_installed_dependents(candidate_kegs)) &&
+         (required_names = Set.new(required_kegs.map(&:name)).presence)
+        removable_formulae.reject! { |formula| required_names.include?(formula.name) }
+      end
 
       return if removable_formulae.blank?
 

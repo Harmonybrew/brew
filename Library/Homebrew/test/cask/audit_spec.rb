@@ -1,3 +1,4 @@
+# typed: false
 # frozen_string_literal: true
 
 require "cask/audit"
@@ -63,11 +64,8 @@ RSpec.describe Cask::Audit, :cask do
     context "when `new_cask` is specified" do
       let(:new_cask) { true }
 
-      it "implies `online`" do
+      specify do
         expect(audit).to be_online
-      end
-
-      it "implies `strict`" do # rubocop:todo RSpec/AggregateExamples
         expect(audit).to be_strict
       end
     end
@@ -636,6 +634,37 @@ RSpec.describe Cask::Audit, :cask do
         end
       end
 
+      context "when the Cask has a `livecheck` block using `throttle days:`" do
+        let(:cask_token) { "livecheck-throttle-days" }
+        let(:cask) do
+          tmp_cask cask_token.to_s, <<~RUBY
+            cask "#{cask_token}" do
+              version "1.2.5"
+              sha256 "8c62a2b791cf5f0da6066a0a4b6e85f62949cd60975da062df44adf887f4370b"
+
+              url "https://brew.sh/#{cask_token}-1.2.5.dmg"
+              name "Throttle Days"
+              homepage "https://brew.sh/#{cask_token}"
+
+              livecheck do
+                url :homepage
+                throttle days: 7
+              end
+
+              app "#{cask_token}.app"
+            end
+          RUBY
+        end
+
+        it do
+          allow(Homebrew::Livecheck).to receive(:latest_version).and_return({
+            latest:           Version.new("1.2.6"),
+            latest_throttled: Version.new("1.2.5"),
+          })
+          expect(run).not_to error_with(message)
+        end
+      end
+
       context "when the Cask has a `livecheck` block referencing a Cask that uses `throttle`" do
         let(:cask_token) { "livecheck-throttle-reference" }
 
@@ -644,6 +673,58 @@ RSpec.describe Cask::Audit, :cask do
             latest:           Version.new("1.2.6"),
             latest_throttled: Version.new("1.2.5"),
           })
+          expect(run).not_to error_with(message)
+        end
+      end
+
+      context "when the Cask has a `livecheck` block referencing a Cask that uses `throttle days:`" do
+        let(:cask_token) { "livecheck-throttle-days-reference" }
+        let(:referenced_cask) do
+          tmp_cask "livecheck-throttle-days-source", <<~RUBY
+            cask "livecheck-throttle-days-source" do
+              version "1.2.5"
+              sha256 "8c62a2b791cf5f0da6066a0a4b6e85f62949cd60975da062df44adf887f4370b"
+
+              url "https://brew.sh/livecheck-throttle-days-source-1.2.5.dmg"
+              name "Throttle Days Source"
+              homepage "https://brew.sh/livecheck-throttle-days-source"
+
+              livecheck do
+                url :homepage
+                throttle days: 7
+              end
+
+              app "livecheck-throttle-days-source.app"
+            end
+          RUBY
+        end
+        let(:cask) do
+          tmp_cask cask_token.to_s, <<~RUBY
+            cask "#{cask_token}" do
+              version "1.2.5"
+              sha256 "8c62a2b791cf5f0da6066a0a4b6e85f62949cd60975da062df44adf887f4370b"
+
+              url "https://brew.sh/#{cask_token}-1.2.5.dmg"
+              name "Throttle Days Reference"
+              homepage "https://brew.sh/#{cask_token}"
+
+              livecheck do
+                cask "livecheck-throttle-days-source"
+              end
+
+              app "#{cask_token}.app"
+            end
+          RUBY
+        end
+
+        it do
+          allow(Homebrew::Livecheck).to receive_messages(
+            resolve_livecheck_reference: [referenced_cask, nil],
+            latest_version:              {
+              latest:           Version.new("1.2.6"),
+              latest_throttled: Version.new("1.2.5"),
+            },
+          )
           expect(run).not_to error_with(message)
         end
       end
@@ -1106,14 +1187,18 @@ RSpec.describe Cask::Audit, :cask do
         allow(UnpackStrategy).to receive(:detect).and_return(nil)
       end
 
-      it "when download and verification succeed it does not fail" do
-        expect(download_double).to receive(:fetch).and_return(Pathname.new("/tmp/test.zip"))
-        expect(run).to pass
+      context "when the download succeeds" do
+        it "passes" do
+          expect(download_double).to receive(:fetch).and_return(Pathname.new("/tmp/test.zip"))
+          expect(run).to pass
+        end
       end
 
-      it "when download fails it fails" do # rubocop:todo RSpec/AggregateExamples
-        expect(download_double).to receive(:fetch).and_raise(StandardError.new(message))
-        expect(run).to error_with(/#{message}/)
+      context "when the download fails" do
+        it "fails" do
+          expect(download_double).to receive(:fetch).and_raise(StandardError.new(message))
+          expect(run).to error_with(/#{message}/)
+        end
       end
     end
 

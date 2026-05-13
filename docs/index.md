@@ -1,5 +1,5 @@
 ---
-last_review_date: "2025-02-08"
+last_review_date: "2026-04-25"
 ---
 
 # Documentation
@@ -26,11 +26,12 @@ last_review_date: "2025-02-08"
 - [Anonymous Analytics](Analytics.md)
 
 - [Querying `brew`](Querying-Brew.md)
-- [C++ Standard Libraries](C++-Standard-Libraries.md)
+- [C++ Standard Libraries](C%2B%2B-Standard-Libraries.md)
 - [MD5 and SHA-1 Deprecation](Checksum_Deprecation.md)
 - [Custom GCC and Cross Compilers](Custom-GCC-and-cross-compilers.md)
 - [External Commands](External-Commands.md)
 - [Ruby Gems, Python Eggs and Perl Modules](Gems,-Eggs-and-Perl-Modules.md)
+- [Java](Homebrew-and-Java.md)
 - [Python](Homebrew-and-Python.md)
 - [How to Build Software Outside Homebrew with Homebrew `keg_only` Dependencies](How-to-Build-Software-Outside-Homebrew-with-Homebrew-keg-only-Dependencies.md)
 - [Xcode](Xcode.md)
@@ -44,13 +45,14 @@ last_review_date: "2025-02-08"
 ## Contributors
 
 - [How to Open a Pull Request (and get it merged)](How-To-Open-a-Homebrew-Pull-Request.md)
+- [Working with Homebrew as an Upstream Project](Working-with-Homebrew-as-an-Upstream-Project.md)
 - [Formula Cookbook](Formula-Cookbook.md)
 - [Cask Cookbook](Cask-Cookbook.md)
 - [Acceptable Formulae](Acceptable-Formulae.md)
 - [Acceptable Casks](Acceptable-Casks.md)
 - [License Guidelines](License-Guidelines.md)
 - [Formulae Versions](Versions.md)
-- [Deprecating, Disabling and Removing Formulae](Deprecating-Disabling-and-Removing-Formulae.md)
+- [Deprecating, Disabling and Removing](Deprecating-Disabling-and-Removing.md)
 - [Node for Formula Authors](Node-for-Formula-Authors.md)
 - [Python for Formula Authors](Python-for-Formula-Authors.md)
 - [`brew livecheck`](Brew-Livecheck.md)
@@ -79,6 +81,8 @@ last_review_date: "2025-02-08"
 - [BrewTestBot for Maintainers](BrewTestBot-For-Maintainers.md)
 - [Common Issues for Maintainers](Common-Issues-for-Core-Contributors.md)
 - [Releases](Releases.md)
+
+- [Linux CI](Linux-CI.md)
 
 ## Governance
 

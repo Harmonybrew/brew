@@ -1,6 +1,8 @@
 # typed: strict
 # frozen_string_literal: true
 
+require "deprecate_disable"
+
 module Homebrew
   module API
     module Formula
@@ -164,8 +166,10 @@ module Homebrew
             :stable,
           )
 
+          # hash["head_dependencies"] is always present unless the stable and head deps are identical
+          head_dependency_hash = hash["head_dependencies"] || stable_dependency_hash
           head_dependencies, head_uses_from_macos = process_dependencies_and_requirements(
-            hash["head_dependencies"],
+            head_dependency_hash,
             hash["requirements_array"],
             :head,
           )

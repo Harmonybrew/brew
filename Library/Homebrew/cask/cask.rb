@@ -1,4 +1,4 @@
-# typed: true # rubocop:todo Sorbet/StrictSigil
+# typed: strict
 # frozen_string_literal: true
 
 require "bundle_version"
@@ -7,7 +7,6 @@ require "cask/config"
 require "cask/dsl"
 require "cask/metadata"
 require "cask/tab"
-require "utils/bottles"
 require "utils/output"
 require "api_hashable"
 
@@ -19,19 +18,39 @@ module Cask
     extend ::Utils::Output::Mixin
     include Metadata
 
-    # The token of this {Cask}.
+    # The unique identifier for this {Cask}, used to refer to it in commands
+    # and tap paths.
+    # e.g. `firefox`
     #
-    # @api internal
+    # @api public
+    sig { returns(String) }
     attr_reader :token
 
     # The configuration of this {Cask}.
     #
     # @api internal
+    sig { returns(Config) }
     attr_reader :config
 
-    attr_reader :sourcefile_path, :source, :default_config, :loader
-    attr_accessor :download, :allow_reassignment
+    sig { returns(T.nilable(Pathname)) }
+    attr_reader :sourcefile_path
 
+    sig { returns(T.nilable(String)) }
+    attr_reader :source
+
+    sig { returns(Config) }
+    attr_reader :default_config
+
+    sig { returns(T.nilable(CaskLoader::ILoader)) }
+    attr_reader :loader
+
+    sig { returns(T.nilable(Pathname)) }
+    attr_accessor :download
+
+    sig { returns(T::Boolean) }
+    attr_accessor :allow_reassignment
+
+    sig { params(eval_all: T::Boolean).returns(T::Array[Cask]) }
     def self.all(eval_all: false)
       if !eval_all && !Homebrew::EnvConfig.eval_all?
         raise ArgumentError, "Cask::Cask#all cannot be used without `--eval-all` or `HOMEBREW_EVAL_ALL=1`"
@@ -49,51 +68,65 @@ module Cask
       end
     end
 
-    def tap
-      return super if block_given? # Object#tap
+    # This collides with Kernel#tap, complicating the type signature.
+    # Overload sigs are not supported by Sorbet, otherwise we would use:
+    #   sig { params(blk: T.proc.params(arg0: Cask).void).returns(T.self_type) }
+    #   sig { params(blk: NilClass).returns(T.nilable(Tap)) }
+    # Using a union type would require casts or type guards at call sites,
+    # so T.untyped is used as the return type instead.
+    sig { params(blk: T.nilable(T.proc.params(arg0: Cask).void)).returns(T.untyped) }
+    def tap(&blk)
+      return super if block_given? # Kernel#tap
 
       @tap
     end
 
     sig {
       params(
-        token:              String,
-        sourcefile_path:    T.nilable(Pathname),
-        source:             T.nilable(String),
-        tap:                T.nilable(Tap),
-        loaded_from_api:    T::Boolean,
-        api_source:         T.nilable(T::Hash[String, T.untyped]),
-        config:             T.nilable(Config),
-        allow_reassignment: T::Boolean,
-        loader:             T.nilable(CaskLoader::ILoader),
-        block:              T.nilable(T.proc.bind(DSL).void),
+        token:                    String,
+        sourcefile_path:          T.nilable(Pathname),
+        source:                   T.nilable(String),
+        tap:                      T.nilable(Tap),
+        loaded_from_api:          T::Boolean,
+        loaded_from_internal_api: T::Boolean,
+        api_source:               T.nilable(T::Hash[String, T.untyped]),
+        config:                   T.nilable(Config),
+        allow_reassignment:       T::Boolean,
+        loader:                   T.nilable(CaskLoader::ILoader),
+        block:                    T.nilable(T.proc.bind(DSL).void),
       ).void
     }
-    def initialize(token, sourcefile_path: nil, source: nil, tap: nil, loaded_from_api: false, api_source: nil,
-                   config: nil, allow_reassignment: false, loader: nil, &block)
+    def initialize(token, sourcefile_path: nil, source: nil, tap: nil, loaded_from_api: false,
+                   loaded_from_internal_api: false, api_source: nil, config: nil, allow_reassignment: false,
+                   loader: nil, &block)
       @token = token
       @sourcefile_path = sourcefile_path
       @source = source
       @tap = tap
       @allow_reassignment = allow_reassignment
       @loaded_from_api = loaded_from_api
+      @loaded_from_internal_api = loaded_from_internal_api
       @api_source = api_source
       @loader = loader
       # Sorbet has trouble with bound procs assigned to instance variables:
       # https://github.com/sorbet/sorbet/issues/6843
-      instance_variable_set(:@block, block)
+      @block = T.let(block, T.untyped)
 
-      @default_config = config || Config.new
+      @default_config = T.let(config || Config.new, Config)
 
-      self.config = if config_path.exist?
-        Config.from_json(File.read(config_path), ignore_invalid_keys: true)
-      else
-        @default_config
-      end
+      @config = T.let(if config_path.exist?
+                        Config.from_json(File.read(config_path), ignore_invalid_keys: true)
+                      else
+                        @default_config
+      end, Config)
+      refresh
     end
 
     sig { returns(T::Boolean) }
     def loaded_from_api? = @loaded_from_api
+
+    sig { returns(T::Boolean) }
+    def loaded_from_internal_api? = @loaded_from_internal_api
 
     sig { returns(T.nilable(T::Hash[String, T.untyped])) }
     attr_reader :api_source
@@ -101,32 +134,41 @@ module Cask
     # An old name for the cask.
     sig { returns(T::Array[String]) }
     def old_tokens
-      @old_tokens ||= if (tap = self.tap)
-        Tap.tap_migration_oldnames(tap, token) +
-          tap.cask_reverse_renames.fetch(token, [])
-      else
-        []
-      end
+      @old_tokens ||= T.let(
+        if (t = tap)
+          Tap.tap_migration_oldnames(t, token) +
+            t.cask_reverse_renames.fetch(token, [])
+        else
+          []
+        end,
+        T.nilable(T::Array[String]),
+      )
     end
 
+    sig { params(config: Config).void }
     def config=(config)
       @config = config
 
       refresh
     end
 
-    def refresh
-      @dsl = DSL.new(self)
+    sig { params(skip_implicit_dependency: T::Boolean).void }
+    def refresh(skip_implicit_dependency: false)
+      @dsl = T.let(DSL.new(self), T.nilable(DSL))
+      @contains_os_specific_artifacts = nil
       return unless @block
 
-      @dsl.instance_eval(&@block)
-      @dsl.add_implicit_macos_dependency
-      @dsl.language_eval
+      dsl!.instance_eval(&@block)
+      dsl!.add_implicit_macos_dependency unless skip_implicit_dependency
+      dsl!.language_eval
     rescue NoMethodError => e
       raise CaskInvalidError.new(token, e.message), e.backtrace
     end
 
     def_delegators :@dsl, *::Cask::DSL::DSL_METHODS
+
+    sig { returns(DSL::Caveats) }
+    def caveats_object = dsl!.caveats_object
 
     sig { params(caskroom_path: Pathname).returns(T::Array[[String, String]]) }
     def timestamped_versions(caskroom_path: self.caskroom_path)
@@ -141,16 +183,18 @@ module Cask
     # The fully-qualified token of this {Cask}.
     #
     # @api internal
+    sig { returns(String) }
     def full_token
-      return token if tap.nil?
-      return token if tap.core_cask_tap?
+      return token if (t = tap).nil?
+      return token if t.core_cask_tap?
 
-      "#{tap.name}/#{token}"
+      "#{t.name}/#{token}"
     end
 
     # Alias for {#full_token}.
     #
     # @api internal
+    sig { returns(String) }
     def full_name = full_token
 
     sig { returns(T::Boolean) }
@@ -164,55 +208,76 @@ module Cask
     end
 
     sig { returns(T::Boolean) }
-    def supports_macos? = true
-
-    sig { returns(T::Boolean) }
     def supports_linux?
+      return true if depends_on.requires_linux?
+      return false if depends_on.requires_macos?
+
+      if depends_on.macos_set_in_block?
+        return false if contains_os_specific_artifacts?
+
+        return true
+      end
+
       return true if font?
 
       # Cache the os value before contains_os_specific_artifacts? refreshes the cask
       # (the refresh clears @dsl.os in generic/non-OS-specific contexts)
-      os_value = @dsl.os
+      os_value = dsl!.os
 
       return false if contains_os_specific_artifacts?
 
-      os_value.present?
+      # Casks with OS-specific blocks rely on the os stanza for Linux support
+      return os_value.present? if dsl!.on_os_blocks_exist?
+
+      # Platform-agnostic casks: reject macOS-only artifacts and manual installers
+      artifacts.none? do |a|
+        Artifact::MACOS_ONLY_ARTIFACTS.include?(a.class) ||
+          (a.is_a?(Artifact::Installer) && a.manual_install)
+      end
+    end
+
+    sig { returns(T::Boolean) }
+    def supports_macos?
+      return false if depends_on.requires_linux?
+
+      true
     end
 
     sig { returns(T::Boolean) }
     def contains_os_specific_artifacts?
-      return false unless @dsl.on_system_blocks_exist?
+      return false unless @dsl&.on_system_blocks_exist?
+
+      return @contains_os_specific_artifacts unless @contains_os_specific_artifacts.nil?
 
       any_loaded = T.let(false, T::Boolean)
-      @contains_os_specific_artifacts ||= begin
-        OnSystem::VALID_OS_ARCH_TAGS.each do |bottle_tag|
-            Homebrew::SimulateSystem.with_tag(bottle_tag) do
-              refresh
+      OnSystem::VALID_OS_ARCH_TAGS.each do |bottle_tag|
+        Homebrew::SimulateSystem.with_tag(bottle_tag) do
+          refresh(skip_implicit_dependency: true)
 
-              any_loaded = true if artifacts.any? do |artifact|
-                (bottle_tag.linux? && ::Cask::Artifact::MACOS_ONLY_ARTIFACTS.include?(artifact.class)) ||
-                (bottle_tag.macos? && ::Cask::Artifact::LINUX_ONLY_ARTIFACTS.include?(artifact.class))
-              end
-            end
-        rescue CaskInvalidError
-            # Invalid for this OS/arch tag; treat as having no OS-specific artifacts.
-            next
-        ensure
-            refresh
+          any_loaded = true if artifacts.any? do |artifact|
+            (bottle_tag.linux? && ::Cask::Artifact::MACOS_ONLY_ARTIFACTS.include?(artifact.class)) ||
+            (bottle_tag.macos? && ::Cask::Artifact::LINUX_ONLY_ARTIFACTS.include?(artifact.class))
+          end
         end
-
-        any_loaded
+      rescue CaskInvalidError
+        # Invalid for this OS/arch tag; treat as having no OS-specific artifacts.
+        next
+      ensure
+        refresh(skip_implicit_dependency: true)
       end
 
-      @contains_os_specific_artifacts
+      @contains_os_specific_artifacts = T.let(any_loaded, T.nilable(T::Boolean))
+      any_loaded
     end
 
     # The caskfile is needed during installation when there are
     # `*flight` blocks or the cask has multiple languages
+    sig { returns(T::Boolean) }
     def caskfile_only?
       languages.any? || artifacts.any?(Artifact::AbstractFlightBlock)
     end
 
+    sig { returns(T::Boolean) }
     def uninstall_flight_blocks?
       artifacts.any? do |artifact|
         case artifact
@@ -252,7 +317,7 @@ module Cask
       caskfile_dir = metadata_main_container_path(caskroom_path: installed_caskroom_path)
                      .join(*installed_version, "Casks")
 
-      ["json", "rb"]
+      ["internal.json", "json", "rb"]
         .map { |ext| caskfile_dir.join("#{installed_token}.#{ext}") }
         .find(&:exist?)
     end
@@ -275,33 +340,42 @@ module Cask
       bundle_version&.version
     end
 
+    sig { returns(Tab) }
     def tab
       Tab.for_cask(self)
     end
 
+    sig { returns(Pathname) }
     def config_path
       metadata_main_container_path/"config.json"
     end
 
+    sig { returns(T::Boolean) }
     def checksumable?
       return false if (url = self.url).nil?
 
-      DownloadStrategyDetector.detect(url.to_s, url.using) <= AbstractFileDownloadStrategy
+      DownloadStrategyDetector.detect(url.to_s, url.using) <= AbstractFileDownloadStrategy || false
     end
 
+    sig { returns(Pathname) }
     def download_sha_path
       metadata_main_container_path/"LATEST_DOWNLOAD_SHA256"
     end
 
+    sig { returns(String) }
     def new_download_sha
       require "cask/installer"
 
       # Call checksumable? before hashing
-      @new_download_sha ||= Installer.new(self, verify_download_integrity: false)
-                                     .download(quiet: true)
-                                     .instance_eval { |x| Digest::SHA256.file(x).hexdigest }
+      @new_download_sha ||= T.let(
+        Installer.new(self, verify_download_integrity: false)
+                 .download(quiet: true)
+                 .instance_eval { |x| Digest::SHA256.file(x).hexdigest },
+        T.nilable(String),
+      )
     end
 
+    sig { returns(T::Boolean) }
     def outdated_download_sha?
       return true unless checksumable?
 
@@ -311,17 +385,25 @@ module Cask
 
     sig { returns(Pathname) }
     def caskroom_path
-      @caskroom_path ||= Caskroom.path.join(token)
+      @caskroom_path ||= T.let(Caskroom.path.join(token), T.nilable(Pathname))
     end
 
     # Check if the installed cask is outdated.
     #
     # @api internal
+    sig {
+      params(greedy: T::Boolean, greedy_latest: T.nilable(T::Boolean), greedy_auto_updates: T.nilable(T::Boolean))
+        .returns(T::Boolean)
+    }
     def outdated?(greedy: false, greedy_latest: false, greedy_auto_updates: false)
       !outdated_version(greedy:, greedy_latest:,
                         greedy_auto_updates:).nil?
     end
 
+    sig {
+      params(greedy: T::Boolean, greedy_latest: T.nilable(T::Boolean), greedy_auto_updates: T.nilable(T::Boolean))
+        .returns(T.nilable(String))
+    }
     def outdated_version(greedy: false, greedy_latest: false, greedy_auto_updates: false)
       # special case: tap version is not available
       return if version.nil?
@@ -330,16 +412,28 @@ module Cask
         return installed_version if (greedy || greedy_latest) && outdated_download_sha?
 
         return
-      elsif auto_updates && !greedy && !greedy_auto_updates
-        return
       end
 
-      # not outdated unless there is a different version on tap
       return if installed_version == version
+
+      if auto_updates && !greedy && !greedy_auto_updates
+        return installed_version if auto_updates_bundle_outdated?
+
+        return
+      end
 
       installed_version
     end
 
+    sig {
+      params(
+        greedy:              T::Boolean,
+        verbose:             T::Boolean,
+        json:                T::Boolean,
+        greedy_latest:       T::Boolean,
+        greedy_auto_updates: T::Boolean,
+      ).returns(T.any(String, T::Hash[Symbol, T.untyped]))
+    }
     def outdated_info(greedy, verbose, json, greedy_latest, greedy_auto_updates)
       return token if !verbose && !json
 
@@ -357,28 +451,37 @@ module Cask
       end
     end
 
+    sig { returns(T.nilable(String)) }
     def ruby_source_path
       return @ruby_source_path if defined?(@ruby_source_path)
 
-      return unless sourcefile_path
-      return unless tap
+      return unless (sfp = sourcefile_path)
+      return unless (t = tap)
 
-      @ruby_source_path = sourcefile_path.relative_path_from(tap.path)
+      @ruby_source_path = T.let(sfp.relative_path_from(t.path).to_s, T.nilable(String))
     end
 
-    sig { returns(T::Hash[Symbol, String]) }
+    sig { returns(T::Hash[Symbol, T.nilable(String)]) }
     def ruby_source_checksum
-      @ruby_source_checksum ||= {
-        sha256: Digest::SHA256.file(sourcefile_path).hexdigest,
-      }.freeze
+      @ruby_source_checksum ||= T.let(
+        begin
+          sfp = sourcefile_path
+          {
+            sha256: sfp ? Digest::SHA256.file(sfp).hexdigest : nil,
+          }.freeze
+        end,
+        T.nilable(T::Hash[Symbol, T.nilable(String)]),
+      )
     end
 
+    sig { returns(T::Array[String]) }
     def languages
-      @languages ||= @dsl.languages
+      @languages ||= T.let(dsl!.languages, T.nilable(T::Array[String]))
     end
 
+    sig { returns(T.nilable(String)) }
     def tap_git_head
-      @tap_git_head ||= tap&.git_head
+      @tap_git_head ||= T.let(tap&.git_head, T.nilable(String))
     rescue TapUnavailableError
       nil
     end
@@ -393,6 +496,8 @@ module Cask
       @ruby_source_checksum = cask_struct.ruby_source_checksum
     end
 
+    # The string representation of this {Cask}, returning its {#token}.
+    #
     # @api public
     sig { returns(String) }
     def to_s = token
@@ -402,15 +507,18 @@ module Cask
       "#<Cask #{token}#{sourcefile_path&.to_s&.prepend(" ")}>"
     end
 
+    sig { returns(Integer) }
     def hash
       token.hash
     end
 
+    sig { params(other: T.untyped).returns(T::Boolean) }
     def eql?(other)
       instance_of?(other.class) && token == other.token
     end
     alias == eql?
 
+    sig { returns(T::Hash[String, T.untyped]) }
     def to_h
       {
         "token"                           => token,
@@ -433,7 +541,8 @@ module Cask
         "outdated"                        => outdated?,
         "sha256"                          => sha256,
         "artifacts"                       => artifacts_list,
-        "caveats"                         => (Tty.strip_ansi(caveats) unless caveats.empty?),
+        "caveats"                         => caveats_for_api,
+        "caveats_rosetta"                 => caveats_object.invoked?(:requires_rosetta) || nil,
         "depends_on"                      => depends_on,
         "conflicts_with"                  => conflicts_with,
         "container"                       => container&.pairs,
@@ -458,10 +567,18 @@ module Cask
       }
     end
 
-    HASH_KEYS_TO_SKIP = %w[outdated installed versions].freeze
+    HASH_KEYS_TO_SKIP = T.let(%w[outdated installed versions].freeze, T::Array[String])
     private_constant :HASH_KEYS_TO_SKIP
 
+    AUTO_UPDATES_BAD_BUNDLE_VERSIONS = %w[0 0.0].freeze
+    private_constant :AUTO_UPDATES_BAD_BUNDLE_VERSIONS
+
+    sig { returns(T::Hash[String, T.untyped]) }
     def to_hash_with_variations
+      if loaded_from_internal_api?
+        raise UsageError, "Cannot call #to_hash_with_variations on casks loaded from the internal API"
+      end
+
       if loaded_from_api? && (json_cask = api_source) && !Homebrew::EnvConfig.no_install_from_api?
         return api_to_local_hash(json_cask.dup)
       end
@@ -469,14 +586,16 @@ module Cask
       hash = to_h
       variations = {}
 
-      if @dsl.on_system_blocks_exist?
+      if dsl!.on_system_blocks_exist?
         begin
           OnSystem::VALID_OS_ARCH_TAGS.each do |bottle_tag|
-            next if bottle_tag.linux? && @dsl.os.nil?
+            next if bottle_tag.linux? && dsl!.os.nil?
+
+            macos_requirements = [depends_on.macos, depends_on.maximum_macos].compact
             next if bottle_tag.macos? &&
-                    depends_on.macos &&
-                    !@dsl.depends_on_set_in_block? &&
-                    !depends_on.macos.allows?(bottle_tag.to_macos_version)
+                    macos_requirements.present? &&
+                    !dsl!.depends_on_set_in_block? &&
+                    macos_requirements.any? { |requirement| !requirement.allows?(bottle_tag.to_macos_version) }
 
             Homebrew::SimulateSystem.with_tag(bottle_tag) do
               refresh
@@ -499,6 +618,7 @@ module Cask
       hash
     end
 
+    sig { params(uninstall_only: T::Boolean).returns(T::Array[T::Hash[Symbol, T.untyped]]) }
     def artifacts_list(uninstall_only: false)
       artifacts.filter_map do |artifact|
         case artifact
@@ -519,6 +639,7 @@ module Cask
       end
     end
 
+    sig { params(uninstall_only: T::Boolean).returns(T::Array[T::Hash[Symbol, T.untyped]]) }
     def rename_list(uninstall_only: false)
       rename.filter_map do |rename|
         { from: rename.from, to: rename.to }
@@ -527,14 +648,94 @@ module Cask
 
     private
 
-    sig { returns(T.nilable(Homebrew::BundleVersion)) }
-    def bundle_version
-      @bundle_version ||= if (bundle = artifacts.find { |a| a.is_a?(Artifact::App) }&.target) &&
-                             (plist = Pathname("#{bundle}/Contents/Info.plist")) && plist.exist? && plist.readable?
-        Homebrew::BundleVersion.from_info_plist(plist)
-      end
+    # Returns caveats text for API serialization, excluding conditional
+    # built-in caveats that depend on the current machine's state.
+    # These are stored as separate boolean fields (e.g. caveats_rosetta)
+    # and evaluated at install time instead.
+    sig { returns(T.nilable(String)) }
+    def caveats_for_api
+      Tty.strip_ansi(caveats_object.to_s_without_conditional)
+         .presence
     end
 
+    sig { returns(T.nilable(Homebrew::BundleVersion)) }
+    def bundle_version
+      @bundle_version ||= T.let(
+        if (bundle = artifacts.find { |a| a.is_a?(Artifact::App) }&.target) &&
+           (plist = Pathname("#{bundle}/Contents/Info.plist")) && plist.exist? && plist.readable?
+          Homebrew::BundleVersion.from_info_plist(plist)
+        end,
+        T.nilable(Homebrew::BundleVersion),
+      )
+    end
+
+    sig { returns(DSL) }
+    def dsl!
+      @dsl || raise("unexpected nil @dsl")
+    end
+
+    sig { returns(T.nilable(Artifact::App)) }
+    def single_app_artifact
+      app_artifacts = artifacts.grep(Artifact::App)
+      return unless app_artifacts.one?
+
+      app_artifacts.first
+    end
+
+    sig { returns(T.nilable(Pathname)) }
+    def installed_app_info_plist
+      return unless (app_artifact = single_app_artifact)
+
+      info_plist = app_artifact.target/"Contents/Info.plist"
+      info_plist if info_plist.exist? && info_plist.readable?
+    end
+
+    sig { params(first: T.nilable(String), second: T.nilable(String)).returns(T.nilable(Integer)) }
+    def compare_version_strings(first, second)
+      return if first.blank? || second.blank?
+      return if first.split(".").size != second.split(".").size
+
+      Version.new(first) <=> Version.new(second)
+    rescue
+      nil
+    end
+
+    sig { returns(T::Boolean) }
+    def auto_updates_bundle_outdated?
+      return false unless Homebrew::EnvConfig.upgrade_auto_updates_casks?
+      return false if !auto_updates || version.latest?
+      return false unless installed_app_info_plist
+
+      tap_short_version = version.csv.first.to_s.presence || version.to_s
+
+      begin
+        installed_short_version = bundle_short_version
+        installed_bundle_version = bundle_long_version
+      rescue ErrorDuringExecution
+        return false
+      end
+      installed_bundle_version = nil if AUTO_UPDATES_BAD_BUNDLE_VERSIONS.include?(installed_bundle_version)
+      installed_short_version = nil if AUTO_UPDATES_BAD_BUNDLE_VERSIONS.include?(installed_short_version)
+      return false if installed_short_version.nil? && installed_bundle_version.nil?
+
+      return false if [installed_short_version, installed_bundle_version].any? do |installed_plist_version|
+        compare_version_strings(installed_plist_version, tap_short_version)&.zero?
+      end
+
+      short_comparison = compare_version_strings(installed_short_version, tap_short_version)
+      return true if short_comparison == -1
+      return false if short_comparison == 1
+
+      build_comparisons = version.csv.filter_map do |candidate|
+        compare_version_strings(installed_bundle_version, candidate.to_s)
+      end
+      return false if build_comparisons.empty?
+      return false if build_comparisons.include?(0)
+
+      build_comparisons.include?(-1)
+    end
+
+    sig { params(hash: T::Hash[String, T.untyped]).returns(T::Hash[String, T.untyped]) }
     def api_to_local_hash(hash)
       hash["token"] = token
       hash["installed"] = installed_version
@@ -542,6 +743,7 @@ module Cask
       hash
     end
 
+    sig { returns(T.nilable(T::Hash[Symbol, T.untyped])) }
     def url_specs
       url&.specs.dup.tap do |url_specs|
         case url_specs&.dig(:user_agent)

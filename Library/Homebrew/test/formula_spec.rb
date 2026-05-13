@@ -1,3 +1,4 @@
+# typed: false
 # frozen_string_literal: true
 
 require "test/support/fixtures/testball"
@@ -5,6 +6,7 @@ require "formula"
 
 PHASES = [:build, :postinstall, :test].freeze
 
+# These tests need to duplicate methods.
 RSpec.describe Formula do
   alias_matcher :follow_installed_alias, :be_follow_installed_alias
   alias_matcher :have_any_version_installed, :be_any_version_installed
@@ -136,11 +138,8 @@ RSpec.describe Formula do
       end
     end
 
-    it "returns true for @-versioned formulae" do
+    specify do
       expect(f2.versioned_formula?).to be true
-    end
-
-    it "returns false for non-@-versioned formulae" do # rubocop:todo RSpec/AggregateExamples
       expect(f.versioned_formula?).to be false
     end
   end
@@ -314,6 +313,22 @@ RSpec.describe Formula do
       allow(f).to receive(:link_overwrite_formulae).and_return([other_formula])
 
       expect(f.link_overwrite_reason).to eq("foo is already linked")
+    end
+  end
+
+  describe "#link_overwrite_formulae" do
+    it "deduplicates formulae shared by an alias and canonical name" do
+      f = formula "foo@2.0" do
+        url "foo-2.0"
+      end
+      other_formula = formula "foo@1.0" do
+        url "foo-1.0"
+      end
+      allow(f).to receive(:link_overwrite_formulae_names).and_return(["foo", "foo@1.0"])
+      allow(Formulary).to receive(:factory).with("foo").and_return(other_formula)
+      allow(Formulary).to receive(:factory).with("foo@1.0").and_return(other_formula)
+
+      expect(f.link_overwrite_formulae).to eq([other_formula])
     end
   end
 
@@ -638,15 +653,15 @@ RSpec.describe Formula do
       expect(f).not_to be_latest_version_installed
     end
 
-    it "returns false if the #latest_installed_prefix does not have children" do
+    it "returns false if the #latest_installed_prefix is empty" do
       allow(f).to receive(:latest_installed_prefix)
-        .and_return(instance_double(Pathname, directory?: true, children: []))
+        .and_return(instance_double(Pathname, directory?: true, empty?: true))
       expect(f).not_to be_latest_version_installed
     end
 
-    it "returns true if the #latest_installed_prefix has children" do
+    it "returns true if the #latest_installed_prefix is not empty" do
       allow(f).to receive(:latest_installed_prefix)
-        .and_return(instance_double(Pathname, directory?: true, children: [double]))
+        .and_return(instance_double(Pathname, directory?: true, empty?: false))
       expect(f).to be_latest_version_installed
     end
   end
@@ -1244,6 +1259,43 @@ RSpec.describe Formula do
     end
   end
 
+  describe "#missing_dependencies" do
+    let(:f) { formula("foo") { url "foo-1.0" } }
+    let(:keg) { instance_double(Keg) }
+
+    before do
+      allow(f).to receive(:any_installed_keg).and_return(keg)
+    end
+
+    it "returns empty when no tab runtime_dependencies data" do
+      allow(keg).to receive(:runtime_dependencies).and_return(nil)
+      expect(f.missing_dependencies).to be_empty
+    end
+
+    it "returns empty when dep is present in cellar" do
+      (HOMEBREW_CELLAR/"bar").mkpath
+      allow(keg).to receive(:runtime_dependencies).and_return([{ "full_name" => "bar" }])
+      expect(f.missing_dependencies).to be_empty
+    end
+
+    it "returns dep when not present in cellar" do
+      allow(keg).to receive(:runtime_dependencies).and_return([{ "full_name" => "baz" }])
+      expect(f.missing_dependencies.map(&:name)).to eq(["baz"])
+    end
+
+    it "returns dep as missing when it is in the hide list, even if installed" do
+      (HOMEBREW_CELLAR/"bar").mkpath
+      allow(keg).to receive(:runtime_dependencies).and_return([{ "full_name" => "bar" }])
+      expect(f.missing_dependencies(hide: ["bar"]).map(&:name)).to eq(["bar"])
+    end
+
+    it "matches tapnamed deps against base-name hide list" do
+      (HOMEBREW_CELLAR/"wget").mkpath
+      allow(keg).to receive(:runtime_dependencies).and_return([{ "full_name" => "homebrew/core/wget" }])
+      expect(f.missing_dependencies(hide: ["wget"]).map(&:name)).to eq(["homebrew/core/wget"])
+    end
+  end
+
   specify "requirements" do
     # don't try to load/fetch gcc/glibc
     allow(DevelopmentTools).to receive_messages(needs_libc_formula?: false, needs_compiler_formula?: false)
@@ -1278,7 +1330,7 @@ RSpec.describe Formula do
     ).to eq(Set[xcode])
 
     requirements = f2.recursive_requirements do |_dependent, requirement|
-      Requirement.prune if requirement.is_a?(XcodeRequirement)
+      next Dependable::PRUNE if requirement.is_a?(XcodeRequirement)
     end
 
     expect(Set.new(requirements)).to eq(Set[])
@@ -2037,6 +2089,95 @@ RSpec.describe Formula do
     end
   end
 
+  describe "OS support" do
+    it "returns false for Linux when macOS is required at the top level" do
+      f = formula do
+        url "foo"
+        version "1.0"
+        depends_on macos: :catalina
+      end
+
+      expect(f.supports_linux?).to be false
+    end
+
+    it "returns true for Linux when macOS is required in an on_macos block" do
+      f = formula do
+        url "foo"
+        version "1.0"
+        on_macos do
+          depends_on macos: :catalina
+        end
+      end
+
+      expect(f.supports_linux?).to be true
+    end
+
+    it "returns false for macOS when Linux is required at the top level" do
+      f = formula do
+        url "foo"
+        version "1.0"
+        depends_on :linux
+      end
+
+      expect(f.supports_macos?).to be false
+      expect(f.supports_linux?).to be true
+    end
+
+    it "allows bare and versioned macOS requirements for now" do
+      f = formula do
+        url "foo"
+        version "1.0"
+        depends_on :macos
+        depends_on macos: :catalina
+      end
+
+      expect(f.requirements.grep(MacOSRequirement).count).to eq(2)
+    end
+
+    it "does not allow duplicate bare macOS requirements" do
+      expect do
+        formula do
+          url "foo"
+          version "1.0"
+          depends_on :macos
+          depends_on :macos
+        end
+      end.to raise_error(ArgumentError, "`depends_on :macos` cannot be combined with another macOS `depends_on`")
+    end
+
+    it "returns false for Linux when maximum macOS is required at the top level" do
+      f = formula do
+        url "foo"
+        version "1.0"
+        depends_on maximum_macos: :tahoe
+      end
+
+      expect(f.supports_linux?).to be false
+    end
+
+    it "does not allow Linux then macOS requirements" do
+      expect do
+        formula do
+          url "foo"
+          version "1.0"
+          depends_on :linux
+          depends_on macos: :catalina
+        end
+      end.to raise_error(ArgumentError, "`depends_on :linux` cannot be combined with `depends_on macos:`")
+    end
+
+    it "does not allow macOS then Linux requirements" do
+      expect do
+        formula do
+          url "foo"
+          version "1.0"
+          depends_on macos: :catalina
+          depends_on :linux
+        end
+      end.to raise_error(ArgumentError, "`depends_on :linux` cannot be combined with `depends_on macos:`")
+    end
+  end
+
   describe "#on_macos", :needs_macos do
     let(:f) do
       Class.new(Testball) do
@@ -2347,6 +2488,16 @@ RSpec.describe Formula do
         expect(f.specified_path).to eq(Homebrew::API::Formula.cached_json_file_path)
       end
     end
+
+    context "when loaded from the internal API" do
+      before do
+        allow(f).to receive(:loaded_from_internal_api?).and_return(true)
+      end
+
+      it "returns the internal API path" do
+        expect(f.specified_path).to eq(Homebrew::API::Internal.cached_packages_json_file_path)
+      end
+    end
   end
 
   describe "#preserve_rpath" do
@@ -2475,6 +2626,55 @@ RSpec.describe Formula do
         expect(f.disabled?).to be(true)
         expect(f.disable_reason).to be(:unsupported)
       end
+    end
+  end
+
+  describe ".all" do
+    it "skips formulas that raise FormulaSpecificationError" do
+      allow(described_class).to receive_messages(core_names: ["testball"], tap_files: [])
+      allow(Formulary).to receive(:factory).with("testball").and_raise(
+        FormulaSpecificationError, "testball: formula requires at least a URL"
+      )
+
+      expect { described_class.all(eval_all: true) }.not_to raise_error
+      expect(described_class.all(eval_all: true)).to eq([])
+    end
+  end
+
+  describe "#std_pip_args" do
+    let(:f) do
+      formula do
+        url "foo-1.0"
+      end
+    end
+
+    it "filters packages uploaded within the last day" do
+      allow(Time).to receive(:now).and_return(Time.utc(2026, 4, 4, 12, 0, 0))
+
+      expect(f.std_pip_args).to include("--uploaded-prior-to=2026-04-03T12:00:00Z")
+    end
+  end
+
+  describe ".no_autobump!" do
+    it "raises an error when used in an unofficial tap" do
+      unofficial_tap = Tap.fetch("someone", "repo")
+      allow(Tap).to receive(:from_path).and_return(unofficial_tap)
+
+      expect do
+        Class.new(Formula) do
+          no_autobump! because: "some reason"
+        end
+      end.to raise_error(ArgumentError, /official Homebrew taps/)
+    end
+
+    it "allows usage when tap is official" do
+      official_tap = Tap.fetch("Homebrew", "core")
+      allow(Tap).to receive(:from_path).and_return(official_tap)
+
+      klass = Class.new(Formula) do
+        no_autobump! because: "some reason"
+      end
+      expect(klass.autobump?).to be(false)
     end
   end
 end

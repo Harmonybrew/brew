@@ -1,10 +1,10 @@
+# typed: false
 # frozen_string_literal: true
 
 require "formula"
 require "formula_installer"
 require "utils/bottles"
 
-# rubocop:todo RSpec/AggregateExamples
 RSpec.describe Formulary do
   let(:formula_name) { "testball_bottle" }
   let(:formula_path) { CoreTap.instance.new_formula_path(formula_name) }
@@ -167,11 +167,8 @@ RSpec.describe Formulary do
       context "when given a bottle" do
         subject(:formula) { described_class.factory(bottle) }
 
-        it "returns a Formula" do
+        specify do
           expect(formula).to be_a(Formula)
-        end
-
-        it "calling #local_bottle_path on the returned Formula returns the bottle path" do
           expect(formula.local_bottle_path).to eq(bottle.realpath)
         end
       end
@@ -187,11 +184,8 @@ RSpec.describe Formulary do
           FileUtils.ln_s formula_path, alias_path
         end
 
-        it "returns a Formula" do
+        specify do
           expect(formula).to be_a(Formula)
-        end
-
-        it "calling #alias_path on the returned Formula returns the alias path" do
           expect(formula.alias_path).to eq(alias_path)
         end
       end
@@ -262,6 +256,20 @@ RSpec.describe Formulary do
           expect(formula).to be_a(Formula)
           expect(formula.tap).to eq(another_tap)
           expect(formula.path).to eq(another_tap_formula_path)
+        end
+
+        it "raises when the migrated tap is not installed" do
+          tap_migrations_path.write <<~EOS
+            {
+              "#{formula_name}": "#{another_tap}"
+            }
+          EOS
+          FileUtils.rm_rf another_tap.path
+
+          expect(another_tap).not_to receive(:ensure_installed!)
+
+          expect { described_class.factory("#{tap}/#{formula_name}") }
+            .to raise_error(TapFormulaUnavailableError, /If you trust this tap/)
         end
       end
 
@@ -529,6 +537,7 @@ RSpec.describe Formulary do
         formula = described_class.factory(formula_name)
         expect(formula).to be_a(Formula)
         expect(formula.loaded_from_api?).to be true
+        expect(formula.loaded_from_internal_api?).to be false
 
         expected_hash = formula_json_contents[formula_name]
         expect(formula.to_hash_with_variations).to eq(expected_hash)
@@ -795,12 +804,10 @@ RSpec.describe Formulary do
             FileUtils.touch cask_file
           end
 
-          it "warn only once" do
+          it "does not warn when loading the short token" do
             expect do
               described_class.loader_for(token)
-            end.to output(
-              a_string_including("Warning: Formula #{token} was renamed to #{new_tap}/#{token}.").once,
-            ).to_stderr
+            end.not_to output.to_stderr
           end
         end
 
@@ -875,6 +882,14 @@ RSpec.describe Formulary do
             ).to_stderr
           end
 
+          it "warns with the canonical token when loading an uppercase short token" do
+            expect do
+              described_class.loader_for(token.upcase)
+            end.to output(
+              a_string_including("Formula #{old_tap}/#{token} was renamed to #{new_tap}/#{token}.").once,
+            ).to_stderr
+          end
+
           it "does not warn when loading the full token in the new tap" do
             expect do
               described_class.loader_for("#{new_tap}/#{token}")
@@ -893,4 +908,3 @@ RSpec.describe Formulary do
     end
   end
 end
-# rubocop:enable RSpec/AggregateExamples

@@ -112,6 +112,16 @@ module Homebrew
                      "`~/.profile`, `~/.bash_profile`, or `~/.zshenv`:" \
                      "\n\n    `export HOMEBREW_CASK_OPTS=\"--appdir=${HOME}/Applications --fontdir=/Library/Fonts\"`",
       },
+      # odeprecated: deprecate in 5.2.0
+      HOMEBREW_CASK_OPTS_BINARIES:               {
+        description: "Enable linking of helper executables for casks.",
+        hidden:      true,
+      },
+      # odeprecated: deprecate in 5.2.0
+      HOMEBREW_CASK_OPTS_REQUIRE_SHA:            {
+        description: "Require all casks to have a checksum.",
+        hidden:      true,
+      },
       HOMEBREW_CLEANUP_MAX_AGE_DAYS:             {
         description: "Cleanup all cached files older than this many days.",
         default:     120,
@@ -278,6 +288,10 @@ module Homebrew
       HOMEBREW_FORCE_BREW_WRAPPER:               {
         description: "If set, require `brew` to be invoked by the value of " \
                      "`$HOMEBREW_FORCE_BREW_WRAPPER` for non-trivial `brew` commands.",
+      },
+      HOMEBREW_FORCE_BREW_WRAPPER_HELP_MESSAGE:  {
+        description: "If set, appended to the `$HOMEBREW_FORCE_BREW_WRAPPER` error message to provide " \
+                     "additional help or context to the user.",
       },
       HOMEBREW_FORCE_VENDOR_RUBY:                {
         description: "If set, always use Homebrew's vendored, relocatable Ruby version even if the system version " \
@@ -453,9 +467,20 @@ module Homebrew
                      "outdated.",
         boolean:     true,
       },
+      HOMEBREW_NO_PATH_SHADOW_CHECK:             {
+        description: "If set, `brew info` and `brew install` will not warn when a formula's executables are " \
+                     "shadowed by other commands earlier on `$PATH`.",
+        boolean:     true,
+      },
       HOMEBREW_NO_UPDATE_REPORT_NEW:             {
         description: "If set, `brew update` will not show the list of newly added formulae/casks.",
         boolean:     true,
+      },
+      HOMEBREW_NO_UPGRADE_AUTO_UPDATES_CASKS:    {
+        description: "If set, `brew upgrade` will not automatically upgrade casks with `auto_updates true`. " \
+                     "Does not affect `--greedy` or `--greedy-auto-updates` upgrades.",
+        boolean:     true,
+        hidden:      true, # odeprecated: remove in 5.2.0
       },
       HOMEBREW_NO_VERIFY_ATTESTATIONS:           {
         description: "If set, Homebrew will not verify cryptographic attestations of build provenance for bottles " \
@@ -468,6 +493,12 @@ module Homebrew
       },
       HOMEBREW_PRY:                              {
         description: "If set, use Pry for the `brew irb` command.",
+        boolean:     true,
+      },
+      HOMEBREW_SBOM:                             {
+        # odeprecated: edit in 5.2.0
+        description: "If set, Homebrew will write SBOM files and run SBOM-related installation logic. " \
+                     "This is a no-op until Homebrew 5.2.0, when it will become required for that behaviour.",
         boolean:     true,
       },
       HOMEBREW_SIMULATE_MACOS_ON_LINUX:          {
@@ -521,6 +552,14 @@ module Homebrew
       HOMEBREW_UPDATE_TO_TAG:                    {
         description: "If set, always use the latest stable tag (even if developer commands " \
                      "have been run).",
+        boolean:     true,
+      },
+      HOMEBREW_UPGRADE_AUTO_UPDATES_CASKS:       {
+        # odeprecated: edit in 5.2.0
+        description: "If set, `brew upgrade` will automatically upgrade casks with `auto_updates true` when " \
+                     "Homebrew detects that the version in the app bundle is older than the version in the tap. " \
+                     "Does not affect `--greedy` or `--greedy-auto-updates` upgrades. Enabled by default if " \
+                     "`$HOMEBREW_DEVELOPER` is set. This will become the default behavior in Homebrew 5.2.0.",
         boolean:     true,
       },
       HOMEBREW_UPGRADE_GREEDY:                   {
@@ -586,8 +625,11 @@ module Homebrew
     CUSTOM_IMPLEMENTATIONS = T.let(Set.new([
       :HOMEBREW_MAKE_JOBS,
       :HOMEBREW_CASK_OPTS,
+      :HOMEBREW_CASK_OPTS_BINARIES,
+      :HOMEBREW_CASK_OPTS_REQUIRE_SHA,
       :HOMEBREW_FORBID_PACKAGES_FROM_PATHS,
       :HOMEBREW_DOWNLOAD_CONCURRENCY,
+      :HOMEBREW_UPGRADE_AUTO_UPDATES_CASKS,
       :HOMEBREW_USE_INTERNAL_API,
     ]).freeze, T::Set[Symbol])
 
@@ -633,11 +675,20 @@ module Homebrew
       Shellwords.shellsplit(ENV.fetch("HOMEBREW_CASK_OPTS", ""))
     end
 
+    sig { returns(T.nilable(String)) }
+    def cask_opts_binaries
+      ENV["HOMEBREW_CASK_OPTS_BINARIES"].presence
+    end
+
     sig { returns(T::Boolean) }
     def cask_opts_binaries?
       cask_opts.reverse_each do |opt|
         return true if opt == "--binaries"
         return false if opt == "--no-binaries"
+      end
+
+      if (env_value = ENV.fetch("HOMEBREW_CASK_OPTS_BINARIES", nil)).present?
+        return FALSY_VALUES.exclude?(env_value.downcase)
       end
 
       true
@@ -653,9 +704,18 @@ module Homebrew
       true
     end
 
+    sig { returns(T.nilable(String)) }
+    def cask_opts_require_sha
+      ENV["HOMEBREW_CASK_OPTS_REQUIRE_SHA"].presence
+    end
+
     sig { returns(T::Boolean) }
     def cask_opts_require_sha?
-      cask_opts.include?("--require-sha")
+      cask_opts.include?("--require-sha") ||
+        begin
+          env_value = ENV.fetch("HOMEBREW_CASK_OPTS_REQUIRE_SHA", nil)
+          env_value.present? && FALSY_VALUES.exclude?(env_value.downcase)
+        end
     end
 
     sig { returns(T::Boolean) }
@@ -668,6 +728,24 @@ module Homebrew
       # Provide an opt-out for tests and developers.
       # Our testing framework installs formulae from file paths all over the place.
       ENV["HOMEBREW_TESTS"].blank? && ENV["HOMEBREW_DEVELOPER"].blank?
+    end
+
+    sig { returns(T::Boolean) }
+    def upgrade_auto_updates_casks?
+      upgrade_auto_updates_casks = ENV.fetch("HOMEBREW_UPGRADE_AUTO_UPDATES_CASKS", nil)
+      upgrade_auto_updates_casks = upgrade_auto_updates_casks.present? &&
+                                   FALSY_VALUES.exclude?(upgrade_auto_updates_casks.downcase)
+      no_upgrade_auto_updates_casks = T.unsafe(self).no_upgrade_auto_updates_casks?
+
+      if upgrade_auto_updates_casks && no_upgrade_auto_updates_casks
+        raise UsageError,
+              "`HOMEBREW_UPGRADE_AUTO_UPDATES_CASKS` and `HOMEBREW_NO_UPGRADE_AUTO_UPDATES_CASKS` " \
+              "cannot both be set."
+      end
+
+      return false if no_upgrade_auto_updates_casks
+
+      upgrade_auto_updates_casks || T.unsafe(self).developer?
     end
 
     sig { returns(T::Boolean) }
@@ -696,10 +774,10 @@ module Homebrew
 
     sig { returns(T::Boolean) }
     def use_internal_api?
-      return true if ENV["HOMEBREW_REALLY_USE_INTERNAL_API"].present?
+      return false if Homebrew::EnvConfig.no_install_from_api?
 
-      # TODO: re-enable this when the internal API is ready again.
-      false
+      use_internal_api = ENV.fetch("HOMEBREW_USE_INTERNAL_API", nil)
+      use_internal_api.present? && FALSY_VALUES.exclude?(use_internal_api.downcase)
     end
   end
 end

@@ -76,13 +76,6 @@ then
   HOMEBREW_DEFAULT_CACHE="${HOME}/Library/Caches/Homebrew"
   HOMEBREW_DEFAULT_LOGS="${HOME}/Library/Logs/Homebrew"
   HOMEBREW_DEFAULT_TEMP="/private/tmp"
-
-  HOMEBREW_MACOS_VERSION="$(/usr/bin/sw_vers -productVersion)"
-
-  IFS=. read -r -a MACOS_VERSION_ARRAY < <(printf '%s' "${HOMEBREW_MACOS_VERSION}")
-  printf -v HOMEBREW_MACOS_VERSION_NUMERIC "%02d%02d%02d" "${MACOS_VERSION_ARRAY[@]}"
-
-  unset MACOS_VERSION_ARRAY
 else
   CACHE_HOME="${HOMEBREW_XDG_CACHE_HOME:-${HOME}/.cache}"
   HOMEBREW_DEFAULT_CACHE="${CACHE_HOME}/Homebrew"
@@ -144,20 +137,15 @@ then
   mkdir -p "${HOMEBREW_TEMP}"
 fi
 
-# check whether the command is supported
-HOMEBREW_OHOS_NOT_SUPPORT_CMDS="--caskroom,analytics,casks,gist-logs,pyenv-sync,rbenv-sync,services,"
-HOMEBREW_OHOS_NOT_SUPPORT_CMDS+="bump-cask-pr,bump-unversioned-casks,generate-cask-ci-matrix"
-not_support_cmds=(${(s:,:)HOMEBREW_OHOS_NOT_SUPPORT_CMDS})
-if [[ -n "${HOMEBREW_OHOS}" && -n "$1" ]]
+# brew shellenv needs HOMEBREW_MACOS_VERSION_NUMERIC
+if [[ -n "${HOMEBREW_MACOS}" ]]
 then
-  for cmd in "${not_support_cmds[@]}"
-  do
-    if [[ "$1" == "${cmd}" ]]
-    then
-      echo "${cmd} not support yet !!!"
-      exit 1
-    fi
-  done
+  HOMEBREW_MACOS_VERSION="$(/usr/bin/sw_vers -productVersion)"
+
+  IFS=. read -r -a MACOS_VERSION_ARRAY < <(printf '%s' "${HOMEBREW_MACOS_VERSION}")
+  printf -v HOMEBREW_MACOS_VERSION_NUMERIC "%02d%02d%02d" "${MACOS_VERSION_ARRAY[@]}"
+
+  unset MACOS_VERSION_ARRAY
 fi
 
 # commands that take a single or no arguments.
@@ -239,8 +227,11 @@ esac
 
 # Check `HOMEBREW_FORCE_BREW_WRAPPER` for all non-trivial commands
 # (i.e. not defined above this line e.g. formulae or --cellar).
-source "${HOMEBREW_LIBRARY}/Homebrew/utils/wrapper.sh"
-check-brew-wrapper "$1"
+if [[ -n "${HOMEBREW_FORCE_BREW_WRAPPER:-}" ]]
+then
+  source "${HOMEBREW_LIBRARY}/Homebrew/utils/wrapper.sh"
+  check-brew-wrapper "$1"
+fi
 
 # Include some helper functions.
 source "${HOMEBREW_LIBRARY}/Homebrew/utils/helpers.sh"
@@ -331,6 +322,44 @@ check-array-membership() {
   else
     return 1
   fi
+}
+
+rust-frontend-enabled() {
+  if [[ -z "${HOMEBREW_DEVELOPER:-}" ]]
+  then
+    return 1
+  elif [[ -z "${HOMEBREW_EXPERIMENTAL_RUST_FRONTEND:-}" ]]
+  then
+    return 1
+  fi
+
+  if [[ -n "${HOMEBREW_NO_INSTALL_FROM_API:-}" ]]
+  then
+    return 1
+  fi
+
+  case "${HOMEBREW_COMMAND}" in
+    autoremove | cleanup | fetch | search | info | list | outdated | postinstall | install | reinstall | update-report | upgrade | uninstall | rs-*) ;;
+    *) return 1 ;;
+  esac
+
+  if [[ -n "${HOMEBREW_MACOS}" ]]
+  then
+    if [[ "${HOMEBREW_PROCESSOR}" != "arm64" ]]
+    then
+      return 1
+    fi
+  elif [[ -n "${HOMEBREW_LINUX}" ]]
+  then
+    if [[ "${HOMEBREW_PROCESSOR}" != "arm64" && "${HOMEBREW_PROCESSOR}" != "x86_64" ]]
+    then
+      return 1
+    fi
+  else
+    return 1
+  fi
+
+  return 0
 }
 
 # These variables are set from various Homebrew scripts.
@@ -555,7 +584,6 @@ setup_git() {
   fi
 }
 
-setup_curl
 setup_git
 
 GIT_DESCRIBE_CACHE="${HOMEBREW_REPOSITORY}/.git/describe-cache"
@@ -640,6 +668,11 @@ case "$1" in
     exit 0
     ;;
 esac
+
+setup_curl
+
+HOMEBREW_API_DEFAULT_DOMAIN="https://harmonybrew.atomgit.com/api"
+HOMEBREW_BOTTLE_DEFAULT_DOMAIN="https://harmonybrew.atomgit.com/bottles"
 
 # TODO: bump version when new macOS is released or announced and update references in:
 # - docs/Installation.md
@@ -812,9 +845,6 @@ then
   unset HOMEBREW_BOTTLE_DOMAIN
 fi
 
-HOMEBREW_API_DEFAULT_DOMAIN="https://harmonybrew.atomgit.com/api"
-HOMEBREW_BOTTLE_DEFAULT_DOMAIN="https://harmonybrew.atomgit.com/bottles"
-
 HOMEBREW_USER_AGENT="${HOMEBREW_PRODUCT}/${HOMEBREW_USER_AGENT_VERSION} (${HOMEBREW_SYSTEM}; ${HOMEBREW_PROCESSOR} ${HOMEBREW_OS_USER_AGENT_VERSION})"
 curl_version_output="$(curl --version 2>/dev/null)"
 curl_name_and_version="${curl_version_output%% \(*}"
@@ -870,7 +900,6 @@ export HOMEBREW_API_DEFAULT_DOMAIN
 export HOMEBREW_BOTTLE_DEFAULT_DOMAIN
 export HOMEBREW_CURL_SPEED_LIMIT
 export HOMEBREW_CURL_SPEED_TIME
-export HOMEBREW_OHOS_NOT_SUPPORT_CMDS
 
 if [[ -n "${HOMEBREW_MACOS}" && -x "/usr/bin/xcode-select" ]]
 then
@@ -891,8 +920,7 @@ EOS
   # a popup window asking the user to install the CLT
   if [[ -n "${XCODE_SELECT_PATH}" ]]
   then
-    # TODO: this is fairly slow, figure out if there's a faster way.
-    XCRUN_OUTPUT="$(/usr/bin/xcrun clang 2>&1)"
+    XCRUN_OUTPUT="$(/usr/bin/xcrun --find clang 2>&1)"
     XCRUN_STATUS="$?"
 
     if [[ "${XCRUN_STATUS}" -ne 0 && "${XCRUN_OUTPUT}" == *license* ]]
@@ -943,6 +971,25 @@ case "${HOMEBREW_COMMAND}" in
   lc) HOMEBREW_COMMAND="livecheck" ;;
   tc) HOMEBREW_COMMAND="typecheck" ;;
 esac
+if [[ ("${HOMEBREW_COMMAND}" == "audit" || "${HOMEBREW_COMMAND}" == "lgtm" ||
+      "${HOMEBREW_COMMAND}" == "style" || "${HOMEBREW_COMMAND}" == "tests") &&
+      "${HOMEBREW_CACHE}" != "${HOMEBREW_REPOSITORY}/tmp/cache" ]]
+then
+  if [[ -d "${HOMEBREW_CACHE}" && ! -w "${HOMEBREW_CACHE}" ]] ||
+     [[ ! -d "${HOMEBREW_CACHE}" && ! -w "${HOMEBREW_CACHE%/*}" ]]
+  then
+    original_cache="${HOMEBREW_CACHE}"
+    HOMEBREW_CACHE="${HOMEBREW_REPOSITORY}/tmp/cache"
+    printf 'Warning: HOMEBREW_CACHE is not writable at %s; using %s for Homebrew cache files instead.\n' \
+      "${original_cache}" "${HOMEBREW_CACHE}" >&2
+    mkdir -p "${HOMEBREW_CACHE}/api"
+    if [[ -d "${original_cache}/api" ]]
+    then
+      cp -R "${original_cache}/api/." "${HOMEBREW_CACHE}/api/" &>/dev/null || true
+    fi
+    export HOMEBREW_CACHE
+  fi
+fi
 
 # Set HOMEBREW_DEV_CMD_RUN for users who have run a development command.
 # This makes them behave like HOMEBREW_DEVELOPERs for brew update.
@@ -1106,6 +1153,37 @@ then
   fi
 else
   export HOMEBREW_GITHUB_PACKAGES_AUTH="Bearer QQ=="
+fi
+
+# Remove internal variables
+unset HOMEBREW_INTERNAL_ALLOW_PACKAGES_FROM_PATHS
+
+if rust-frontend-enabled
+then
+  HOMEBREW_RUST_BREW_FILE="${HOMEBREW_LIBRARY}/Homebrew/vendor/brew-rs/brew-rs"
+  source "${HOMEBREW_LIBRARY}/Homebrew/cmd/vendor-install.sh"
+  if ! brew-rs-vendor-up-to-date
+  then
+    cargo_path="$(PATH="${HOMEBREW_PATH:-${PATH}}" command -v cargo)"
+    if [[ ! -x "${cargo_path}" ]]
+    then
+      opoo "HOMEBREW_EXPERIMENTAL_RUST_FRONTEND is set but cargo from the rust formula was not found; falling back to the Ruby frontend."
+    else
+      homebrew-vendor-install brew-rs || exit $?
+      # Close the vendor-install lock FD opened by the sourced helper.
+      exec 200>&-
+    fi
+  fi
+
+  if [[ -x "${HOMEBREW_RUST_BREW_FILE}" ]]
+  then
+    [[ "${HOMEBREW_ARG_COUNT}" -gt 0 ]] && set -- "${HOMEBREW_COMMAND}" "$@"
+
+    auto-update "$@"
+
+    opoo "using the experimental brew-rs Rust frontend."
+    exec "${HOMEBREW_RUST_BREW_FILE}" "$@"
+  fi
 fi
 
 if [[ -n "${HOMEBREW_BASH_COMMAND}" ]]

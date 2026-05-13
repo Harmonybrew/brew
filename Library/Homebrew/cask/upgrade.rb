@@ -3,6 +3,8 @@
 
 require "env_config"
 require "cask/config"
+require "cask/quarantine"
+require "deprecate_disable"
 require "utils/output"
 
 module Cask
@@ -27,14 +29,25 @@ module Cask
         greedy:              T.nilable(T::Boolean),
         greedy_latest:       T.nilable(T::Boolean),
         greedy_auto_updates: T.nilable(T::Boolean),
+        summary_disabled:    T.nilable(T::Array[String]),
       ).returns(T::Array[Cask])
     }
     def self.outdated_casks(casks, args:, force:, quiet:,
-                            greedy: false, greedy_latest: false, greedy_auto_updates: false)
+                            greedy: false, greedy_latest: false, greedy_auto_updates: false,
+                            summary_disabled: nil)
+      # Validate mutually exclusive opt-in/opt-out env vars before we start
+      # selecting casks so `brew upgrade` errors consistently.
+      Homebrew::EnvConfig.upgrade_auto_updates_casks?
       greedy = true if Homebrew::EnvConfig.upgrade_greedy?
 
       if casks.empty?
         Caskroom.casks(config: Config.from_args(args)).select do |cask|
+          if cask.disabled?
+            summary_disabled&.push(cask.full_name)
+            opoo "Not upgrading #{cask.token}, it is #{DeprecateDisable.message(cask)}" unless quiet
+            next false
+          end
+
           cask_greedy = greedy || greedy_casks.include?(cask.token)
           cask.outdated?(greedy: cask_greedy, greedy_latest:,
                          greedy_auto_updates:)
@@ -42,6 +55,12 @@ module Cask
       else
         casks.select do |cask|
           raise CaskNotInstalledError, cask if !cask.installed? && !force
+
+          if cask.disabled?
+            summary_disabled&.push(cask.full_name)
+            opoo "Not upgrading #{cask.token}, it is #{DeprecateDisable.message(cask)}" unless quiet
+            next false
+          end
 
           if cask.outdated?(greedy: true)
             true
@@ -56,23 +75,36 @@ module Cask
       end
     end
 
+    sig { params(cask_upgrades: T::Array[String], dry_run: T.nilable(T::Boolean)).void }
+    def self.show_upgrade_summary(cask_upgrades, dry_run: false)
+      return if cask_upgrades.empty?
+
+      verb = dry_run ? "Would upgrade" : "Upgrading"
+      oh1 "#{verb} #{cask_upgrades.count} outdated #{::Utils.pluralize("package", cask_upgrades.count)}:"
+      puts cask_upgrades.join("\n")
+    end
+
     sig {
       params(
-        casks:               Cask,
-        args:                Homebrew::CLI::Args,
-        force:               T.nilable(T::Boolean),
-        greedy:              T.nilable(T::Boolean),
-        greedy_latest:       T.nilable(T::Boolean),
-        greedy_auto_updates: T.nilable(T::Boolean),
-        dry_run:             T.nilable(T::Boolean),
-        skip_cask_deps:      T.nilable(T::Boolean),
-        verbose:             T.nilable(T::Boolean),
-        quiet:               T.nilable(T::Boolean),
-        binaries:            T.nilable(T::Boolean),
-        quarantine:          T.nilable(T::Boolean),
-        require_sha:         T.nilable(T::Boolean),
-        skip_prefetch:       T::Boolean,
-        download_queue:      T.nilable(Homebrew::DownloadQueue),
+        casks:                Cask,
+        args:                 Homebrew::CLI::Args,
+        force:                T.nilable(T::Boolean),
+        greedy:               T.nilable(T::Boolean),
+        greedy_latest:        T.nilable(T::Boolean),
+        greedy_auto_updates:  T.nilable(T::Boolean),
+        dry_run:              T.nilable(T::Boolean),
+        skip_cask_deps:       T.nilable(T::Boolean),
+        verbose:              T.nilable(T::Boolean),
+        quiet:                T.nilable(T::Boolean),
+        binaries:             T.nilable(T::Boolean),
+        quarantine:           T.nilable(T::Boolean),
+        require_sha:          T.nilable(T::Boolean),
+        skip_prefetch:        T::Boolean,
+        show_upgrade_summary: T::Boolean,
+        download_queue:       T.nilable(Homebrew::DownloadQueue),
+        summary_upgrades:     T.nilable(T::Array[String]),
+        summary_deprecated:   T.nilable(T::Array[String]),
+        summary_disabled:     T.nilable(T::Array[String]),
       ).returns(T::Boolean)
     }
     def self.upgrade_casks!(
@@ -90,12 +122,17 @@ module Cask
       quarantine: nil,
       require_sha: nil,
       skip_prefetch: false,
-      download_queue: nil
+      show_upgrade_summary: true,
+      download_queue: nil,
+      summary_upgrades: nil,
+      summary_deprecated: nil,
+      summary_disabled: nil
     )
       quarantine = true if quarantine.nil?
 
       outdated_casks =
-        self.outdated_casks(casks, args:, greedy:, greedy_latest:, greedy_auto_updates:, force:, quiet:)
+        self.outdated_casks(casks, args:, greedy:, greedy_latest:, greedy_auto_updates:, force:, quiet:,
+                                   summary_disabled:)
 
       manual_installer_casks = outdated_casks.select do |cask|
         cask.artifacts.any? do |artifact|
@@ -112,36 +149,64 @@ module Cask
 
       return false if outdated_casks.empty?
 
-      if casks.empty? && !greedy && greedy_casks.empty?
+      if !Homebrew::EnvConfig.no_env_hints? && casks.empty? && !greedy && greedy_casks.empty?
+        output_hint = false
+        if !greedy_auto_updates && outdated_casks.any?(&:auto_updates)
+          puts "Homebrew will now attempt to upgrade casks with `auto_updates true`."
+          puts "Disable this behaviour with `HOMEBREW_NO_UPGRADE_AUTO_UPDATES_CASKS=1`."
+          output_hint ||= true
+        end
         if !greedy_auto_updates && !greedy_latest
-          ohai "Casks with 'auto_updates true' or 'version :latest' " \
-               "will not be upgraded; pass `--greedy` to upgrade them."
+          puts "Some casks with `auto_updates true` or `version :latest` may still require `--greedy`,"
+          puts "`HOMEBREW_UPGRADE_GREEDY` or `HOMEBREW_UPGRADE_GREEDY_CASKS` to be upgraded."
+          output_hint ||= true
         end
         if greedy_auto_updates && !greedy_latest
-          ohai "Casks with 'version :latest' will not be upgraded; pass `--greedy-latest` to upgrade them."
+          puts "Casks with `version :latest` will not be upgraded; pass `--greedy-latest` to upgrade them."
+          output_hint ||= true
         end
         if !greedy_auto_updates && greedy_latest
-          ohai "Casks with 'auto_updates true' will not be upgraded; pass `--greedy-auto-updates` to upgrade them."
+          puts "Some casks with `auto_updates true` may still require `--greedy-auto-updates` to be upgraded."
+          output_hint ||= true
         end
+        puts "Hide these hints with `HOMEBREW_NO_ENV_HINTS=1` (see `man brew`)." if output_hint
       end
 
-      upgradable_casks = outdated_casks.map do |c|
-        unless c.installed?
-          odie <<~EOS
-            The cask '#{c.token}' was affected by a bug and cannot be upgraded as-is. To fix this, run:
-              brew reinstall --cask --force #{c.token}
-          EOS
+      upgradable_casks = outdated_casks.filter_map do |c|
+        invalid_cask = !c.installed?
+
+        invalid_cask ||= begin
+          loaded_cask = CaskLoader.load(T.must(c.installed_caskfile))
+          false
+        rescue CaskInvalidError, CaskUnavailableError
+          true
         end
 
-        [CaskLoader.load(c.installed_caskfile), c]
+        if invalid_cask
+          opoo <<~EOS
+            The cask '#{c.token}' cannot be upgraded as-is. To fix this, run:
+            brew reinstall --cask --force #{c.token}
+          EOS
+          next
+        end
+
+        [loaded_cask, c]
       end
 
       return false if upgradable_casks.empty?
 
+      cask_upgrades = upgradable_casks.map do |(old_cask, new_cask)|
+        "#{new_cask.full_name} #{old_cask.version} -> #{new_cask.version}"
+      end
+      summary_upgrades&.concat(cask_upgrades)
+      summary_deprecated&.concat(upgradable_casks.filter_map do |(_, new_cask)|
+        new_cask.full_name if new_cask.deprecated?
+      end)
+
       created_download_queue = T.let(false, T::Boolean)
       download_queue ||= if !dry_run && !skip_prefetch
-         created_download_queue = true
-         Homebrew::DownloadQueue.new(pour: true)
+        created_download_queue = true
+        Homebrew::DownloadQueue.new(pour: true)
       end
 
       if !dry_run && !skip_prefetch
@@ -152,9 +217,9 @@ module Cask
             # This is significantly easier given the weird difference in Sorbet signatures here.
             # rubocop:disable Style/DoubleNegation
             Installer.new(cask, binaries: !!binaries, verbose: !!verbose, force: !!force,
-                                                 skip_cask_deps: !!skip_cask_deps, require_sha: !!require_sha,
-                                                 upgrade: true, quarantine:, download_queue: prefetch_download_queue,
-                                                 defer_fetch: true)
+                                    skip_cask_deps: !!skip_cask_deps, require_sha: !!require_sha,
+                                    upgrade: true, quarantine: quarantine != false,
+                                    download_queue: prefetch_download_queue, defer_fetch: true)
             # rubocop:enable Style/DoubleNegation
           end
 
@@ -170,15 +235,10 @@ module Cask
         end
       end
 
-      verb = dry_run ? "Would upgrade" : "Upgrading"
-      oh1 "#{verb} #{upgradable_casks.count} outdated #{::Utils.pluralize("package", upgradable_casks.count)}:"
+      show_upgrade_summary(cask_upgrades, dry_run:) if show_upgrade_summary
+      return true if dry_run
 
       caught_exceptions = []
-
-      puts upgradable_casks
-        .map { |(old_cask, new_cask)| "#{new_cask.full_name} #{old_cask.version} -> #{new_cask.version}" }
-        .join("\n")
-      return true if dry_run
 
       download_queue ||= Homebrew.default_download_queue
 
@@ -199,6 +259,36 @@ module Cask
       raise MultipleCaskErrors, caught_exceptions if caught_exceptions.count > 1
       raise caught_exceptions.fetch(0) if caught_exceptions.one?
 
+      false
+    end
+
+    sig {
+      params(
+        old_cask:               Cask,
+        new_cask:               Cask,
+        old_signing_identities: T::Hash[String, T.nilable(Quarantine::SigningIdentity)],
+        old_user_approved:      T::Hash[String, T::Boolean],
+      ).returns(T::Boolean)
+    }
+    def self.release_app_upgrade_quarantine?(old_cask, new_cask, old_signing_identities, old_user_approved)
+      old_app_artifacts = old_cask.artifacts.grep(Artifact::App)
+      new_app_artifacts = new_cask.artifacts.grep(Artifact::App)
+      return false if old_app_artifacts.empty? || old_app_artifacts.length != new_app_artifacts.length
+
+      old_app_artifacts.each_with_index.all? do |artifact, index|
+        next false unless old_user_approved.fetch(artifact.target.to_s, false)
+
+        old_identity = old_signing_identities[artifact.target.to_s]
+        new_identity = Quarantine.signing_identity(new_app_artifacts.fetch(index).target)
+
+        [
+          [old_identity&.identifier, new_identity&.identifier],
+          [old_identity&.team_identifier, new_identity&.team_identifier],
+        ].none? do |old_value, new_value|
+          !old_value.nil? && !new_value.nil? && old_value != new_value
+        end
+      end
+    rescue
       false
     end
 
@@ -244,19 +334,20 @@ module Cask
         skip_cask_deps:,
         require_sha:,
         upgrade:        true,
-        quarantine:,
         download_queue:,
-        defer_fetch:    true,
       }.compact
 
       new_cask_installer =
-        Installer.new(new_cask, **new_options)
+        Installer.new(new_cask, **new_options, quarantine: quarantine != false, defer_fetch: true)
 
       started_upgrade = false
       new_artifacts_installed = false
+      old_signing_identities = T.let({}, T::Hash[String, T.nilable(Quarantine::SigningIdentity)])
+      old_user_approved = T.let({}, T::Hash[String, T::Boolean])
 
       begin
         oh1 "Upgrading #{Formatter.identifier(old_cask)}"
+        puts "  #{old_cask.version} -> #{new_cask.version}"
 
         # Start new cask's installation steps
         new_cask_installer.check_conflicts
@@ -266,6 +357,18 @@ module Cask
         end
 
         new_cask_installer.fetch
+
+        if quarantine.nil?
+          old_cask.artifacts.grep(Artifact::App).each do |artifact|
+            old_user_approved[artifact.target.to_s] =
+              if artifact.target.exist?
+                Quarantine.user_approved?(artifact.target)
+              else
+                false
+              end
+            old_signing_identities[artifact.target.to_s] = Quarantine.signing_identity(artifact.target)
+          end
+        end
 
         # Move the old cask's artifacts back to staging
         old_cask_installer.start_upgrade(successor: new_cask)
@@ -277,6 +380,14 @@ module Cask
 
         new_cask_installer.install_artifacts(predecessor: old_cask)
         new_artifacts_installed = true
+
+        if quarantine.nil? &&
+           Quarantine.available? &&
+           release_app_upgrade_quarantine?(old_cask, new_cask, old_signing_identities, old_user_approved)
+          new_cask.artifacts.grep(Artifact::App).each do |artifact|
+            Quarantine.release!(download_path: artifact.target)
+          end
+        end
 
         # If successful, wipe the old cask from staging.
         old_cask_installer.finalize_upgrade

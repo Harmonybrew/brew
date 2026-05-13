@@ -39,7 +39,7 @@ jobs:
           cask: false
 
       - name: Cache Bundler RubyGems
-        uses: actions/cache@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
+        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
           path: ${{ steps.set-up-homebrew.outputs.gems-path }}
           key: ${{ runner.os }}-rubygems-syntax-${{ steps.set-up-homebrew.outputs.gems-hash }}
@@ -55,7 +55,7 @@ jobs:
           workflow-key: tests-syntax
 
       - name: Cache style cache
-        uses: actions/cache@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
+        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
           path: ~/.cache/Homebrew/style
           key: syntax-style-cache-${{ github.sha }}
@@ -65,19 +65,9 @@ jobs:
 
       - run: brew typecheck
 
-      - name: Check RuboCop filepaths
-        working-directory: ${{ steps.set-up-homebrew.outputs.repository-path }}/Library/Homebrew
-        run: |
-          public_apis="$(git grep -l "@api public" -- :^sorbet/ :^vendor/ | sort)"
-          rubocop_docs="$(yq '.Style/Documentation.Include[]' .rubocop.yml | sort)"
-
-          if [[ "${public_apis}" != "${rubocop_docs}" ]]; then
-            echo "All public Homebrew APIs should be included in the \`Style/Documentation\` RuboCop."
-            echo "Add/remove the following paths from \`Library/Homebrew/.rubocop.yml\` as appropriate:"
-            echo "${public_apis} ${rubocop_docs}" | tr ' ' '\n' | sort | uniq -u
-
-            exit 1
-          fi
+      - name: Check public API lists are in sync
+        working-directory: ${{ steps.set-up-homebrew.outputs.repository-path }}
+        run: brew ruby Library/Homebrew/github_actions_utils/public_api_check.rb
 
   tap-syntax:
     name: tap syntax
@@ -93,17 +83,17 @@ jobs:
           cask: true
 
       - name: Cache Bundler RubyGems
-        uses: actions/cache@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
+        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
           path: ${{ steps.set-up-homebrew.outputs.gems-path }}
           key: ${{ runner.os }}-rubygems-tap-syntax-${{ steps.set-up-homebrew.outputs.gems-hash }}
           restore-keys: ${{ runner.os }}-rubygems-tap-syntax-
 
       - name: Install Bundler RubyGems
-        run: brew install-bundler-gems --groups=style
+        run: brew install-bundler-gems --groups=style,typecheck
 
       - name: Cache style cache
-        uses: actions/cache@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
+        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
           path: ~/Library/Caches/Homebrew/style
           key: tap-syntax-style-cache-${{ github.sha }}
@@ -111,6 +101,9 @@ jobs:
 
       - name: Run brew style on official taps
         run: brew style homebrew/core homebrew/cask
+
+      - name: Run brew typecheck on official taps
+        run: brew typecheck homebrew/core homebrew/cask
 
   formula-audit:
     name: formula audit
@@ -183,7 +176,13 @@ jobs:
 
       - name: Check for uncommitted RubyGems
         working-directory: ${{ steps.set-up-homebrew.outputs.repository-path }}
-        run: git diff --stat --exit-code Library/Homebrew/vendor/bundle/ruby
+        run: |
+          git diff --stat --exit-code Library/Homebrew/vendor/bundle
+          if [ -n "$(git status --porcelain -- Library/Homebrew/vendor/bundle)" ]; then
+            echo "Untracked or unstaged files found:"
+            git status --porcelain -- Library/Homebrew/vendor/bundle
+            exit 1
+          fi
 
   update-test:
     name: ${{ matrix.name }}
@@ -243,7 +242,7 @@ jobs:
           cask: false
 
       - name: Cache Bundler RubyGems
-        uses: actions/cache@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
+        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
           path: ${{ steps.set-up-homebrew.outputs.gems-path }}
           key: ${{ matrix.runs-on }}-tests-rubygems-${{ steps.set-up-homebrew.outputs.gems-hash }}
@@ -258,7 +257,7 @@ jobs:
         run: mkdir tests
 
       - name: Cache parallel tests log
-        uses: actions/cache@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
+        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
           path: tests
           key: ${{ runner.os }}-${{ matrix.test-flags }}-parallel_runtime_rspec-${{ github.sha }}
@@ -301,14 +300,15 @@ jobs:
           filenames=$(find Library/Homebrew/test/junit -name 'rspec*.xml' -print | tr '\n' ',')
           echo "filenames=${filenames%,}" >> "$GITHUB_OUTPUT"
 
-      - uses: codecov/test-results-action@0fa95f0e1eeaafde2c782583b36b28ad0d8c77d3 # v1.2.1
+      - uses: codecov/codecov-action@57e3a136b779b570ffcdbf80b3bdc90e7fab3de2 # v6.0.0
         with:
           working-directory: ${{ steps.set-up-homebrew.outputs.repository-path }}
           files: ${{ steps.junit_xml.outputs.filenames }}
           disable_search: true
           token: ${{ secrets.CODECOV_TOKEN }}
+          report_type: test_results
 
-      - uses: codecov/codecov-action@671740ac38dd9b0130fbe1cec585b89eea48d3de # v5.5.2
+      - uses: codecov/codecov-action@57e3a136b779b570ffcdbf80b3bdc90e7fab3de2 # v6.0.0
         with:
           working-directory: ${{ steps.set-up-homebrew.outputs.repository-path }}
           files: Library/Homebrew/test/coverage/coverage.xml
@@ -329,7 +329,7 @@ jobs:
             container: ghcr.io/homebrew/ubuntu24.04:latest
           - name: test-bot (Linux x86_64)
             runs-on: ubuntu-latest
-            container: ghcr.io/homebrew/ubuntu22.04:main
+            container: ghcr.io/homebrew/brew:main
           # Use Debian Old Stable for testing Homebrew's glibc support.
           - name: test-bot (Linux Homebrew glibc)
             runs-on: ubuntu-latest
@@ -355,6 +355,7 @@ jobs:
             file \
             g++ \
             git-core \
+            jq \
             less \
             locales \
             make \
@@ -433,7 +434,7 @@ jobs:
             cask "1password-cli"
             cask "google-chrome"
             # VSCode cask is not available on Linux.
-            vscode "github.copilot" if OS.mac?
+            vscode "shopify.ruby-lsp" if OS.mac?
           EOS
 
           brew bundle check && exit 1
@@ -476,7 +477,7 @@ jobs:
 
       - name: Cache Homebrew Bundler RubyGems
         id: cache
-        uses: actions/cache@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
+        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
           path: ${{ steps.set-up-homebrew.outputs.gems-path }}
           key: ${{ runner.os }}-rubygems-${{ steps.set-up-homebrew.outputs.gems-hash }}

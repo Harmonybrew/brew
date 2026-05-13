@@ -22,6 +22,7 @@ require "deprecate_disable"
 require "unlink"
 require "service"
 require "attestation"
+# odeprecated: load lazily in 5.2.0 when `HOMEBREW_SBOM` is required
 require "sbom"
 require "utils/fork"
 require "utils/output"
@@ -53,7 +54,6 @@ class FormulaInstaller
     params(
       formula:                    Formula,
       link_keg:                   T::Boolean,
-      installed_as_dependency:    T::Boolean,
       installed_on_request:       T::Boolean,
       show_header:                T::Boolean,
       build_bottle:               T::Boolean,
@@ -82,7 +82,6 @@ class FormulaInstaller
   def initialize(
     formula,
     link_keg: false,
-    installed_as_dependency: false,
     installed_on_request: false,
     show_header: false,
     build_bottle: false,
@@ -113,7 +112,6 @@ class FormulaInstaller
     @overwrite = overwrite
     @keep_tmp = keep_tmp
     @debug_symbols = debug_symbols
-    @installed_as_dependency = installed_as_dependency
     @installed_on_request = installed_on_request
     link_keg ||= !formula.keg_only? || auto_link_versioned_keg_only?
     @link_keg = T.let(link_keg, T::Boolean)
@@ -168,9 +166,6 @@ class FormulaInstaller
 
   sig { returns(T::Boolean) }
   def ignore_deps? = @ignore_deps
-
-  sig { returns(T::Boolean) }
-  def installed_as_dependency? = @installed_as_dependency
 
   sig { returns(T::Boolean) }
   def installed_on_request? = @installed_on_request
@@ -340,6 +335,21 @@ class FormulaInstaller
   def prelude
     prelude_fetch unless @ran_prelude_fetch
 
+    determine_bottle_tab_attributes
+
+    verify_deps_exist unless ignore_deps?
+
+    forbidden_license_check
+    forbidden_tap_check
+    forbidden_formula_check
+
+    check_install_sanity
+
+    install_fetch_deps if !ignore_deps? && Homebrew::EnvConfig.download_concurrency <= 1
+  end
+
+  sig { void }
+  def determine_bottle_tab_attributes
     Tab.clear_cache
 
     # Setup bottle_tab_runtime_dependencies for compute_dependencies and
@@ -359,28 +369,11 @@ class FormulaInstaller
     rescue Resource::BottleManifest::Error
       # If we can't get the bottle manifest, assume a full dependencies install.
     end
-
-    verify_deps_exist unless ignore_deps?
-
-    forbidden_license_check
-    forbidden_tap_check
-    forbidden_formula_check
-
-    check_install_sanity
-
-    install_fetch_deps if !ignore_deps? && Homebrew::EnvConfig.download_concurrency <= 1
   end
 
   sig { void }
   def verify_deps_exist
-    begin
-      compute_dependencies
-    rescue TapFormulaUnavailableError => e
-      raise if e.tap.installed?
-
-      e.tap.ensure_installed!
-      retry if e.tap.installed? # It may have not installed if it's a core tap.
-    end
+    compute_dependencies
   rescue FormulaUnavailableError => e
     e.dependent = formula.full_name
     raise
@@ -621,7 +614,6 @@ on_request: installed_on_request?, options:)
 
       keg = Keg.new(formula.prefix)
       tab = keg.tab
-      tab.installed_as_dependency = installed_as_dependency?
       tab.installed_on_request = installed_on_request?
       tab.write
     end
@@ -692,12 +684,6 @@ on_request: installed_on_request?, options:)
     end
   end
 
-  sig { void }
-  def compute_and_install_dependencies
-    deps = compute_dependencies
-    install_dependencies(deps)
-  end
-
   sig { params(req_map: T::Hash[Formula, T::Array[Requirement]]).void }
   def check_requirements(req_map)
     @requirement_messages = []
@@ -722,7 +708,7 @@ on_request: installed_on_request?, options:)
   def runtime_requirements(formula)
     runtime_deps = formula.runtime_formula_dependencies(undeclared: false)
     recursive_requirements = formula.recursive_requirements do |dependent, _|
-      Requirement.prune unless runtime_deps.include?(dependent)
+      next Dependable::PRUNE unless runtime_deps.include?(dependent)
     end
     (recursive_requirements.to_a + formula.requirements.to_a).reject(&:build?).uniq
   end
@@ -737,6 +723,7 @@ on_request: installed_on_request?, options:)
     while (f = formulae.pop)
       runtime_requirements = runtime_requirements(f)
       f.recursive_requirements do |dependent, req|
+        dependent = T.cast(dependent, Formula)
         build = effective_build_options_for(dependent)
         install_bottle_for_dependent = install_bottle_for?(dependent, build)
 
@@ -750,9 +737,10 @@ on_request: installed_on_request?, options:)
            ((req.build? || req.test?) && !keep_build_test) ||
            formula_deps_map[dependent.name]&.build? ||
            (only_deps? && f == dependent)
-          Requirement.prune
+          next Dependable::PRUNE
         else
           unsatisfied_reqs[dependent] << req
+          nil # Return nil to satisfy T.nilable(Symbol) block sig (Array from << would violate it).
         end
       end
     end
@@ -765,6 +753,7 @@ on_request: installed_on_request?, options:)
     # Cache for this expansion only. FormulaInstaller has a lot of inputs which can alter expansion.
     cache_key = "FormulaInstaller-#{formula.full_name}-#{Time.now.to_f}"
     Dependency.expand(formula, cache_key:) do |dependent, dep|
+      dependent = T.cast(dependent, Formula)
       build = effective_build_options_for(dependent)
 
       keep_build_test = false
@@ -774,13 +763,13 @@ on_request: installed_on_request?, options:)
 
       minimum_version = @bottle_tab_runtime_dependencies.dig(dep.name, "version").presence
       minimum_version = Version.new(minimum_version) if minimum_version
-      minimum_revision = @bottle_tab_runtime_dependencies.dig(dep.name, "revision")
+      minimum_revision = @bottle_tab_runtime_dependencies.dig(dep.name, "revision")&.to_i
       bottle_os_version = @bottle_built_os_version
 
       if dep.prune_from_option?(build) || ((dep.build? || dep.test?) && !keep_build_test)
-        Dependency.prune
+        next Dependable::PRUNE
       elsif dep.satisfied?(minimum_version:, minimum_revision:, bottle_os_version:)
-        Dependency.skip
+        next Dependable::SKIP
       end
     end
   end
@@ -835,7 +824,6 @@ on_request: installed_on_request?, options:)
       # fetch in a particular order.
       # Note, this tree can vary when pouring bottles so we need to check it then.
       ignore_deps:                !pour_bottle?,
-      installed_as_dependency:    true,
       include_test_formulae:      @include_test_formulae,
       build_from_source_formulae: @build_from_source_formulae,
       keep_tmp:                   keep_tmp?,
@@ -891,7 +879,6 @@ on_request: installed_on_request?, options:)
       df,
       options:,
       link_keg:                   keg_had_linked_keg && keg_was_linked,
-      installed_as_dependency:    true,
       installed_on_request:,
       force_bottle:               false,
       include_test_formulae:      @include_test_formulae,
@@ -929,7 +916,7 @@ on_request: installed_on_request?, options:)
 
     audit_installed if Homebrew::EnvConfig.developer?
 
-    return if !installed_on_request? || installed_as_dependency?
+    return unless installed_on_request?
     return if quiet?
 
     caveats = Caveats.new(formula)
@@ -945,7 +932,7 @@ on_request: installed_on_request?, options:)
 
   sig { returns(T.nilable(String)) }
   def link_manual_command_warning
-    return if installed_as_dependency?
+    return unless installed_on_request?
     return unless formula.keg_only?
     return unless formula.keg_only_reason.versioned_formula?
     return if link_keg
@@ -1008,7 +995,8 @@ on_request: installed_on_request?, options:)
     CacheStoreDatabase.use(:linkage) do |db|
       break unless db.created?
 
-      LinkageChecker.new(keg, formula, cache_db: db, rebuild_cache: true)
+      typed_db = T.cast(db, CacheStoreDatabase[String, T::Hash[T.any(String, Symbol), T.anything]])
+      LinkageChecker.new(keg, formula, cache_db: typed_db, rebuild_cache: true)
     end
 
     # Update tab with actual runtime dependencies
@@ -1018,6 +1006,7 @@ on_request: installed_on_request?, options:)
     tab.runtime_dependencies = Tab.runtime_deps_hash(formula, f_runtime_deps)
     tab.write
 
+    # odeprecated: require `HOMEBREW_SBOM` in 5.2.0
     # write/update a SBOM file (if we aren't bottling)
     unless build_bottle?
       sbom = SBOM.create(formula, tab)
@@ -1106,6 +1095,12 @@ on_request: installed_on_request?, options:)
     FileUtils.rm_rf(formula.logs)
 
     @start_time = Time.now
+
+    # If the formula is still loaded from the API (i.e. the source .rb was never
+    # fetched), attempt to download the source now. Without this, specified_path
+    # would point at a JSON file (e.g. formula.jws.json) which build.rb cannot
+    # load. See: https://github.com/orgs/Homebrew/discussions/6455
+    @formula = Homebrew::API::Formula.source_download_formula(formula) if formula.loaded_from_api?
 
     # 1. formulae can modify ENV, so we must ensure that each
     #    installation has a pristine ENV when it starts, forking now is
@@ -1421,6 +1416,7 @@ on_request: installed_on_request?, options:)
   sig { params(quiet: T::Boolean, enqueue: T::Boolean).void }
   def fetch_bottle_tab(quiet: false, enqueue: false)
     return if @fetch_bottle_tab
+    return if formula.local_bottle_path.present?
 
     if (bottle = formula.bottle) &&
        (manifest_resource = bottle.github_packages_manifest_resource) &&
@@ -1489,7 +1485,7 @@ on_request: installed_on_request?, options:)
   sig { returns(Downloadable) }
   def downloadable
     if (bottle_path = formula.local_bottle_path)
-      Resource::Local.new(bottle_path)
+      Resource::Local.new(bottle_path.to_s)
     elsif pour_bottle?
       T.must(formula.bottle)
     else
@@ -1530,7 +1526,7 @@ on_request: installed_on_request?, options:)
     tab.built_as_bottle = true
     tab.poured_from_bottle = true
     tab.loaded_from_api = formula.loaded_from_api?
-    tab.installed_as_dependency = installed_as_dependency?
+    tab.loaded_from_internal_api = formula.loaded_from_internal_api?
     tab.installed_on_request = installed_on_request?
     tab.time = Time.now.to_i
     tab.aliases = formula.aliases
@@ -1731,11 +1727,14 @@ on_request: installed_on_request?, options:)
 
   sig { returns(T::Boolean) }
   def auto_link_versioned_keg_only?
-    return false if installed_as_dependency?
+    return false unless installed_on_request?
     return false unless formula.keg_only?
     return false unless formula.keg_only_reason.versioned_formula?
     return false if formula.any_version_installed?
-    return false if formula.link_overwrite_formulae.any?(&:any_version_installed?)
+    return false if formula.link_overwrite_formulae.any? do |related_formula|
+      related_formula.any_version_installed? ||
+      (related_formula.name == formula.unversioned_formula_name && related_formula.keg_only?)
+    end
 
     true
   end
