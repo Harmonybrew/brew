@@ -4,7 +4,6 @@
 require "abstract_command"
 require "formula"
 require "missing_formula"
-require "descriptions"
 require "search"
 
 module Homebrew
@@ -117,7 +116,7 @@ module Homebrew
         true
       end
 
-      sig { params(query: String).returns(String) }
+      sig { params(query: String).void }
       def search_pull_requests(query)
         only = if args.open? && !args.closed?
           "open"
@@ -156,6 +155,7 @@ module Homebrew
       sig { params(query: String, found_matches: T::Boolean).void }
       def print_missing_formula_help(query, found_matches)
         return unless $stdout.tty?
+        return if query.match?(Search::QUERY_REGEX)
 
         reason = MissingFormula.reason(query, silent: true)
         return if reason.nil?

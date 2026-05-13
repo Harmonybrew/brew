@@ -1,3 +1,4 @@
+# typed: false
 # frozen_string_literal: true
 
 require "version"
@@ -10,11 +11,8 @@ RSpec.describe Version do
   end
 
   describe Version::Token do
-    specify "#inspect" do
+    specify do
       expect(described_class.create("foo").inspect).to eq('#<Version::StringToken "foo">')
-    end
-
-    specify "#to_s" do # rubocop:todo RSpec/AggregateExamples
       expect(described_class.create("foo").to_s).to eq("foo")
     end
 
@@ -78,15 +76,9 @@ RSpec.describe Version do
   describe "when the version is `NULL`" do
     subject(:null_version) { Version::NULL }
 
-    it "is always smaller" do
+    specify do
       expect(null_version).to be < described_class.new("1")
-    end
-
-    it "is never greater" do # rubocop:todo RSpec/AggregateExamples
       expect(null_version).not_to be > described_class.new("0")
-    end
-
-    it "isn't equal to itself" do # rubocop:todo RSpec/AggregateExamples
       expect(null_version).not_to eql(null_version)
     end
 
@@ -128,11 +120,8 @@ RSpec.describe Version do
   describe "::NULL_TOKEN" do
     subject(:null_version) { described_class::NULL_TOKEN }
 
-    specify "#inspect" do
+    specify do
       expect(null_version.inspect).to eq("#<Version::NullToken>")
-    end
-
-    it "is equal to itself" do # rubocop:todo RSpec/AggregateExamples
       expect(null_version).to eq described_class::NULL_TOKEN
     end
   end

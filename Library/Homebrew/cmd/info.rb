@@ -6,9 +6,11 @@ require "missing_formula"
 require "caveats"
 require "options"
 require "formula"
+require "formula_pin"
 require "keg"
 require "tab"
 require "json"
+require "cask/cask_loader"
 require "utils/spdx"
 require "deprecate_disable"
 require "api"
@@ -51,6 +53,7 @@ module Homebrew
         switch "--github",
                description: "Open the GitHub source page for <formula> and <cask> in a browser. " \
                             "To view the history locally: `brew log -p` <formula> or <cask>"
+        # odeprecated replace this with --verbose on next release
         switch "--fetch-manifest",
                description: "Fetch GitHub Packages manifest for extra information when <formula> is not installed."
         flag   "--json",
@@ -58,8 +61,8 @@ module Homebrew
                             "<formula>. For <formula> and <cask> use `v2`. See the docs for examples of using the " \
                             "JSON output: <https://docs.brew.sh/Querying-Brew>"
         switch "--installed",
-               depends_on:  "--json",
-               description: "Print JSON of formulae that are currently installed."
+               description: "Output a human-readable inventory of installed formulae and casks. If `--json` is " \
+                            "passed, print JSON for installed formulae and, with `--json=v2`, installed casks."
         switch "--eval-all",
                depends_on:  "--json",
                description: "Evaluate all available formulae and casks, whether installed or not, to print their " \
@@ -68,7 +71,7 @@ module Homebrew
                depends_on:  "--json",
                description: "Include the variations hash in each formula's JSON output."
         switch "-v", "--verbose",
-               description: "Show more verbose analytics data for <formula>."
+               description: "Show more verbose data for <formula>, or full information with `--installed`."
         switch "--formula", "--formulae",
                description: "Treat all named arguments as formulae."
         switch "--cask", "--casks",
@@ -113,6 +116,15 @@ module Homebrew
           print_analytics
         elsif (json = args.json)
           print_json(json, args.eval_all?)
+        elsif args.installed?
+          T.let([
+            *(args.cask? ? [] : Formula.installed.sort),
+            *(args.formula? ? [] : Cask::Caskroom.casks.sort_by(&:full_name)),
+          ], T::Array[T.any(Formula, Cask::Cask)]).each_with_index do |formula_or_cask, i|
+            puts unless i.zero?
+
+            info_formula_or_cask(formula_or_cask, quiet: !args.verbose?)
+          end
         elsif args.github?
           raise FormulaOrCaskUnspecifiedError if args.no_named?
 
@@ -123,7 +135,7 @@ module Homebrew
         elsif args.no_named?
           print_statistics
         else
-          print_info
+          print_info(quiet: args.quiet?)
         end
       end
 
@@ -135,6 +147,193 @@ module Homebrew
           "#{remote}/#{path}"
         end
       end
+
+      sig { params(formula_or_cask: T.untyped).returns(T::Array[String]) }
+      def self.metadata_lines(formula_or_cask)
+        return [] unless $stdout.tty?
+
+        if formula_or_cask.is_a?(Formula) || formula_or_cask.respond_to?(:pinned?)
+          formula_metadata_lines(formula_or_cask)
+        elsif formula_or_cask.is_a?(Cask::Cask) || formula_or_cask.respond_to?(:supports_macos?)
+          []
+        else
+          raise TypeError, "Unsupported formula_or_cask type: #{formula_or_cask.class}"
+        end
+      end
+
+      sig { params(formula_or_cask: T.untyped).returns(T::Array[String]) }
+      def self.requirements_lines(formula_or_cask)
+        return [] unless $stdout.tty?
+        return [] if formula_or_cask.is_a?(Formula) || formula_or_cask.respond_to?(:pinned?)
+        if formula_or_cask.is_a?(Cask::Cask) || formula_or_cask.respond_to?(:supports_macos?)
+          return cask_requirements_lines(formula_or_cask)
+        end
+
+        raise TypeError,
+              "Unsupported formula_or_cask type: #{formula_or_cask.class}"
+      end
+
+      sig { params(tab: T.any(Tab, Cask::Tab)).returns(String) }
+      def self.installation_status(tab)
+        # TODO: Deprecate reading `installed_as_dependency`; `installed_on_request`
+        # is the only state we need to render install intent.
+        tab.installed_on_request ? "Installed (on request)" : "Installed (as dependency)"
+      end
+
+      sig { params(tab: T.any(Tab, Cask::Tab)).returns(String) }
+      def self.installation_reason(tab)
+        return "-" unless tab.installed_on_request_present?
+
+        tab.installed_on_request ? "on request" : "dependency"
+      end
+
+      sig { params(version: String, tab: T.any(Tab, Cask::Tab)).returns(String) }
+      def self.installation_summary(version, tab)
+        reason = installation_reason(tab)
+
+        "Installed: #{version}#{" (#{reason})" if reason != "-"}"
+      end
+
+      sig { params(requirement: Requirement).returns(T::Boolean) }
+      def self.requirement_for_other_os?(requirement)
+        requirement.instance_of?(MacOSRequirement) || requirement.instance_of?(LinuxRequirement)
+      end
+
+      sig { params(installed_count: Integer, total_count: Integer).returns(String) }
+      def self.dependency_status_counts(installed_count, total_count)
+        missing_count = total_count - installed_count
+        return "all installed #{Formatter.success("✔")}" if missing_count.zero?
+
+        "#{installed_count} installed #{Formatter.success("✔")}, " \
+          "#{missing_count} missing #{Formatter.error("✘")}"
+      end
+
+      sig { params(full_name: String, name: String).returns(T::Array[String]) }
+      def self.installed_dependent_names(full_name, name)
+        Formula.racks.filter_map do |rack|
+          keg = Keg.from_rack(rack)
+          next unless keg
+
+          tab_path = keg/AbstractTab::FILENAME
+          next unless tab_path.file?
+
+          # Fast path: skip JSON parsing when the formula name
+          # does not appear anywhere in the raw receipt.
+          content = File.read(tab_path)
+          next unless content.include?(name)
+
+          tab_deps = Tab.from_file_content(content, tab_path).runtime_dependencies
+          next unless tab_deps
+
+          dependent = tab_deps.any? do |dep|
+            dep_full_name = T.cast(dep, T::Hash[String, T.untyped])["full_name"]
+            dep_full_name == full_name || dep_full_name&.then { Utils.name_from_full_name(it) } == name
+          end
+          keg.name if dependent
+        end.sort.uniq
+      end
+
+      sig { params(formula: T.untyped).returns(T::Array[String]) }
+      def self.formula_metadata_lines(formula)
+        metadata = T.let([], T::Array[String])
+        if formula.pinned?
+          pinned = "Pinned: #{formula.pinned_version}"
+          if (pinned_time = formula_pinned_time(formula))
+            pinned << " on #{formatted_time(pinned_time)}"
+          end
+          metadata << pinned
+        end
+
+        if !formula.any_version_installed? &&
+           formula_installs_from_source?(formula) &&
+           formula.requirements.none? { |requirement| requirement_for_other_os?(requirement) }
+          metadata << "Installs from source: yes"
+        end
+        metadata
+      end
+
+      sig { params(cask: T.untyped).returns(T::Array[String]) }
+      def self.cask_requirements_lines(cask)
+        macos_requirements = [cask.depends_on.macos, cask.depends_on.maximum_macos].compact
+        requirement = if macos_requirements.present?
+          requirement = macos_requirements.filter_map do |macos_requirement|
+            macos_requirement.display_s.delete_suffix(" (or Linux)").delete_prefix("macOS").strip.presence
+          end
+          requirement = requirement.present? ? "macOS #{requirement.join(", ")}" : "macOS"
+          requirement += " or Linux" if cask.supports_linux?
+          requirement
+        elsif cask.supports_macos? && cask.supports_linux?
+          "macOS or Linux"
+        elsif cask.supports_macos?
+          "macOS"
+        elsif cask.supports_linux?
+          "Linux"
+        end
+
+        requirement ? [requirement] : []
+      end
+
+      sig { params(time: T.any(Integer, Time)).returns(String) }
+      def self.formatted_time(time)
+        time = Time.at(time) if time.is_a?(Integer)
+
+        time.strftime("%Y-%m-%d at %H:%M:%S")
+      end
+
+      sig { params(formula: T.untyped).returns(T.nilable(Time)) }
+      def self.formula_pinned_time(formula)
+        pin_path = FormulaPin.new(formula).path
+        pin_path.lstat.mtime if pin_path.symlink? || pin_path.exist?
+      rescue Errno::ENOENT
+        nil
+      end
+
+      sig { params(formula: T.untyped).returns(T::Boolean) }
+      def self.formula_installs_from_source?(formula)
+        return true if formula.stable.blank? && formula.head.present?
+        return false if formula.stable.blank?
+
+        !formula.stable.bottled? || !formula.pour_bottle?
+      end
+
+      sig {
+        params(cask: T.untyped, formula_dependencies: T::Set[String], cask_dependencies: T::Set[String],
+               visited_casks: T::Set[String]).void
+      }
+      def self.collect_cask_dependency_names(cask, formula_dependencies, cask_dependencies, visited_casks)
+        cask.depends_on.formula.each do |name|
+          dep_name = name.to_s
+          formula_dependencies << dep_name
+          rack = HOMEBREW_CELLAR/Utils.name_from_full_name(dep_name)
+          next unless rack.directory?
+
+          keg = Keg.from_rack(rack)
+          next unless keg
+
+          tab_deps = Tab.for_keg(keg).runtime_dependencies
+          tab_deps&.each do |runtime_dep|
+            dep_full_name = T.cast(runtime_dep, T::Hash[String, T.untyped])["full_name"]
+            formula_dependencies << dep_full_name if dep_full_name
+          end
+        end
+
+        cask.depends_on.cask.each do |name|
+          token = name.to_s
+          next if visited_casks.include?(token)
+
+          cask_dependencies << token
+          visited_casks << token
+          begin
+            dependency = Cask::CaskLoader.load(token)
+            collect_cask_dependency_names(dependency, formula_dependencies, cask_dependencies, visited_casks)
+          rescue Cask::CaskUnavailableError
+            next
+          end
+        end
+      end
+
+      private_class_method :formula_metadata_lines, :formatted_time, :formula_pinned_time,
+                           :formula_installs_from_source?, :cask_requirements_lines
 
       private
 
@@ -160,7 +359,7 @@ module Homebrew
           when Formula
             Utils::Analytics.formula_output(obj, args:) if obj.core_formula?
           when Cask::Cask
-            Utils::Analytics.cask_output(obj, args:) if obj.tap.core_cask_tap?
+            Utils::Analytics.cask_output(obj, args:) if obj.tap&.core_cask_tap?
           when FormulaOrCaskUnavailableError
             Utils::Analytics.output(filter: obj.name, args:)
           else
@@ -169,16 +368,14 @@ module Homebrew
         end
       end
 
-      sig { void }
-      def print_info
+      sig { params(quiet: T::Boolean).void }
+      def print_info(quiet: false)
         args.named.to_formulae_and_casks_and_unavailable.each_with_index do |obj, i|
           puts unless i.zero?
 
           case obj
-          when Formula
-            info_formula(obj)
-          when Cask::Cask
-            info_cask(obj)
+          when Formula, Cask::Cask
+            info_formula_or_cask(obj, quiet:)
           when FormulaOrCaskUnavailableError
             # The formula/cask could not be found
             ofail obj.message
@@ -189,6 +386,16 @@ module Homebrew
           else
             raise
           end
+        end
+      end
+
+      sig { params(formula_or_cask: T.any(Formula, Cask::Cask), quiet: T::Boolean).void }
+      def info_formula_or_cask(formula_or_cask, quiet:)
+        case formula_or_cask
+        when Formula
+          quiet ? info_formula_summary(formula_or_cask) : info_formula(formula_or_cask)
+        when Cask::Cask
+          quiet ? info_cask_summary(formula_or_cask) : info_cask(formula_or_cask)
         end
       end
 
@@ -260,11 +467,16 @@ module Homebrew
 
       sig { params(formula_or_cask: T.any(Formula, Cask::Cask)).returns(String) }
       def github_info(formula_or_cask)
+        tap = T.let(nil, T.nilable(Tap))
         path = case formula_or_cask
         when Formula
           formula = formula_or_cask
           tap = formula.tap
           return formula.path.to_s if tap.blank? || tap.remote.blank?
+          # The formula file may live outside the tap (e.g. loaded from a keg's
+          # `.brew/` directory after the formula was removed from its tap), in
+          # which case there is no meaningful upstream URL to link to.
+          return formula.path.to_s unless formula.path.to_s.start_with?("#{tap.path}/")
 
           formula.path.relative_path_from(tap.path)
         when Cask::Cask
@@ -272,19 +484,55 @@ module Homebrew
           tap = cask.tap
           return cask.sourcefile_path.to_s if tap.blank? || tap.remote.blank?
 
-          if cask.sourcefile_path.blank? || cask.sourcefile_path.extname != ".rb"
+          sourcefile_path = cask.sourcefile_path
+          if sourcefile_path.blank? || sourcefile_path.extname != ".rb"
             return "#{tap.default_remote}/blob/HEAD/#{tap.relative_cask_path(cask.token)}"
           end
 
-          cask.sourcefile_path.relative_path_from(tap.path)
+          sourcefile_path.relative_path_from(tap.path)
         end
 
-        github_remote_path(tap.remote, path.to_s)
+        remote = tap.remote
+        raise "unexpected nil tap.remote" unless remote
+
+        github_remote_path(remote, path.to_s)
+      end
+
+      sig { params(name: String, description: T.nilable(String), installed: T::Boolean).returns(String) }
+      def info_summary_title(name, description, installed:)
+        name = pretty_installed(name) if installed
+
+        "#{name}#{": #{description}" if description.present?}"
+      end
+
+      sig { params(formula: Formula).void }
+      def info_formula_summary(formula)
+        kegs = formula.installed_kegs
+        tab = Tab.for_formula(formula)
+        version = kegs.sort_by(&:scheme_and_version)
+                      .map { |keg| keg.version.to_s }
+                      .join(", ")
+        version = "-" if version.blank?
+
+        puts oh1_title(info_summary_title(formula.full_name, formula.desc, installed: kegs.any?))
+        puts "Formula from #{if kegs.empty?
+                               github_info(formula)
+                             else
+                               formula.tap&.name ||
+                                 T.cast(tab.source["tap"], T.nilable(String)) ||
+                                 T.cast(tab.source["path"], T.nilable(String)) ||
+                                 github_info(formula)
+        end}"
+        if kegs.empty?
+          puts "Not installed"
+        else
+          puts self.class.installation_summary(version, tab)
+        end
       end
 
       sig { params(formula: Formula).void }
       def info_formula(formula)
-        specs = []
+        specs = T.let([], T::Array[String])
 
         if (stable = formula.stable)
           string = "stable #{stable.version}"
@@ -295,15 +543,17 @@ module Homebrew
         specs << "HEAD" if formula.head
 
         attrs = []
-        attrs << "pinned at #{formula.pinned_version}" if formula.pinned?
         attrs << "keg-only" if formula.keg_only?
 
         kegs = formula.installed_kegs
-        name_with_status = if kegs.empty?
-          pretty_uninstalled(formula.full_name)
-        else
-          pretty_installed(formula.full_name)
+        installed = kegs.any?
+        outdated = installed && formula.outdated?
+        if outdated && (upgrade_version = specs.first.presence)
+          installed_version = formula.linked_version ||
+                              kegs.max_by(&:scheme_and_version)&.version
+          specs[0] = "#{installed_version} → #{upgrade_version}"
         end
+        name_with_status = pretty_install_status(formula.full_name, installed:, outdated:)
 
         puts "#{oh1_title(name_with_status)}: #{specs * ", "}#{" [#{attrs * ", "}]" unless attrs.empty?}"
         puts formula.desc if formula.desc
@@ -335,7 +585,7 @@ module Homebrew
           puts "Not installed"
           if (bottle = formula.bottle)
             begin
-              bottle.fetch_tab(quiet: !args.debug?) if args.fetch_manifest?
+              bottle.fetch_tab(quiet: !args.debug?) if args.fetch_manifest? || args.verbose?
               bottle_size = bottle.bottle_size
               installed_size = bottle.installed_size
               puts "Bottle Size: #{Formatter.disk_usage_readable(bottle_size)}" if bottle_size
@@ -345,7 +595,7 @@ module Homebrew
             end
           end
         else
-          puts "Installed"
+          puts self.class.installation_status(Tab.for_formula(formula))
           kegs.each do |keg|
             puts "#{keg} (#{keg.abv})#{" *" if keg.linked?}"
             tab = keg.tab.to_s
@@ -356,12 +606,48 @@ module Homebrew
         puts "From: #{Formatter.url(github_info(formula))}"
 
         puts "License: #{SPDX.license_expression_to_string formula.license}" if formula.license.present?
+        metadata = self.class.metadata_lines(formula)
+        puts metadata if metadata.present?
 
-        unless formula.deps.empty?
+        tab_runtime_deps = kegs.last&.runtime_dependencies
+        installed_dependents = if $stdout.tty? && kegs.any?
+          self.class.installed_dependent_names(formula.full_name, formula.name)
+        else
+          [].freeze
+        end
+        dependency_lines = %w[build required recommended optional].filter_map do |type|
+          next if type == "build" &&
+                  (kegs.all? { |keg| keg.tab.poured_from_bottle } ||
+                   (kegs.empty? &&
+                    (formula.requirements.any? { |requirement| self.class.requirement_for_other_os?(requirement) } ||
+                     (stable.present? ? stable.bottled? && formula.pour_bottle? : formula.head.blank?))))
+
+          deps = formula.deps.send(type).uniq
+          next if deps.empty?
+
+          tab_deps = (kegs.any? && type != "build") ? tab_runtime_deps : nil
+          "#{type.capitalize} (#{deps.count}): #{decorate_dependencies(deps, tab_runtime_deps: tab_deps)}"
+        end
+        if dependency_lines.present? || tab_runtime_deps.present? || installed_dependents.any?
           ohai "Dependencies"
-          %w[build required recommended optional].map do |type|
-            deps = formula.deps.send(type).uniq
-            puts "#{type.capitalize}: #{decorate_dependencies deps}" unless deps.empty?
+          puts dependency_lines
+          if tab_runtime_deps.present?
+            installed_count = tab_runtime_deps.count do |dep|
+              dep_name = dep["full_name"]&.then { Utils.name_from_full_name(it) }
+              next false unless dep_name
+
+              rack = HOMEBREW_CELLAR/dep_name
+              rack.directory? && !rack.subdirs.empty?
+            end
+            puts "Recursive Runtime (#{tab_runtime_deps.count}): " \
+                 "#{self.class.dependency_status_counts(installed_count, tab_runtime_deps.count)}"
+          end
+          if installed_dependents.any?
+            if args.verbose?
+              puts "Dependents (#{installed_dependents.count}): #{installed_dependents.join(", ")}"
+            else
+              puts "Dependents: #{installed_dependents.count}"
+            end
           end
         end
 
@@ -380,6 +666,22 @@ module Homebrew
           Options.dump_for_formula formula
         end
 
+        if args.verbose?
+          binaries_keg = kegs.find(&:linked?) || kegs.last
+          binaries = if binaries_keg
+            binary_files = [binaries_keg/"bin", binaries_keg/"sbin"].select(&:directory?).flat_map do |dir|
+              dir.children.select { |child| child.file? && child.executable? }
+            end
+            binary_files.map { |path| path.basename.to_s }
+          elsif (path_exec_files = formula.bottle&.path_exec_files)
+            path_exec_files.map { |path| File.basename(path) }
+          end
+          if binaries.present?
+            binaries = binaries.sort.uniq
+            ohai "Binaries", Formatter.columns(binaries)
+          end
+        end
+
         caveats = Caveats.new(formula)
         if (caveats_string = caveats.to_s.presence)
           ohai "Caveats", caveats_string
@@ -390,16 +692,26 @@ module Homebrew
         # Utils::Analytics.formula_output(formula, args:)
       end
 
-      sig { params(dependencies: T::Array[Dependency]).returns(String) }
-      def decorate_dependencies(dependencies)
-        deps_status = dependencies.map do |dep|
-          if dep.satisfied?
-            pretty_installed(dep_display_s(dep))
+      sig {
+        params(dependencies:     T::Array[Dependency],
+               tab_runtime_deps: T.nilable(T::Array[T::Hash[String, T.untyped]])).returns(String)
+      }
+      def decorate_dependencies(dependencies, tab_runtime_deps: nil)
+        dependencies.map do |dep|
+          display = dep_display_s(dep)
+          full_name = if tab_runtime_deps
+            tab_runtime_deps.find do |d|
+              name = d["full_name"]
+              name == dep.name || name&.then { Utils.name_from_full_name(it) } == dep.name
+            end&.fetch("full_name")
           else
-            pretty_uninstalled(dep_display_s(dep))
+            dep.name
           end
-        end
-        deps_status.join(", ")
+          rack = HOMEBREW_CELLAR/Utils.name_from_full_name(full_name) if full_name
+          installed = !rack.nil? && rack.directory? && !rack.subdirs.empty?
+          outdated = installed ? dep.to_formula.outdated? : false
+          pretty_install_status(display, installed:, outdated:)
+        end.join(", ")
       end
 
       sig { params(requirements: T::Array[Requirement]).returns(String) }
@@ -425,6 +737,37 @@ module Homebrew
         Cask::Info.info(cask, args:)
       end
 
+      sig { params(cask: Cask::Cask).void }
+      def info_cask_summary(cask)
+        installed_version = cask.installed_version
+        installed = installed_version.present?
+        tab = Cask::Tab.for_cask(cask)
+
+        puts oh1_title(info_summary_title(
+                         cask.full_name,
+                         cask.desc.presence&.then do |desc|
+                           "#{if cask.name.present?
+                                "(#{cask.name.join(", ")}) "
+                           end}#{desc}"
+                         end,
+                         installed:,
+                       ))
+        puts "Cask from #{if installed
+                            T.cast(cask.tap, T.nilable(Tap))&.name ||
+                              T.cast(tab.source["tap"], T.nilable(String)) ||
+                              cask.sourcefile_path&.to_s ||
+                              T.cast(tab.source["path"], T.nilable(String)) ||
+                              github_info(cask)
+                          else
+                            github_info(cask)
+        end}"
+        if installed
+          puts self.class.installation_summary(installed_version, tab)
+        else
+          puts "Not installed"
+        end
+      end
+
       sig { params(title: String, items: T::Array[NameSize]).void }
       def print_sizes_table(title, items)
         return if items.blank?
@@ -436,7 +779,7 @@ module Homebrew
 
         name_width = (items.map { |item| item.name.length } + [5]).max
         size_width = (items.map do |item|
- Formatter.disk_usage_readable(item.size).length
+          Formatter.disk_usage_readable(item.size).length
         end + [total_size_str.length]).max
 
         items.each do |item|
@@ -487,3 +830,5 @@ module Homebrew
     end
   end
 end
+
+require "extend/os/cmd/info"

@@ -1,3 +1,4 @@
+# typed: false
 # frozen_string_literal: true
 
 require "extend/pathname"
@@ -121,18 +122,12 @@ RSpec.describe Pathname do
   end
 
   describe "#extname" do
-    it "supports common multi-level archives" do
+    specify do
       expect(described_class.new("foo-0.1.tar.gz").extname).to eq(".tar.gz")
       expect(described_class.new("foo-0.1.cpio.gz").extname).to eq(".cpio.gz")
-    end
-
-    it "does not treat version numbers as extensions" do # rubocop:todo RSpec/AggregateExamples
       expect(described_class.new("foo-0.1").extname).to eq("")
       expect(described_class.new("foo-1.0-rc1").extname).to eq("")
       expect(described_class.new("foo-1.2.3").extname).to eq ""
-    end
-
-    it "supports `.7z` with version numbers" do # rubocop:todo RSpec/AggregateExamples
       expect(described_class.new("snap7-full-1.4.2.7z").extname).to eq ".7z"
     end
   end

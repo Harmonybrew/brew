@@ -6,6 +6,7 @@ require "timeout"
 require "utils/user"
 require "cask/artifact/abstract_artifact"
 require "cask/pkg"
+require "cask/utils/trash"
 require "extend/hash/keys"
 require "system_command"
 
@@ -453,22 +454,26 @@ module Cask
         return enum_for(:each_resolved_path, action, paths) unless block_given?
 
         paths.each do |path|
-          resolved_path = Pathname.new(path)
+          resolved_path = Pathname.new(path.to_s.sub(%r{^~(?=(/|$))}, Dir.home))
 
-          resolved_path = resolved_path.expand_path if path.to_s.start_with?("~")
-
-          if resolved_path.relative? || resolved_path.split.any? { |part| part.to_s == ".." }
+          if resolved_path.relative?
             opoo "Skipping #{Formatter.identifier(action)} for relative path '#{path}'."
             next
           end
 
-          if undeletable?(resolved_path)
-            opoo "Skipping #{Formatter.identifier(action)} for undeletable path '#{path}'."
+          if resolved_path.each_filename.any? { |part| [".", ".."].include?(part) }
+            opoo "Skipping #{Formatter.identifier(action)} for path with relative segments '#{path}'."
             next
           end
 
           begin
-            yield path, Pathname.glob(resolved_path)
+            resolved_paths = Pathname.glob(resolved_path).reject do |target|
+              next false unless undeletable?(target)
+
+              opoo "Skipping #{Formatter.identifier(action)} for undeletable path '#{target}'."
+              true
+            end
+            yield path, resolved_paths
           rescue Errno::EPERM
             raise if File.readable?(File.expand_path("~/Library/Application Support/com.apple.TCC"))
 
@@ -517,27 +522,7 @@ module Cask
       def trash_paths(*paths, command: nil, **_kwargs)
         return if paths.empty?
 
-        stdout = system_command(HOMEBREW_LIBRARY_PATH/"cask/utils/trash.swift",
-                                args:         paths,
-                                print_stderr: Homebrew::EnvConfig.developer?).stdout
-
-        trashed, _, untrashable = stdout.partition("\n")
-        trashed = trashed.split(":")
-        untrashable = untrashable.split(":")
-
-        trashed_with_permissions, untrashable = untrashable.partition do |path|
-          Utils.gain_permissions(Pathname(path), ["-R"], SystemCommand) do
-            system_command! HOMEBREW_LIBRARY_PATH/"cask/utils/trash.swift",
-                            args:         [path],
-                            print_stderr: Homebrew::EnvConfig.developer?
-          end
-
-          true
-        rescue
-          false
-        end
-
-        trashed += trashed_with_permissions
+        trashed, untrashable = ::Cask::Utils::Trash.trash(*paths, command:)
 
         return trashed, untrashable if untrashable.empty?
 

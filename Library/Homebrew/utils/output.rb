@@ -2,7 +2,9 @@
 # frozen_string_literal: true
 
 module Utils
+  # Helper methods for outputting messages in Homebrew's formats.
   module Output
+    # Mixin used to add these helpers to stdout and stderr.
     module Mixin
       extend T::Helpers
 
@@ -105,6 +107,25 @@ module Utils
       def ofail(error)
         onoe error
         Homebrew.failed = true
+      end
+
+      sig { params(issues_url: String, homebrew: T::Boolean, read_this: T::Boolean).returns(String) }
+      def issue_reporting_message(issues_url, homebrew: false, read_this: false)
+        formatted_issues_url = Formatter.url(issues_url)
+
+        if read_this
+          Formatter.error(formatted_issues_url, label: "READ THIS")
+        elsif homebrew
+          <<~EOS
+            #{Tty.bold}Please report this issue:#{Tty.reset}
+              #{formatted_issues_url}
+          EOS
+        else
+          <<~EOS
+            If reporting this issue please do so at (not Homebrew/* repositories):
+              #{formatted_issues_url}
+          EOS
+        end
       end
 
       # Print an error message and fail immediately.
@@ -235,6 +256,17 @@ module Utils
       end
 
       sig { params(string: String).returns(String) }
+      def pretty_upgradable(string)
+        if !$stdout.tty?
+          string
+        elsif Homebrew::EnvConfig.no_emoji?
+          "#{Tty.bold}#{string} (upgradable)#{Tty.reset}"
+        else
+          "#{Tty.bold}#{string} #{Formatter.success("↑")}#{Tty.reset}"
+        end
+      end
+
+      sig { params(string: String).returns(String) }
       def pretty_deprecated(string)
         if $stdout.tty?
           "#{string} #{Formatter.warning("(deprecated)")}"
@@ -261,6 +293,13 @@ module Utils
         else
           "#{Tty.bold}#{string} #{Formatter.error("✘")}#{Tty.reset}"
         end
+      end
+
+      sig { params(string: String, installed: T::Boolean, outdated: T::Boolean).returns(String) }
+      def pretty_install_status(string, installed:, outdated: false)
+        return pretty_uninstalled(string) unless installed
+
+        outdated ? pretty_upgradable(string) : pretty_installed(string)
       end
 
       sig { params(seconds: T.nilable(T.any(Integer, Float))).returns(String) }

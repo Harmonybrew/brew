@@ -237,13 +237,13 @@ module Homebrew
         T.cast(changed_files.scan(filestub_regex), T::Array[T::Array[String]])
          .map { it.fetch(-1) }
          .filter_map do |filestub|
-            if filestub.start_with?("test/")
-              # Only run tests on *_spec.rb files in test/ folder
-              Pathname("#{filestub}.rb") if filestub.end_with?("_spec")
-            else
-              # For all other changed .rb files guess the associated test file name
-              Pathname("test/#{filestub}_spec.rb")
-            end
+          if filestub.start_with?("test/")
+            # Only run tests on *_spec.rb files in test/ folder
+            Pathname("#{filestub}.rb") if filestub.end_with?("_spec")
+          else
+            # For all other changed .rb files guess the associated test file name
+            Pathname("test/#{filestub}_spec.rb")
+          end
         end
           .select(&:exist?)
           .map(&:to_s)
@@ -264,9 +264,6 @@ module Homebrew
 
           ENV.delete(env)
         end
-
-        # TODO: remove this once we kill `HOMEBREW_REALLY_USE_INTERNAL_API`.
-        ENV.delete("HOMEBREW_REALLY_USE_INTERNAL_API")
 
         # Fetch JSON API files if needed.
         require "api"

@@ -88,8 +88,7 @@ module UnpackStrategy
 
   sig { params(extension: String).returns(T.nilable(UnpackStrategyType)) }
   def self.from_extension(extension)
-    strategies.sort_by { |s| s.extensions.map(&:length).max || 0 }
-              .reverse
+    strategies.sort_by { |s| -(s.extensions.map(&:length).max || 0) }
               .find { |s| extension.end_with?(*s.extensions) }
   end
 
@@ -131,8 +130,8 @@ module UnpackStrategy
   }
   def initialize(path, ref_type: nil, ref: nil, merge_xattrs: false)
     @path = T.let(Pathname(path).expand_path, Pathname)
-    @ref_type = T.let(ref_type, T.nilable(Symbol))
-    @ref = T.let(ref, T.nilable(String))
+    @ref_type = ref_type
+    @ref = ref
     @merge_xattrs = merge_xattrs
   end
 

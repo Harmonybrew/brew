@@ -1,3 +1,4 @@
+# typed: false
 # frozen_string_literal: true
 
 require "utils/bottles"
@@ -46,11 +47,8 @@ RSpec.describe Utils::Bottles::Tag do
   end
 
   describe "#standardized_arch" do
-    it "returns :x86_64 for :intel" do
+    specify do
       expect(described_class.new(system: :all, arch: :intel).standardized_arch).to eq(:x86_64)
-    end
-
-    it "returns :arm64 for :arm" do # rubocop:todo RSpec/AggregateExamples
       expect(described_class.new(system: :all, arch: :arm).standardized_arch).to eq(:arm64)
     end
   end

@@ -56,6 +56,14 @@ module GitHub
       end
     end
 
+    # Error when the Git repository to be queried is empty.
+    class GitRepositoryIsEmptyError < Error
+      sig { params(github_message: String).void }
+      def initialize(github_message)
+        super(nil, github_message)
+      end
+    end
+
     # Error when the requested URL is not found.
     class HTTPNotFoundError < Error
       sig { params(github_message: String).void }
@@ -152,6 +160,7 @@ module GitHub
 
     ERRORS = T.let([
       AuthenticationFailedError,
+      GitRepositoryIsEmptyError,
       HTTPNotFoundError,
       RateLimitExceededError,
       Error,
@@ -162,20 +171,19 @@ module GitHub
     sig { returns(T.nilable(String)) }
     def self.github_cli_token
       require "utils/uid"
-      Utils::UID.drop_euid do
-        # Avoid `Formula["gh"].opt_bin` so this method works even with `HOMEBREW_DISABLE_LOAD_FORMULA`.
-        env = {
-          "PATH" => PATH.new(HOMEBREW_PREFIX/"opt/gh/bin", ENV.fetch("PATH")),
-          "HOME" => Utils::UID.uid_home,
-        }.compact
-        gh_out, _, result = system_command("gh",
-                                           args:         ["auth", "token", "--hostname", "github.com"],
-                                           env:,
-                                           print_stderr: false).to_a
-        return unless result.success?
+      # Avoid `Formula["gh"].opt_bin` so this method works even with `HOMEBREW_DISABLE_LOAD_FORMULA`.
+      env = {
+        "PATH" => PATH.new(HOMEBREW_PREFIX/"opt/gh/bin", ENV.fetch("PATH")),
+        "HOME" => Utils::UID.uid_home,
+      }.compact
+      gh_out, _, result = system_command("gh",
+                                         args:            ["auth", "token", "--hostname", "github.com"],
+                                         env:,
+                                         print_stderr:    false,
+                                         run_as_real_uid: true).to_a
+      return unless result.success?
 
-        gh_out.chomp.presence
-      end
+      gh_out.chomp.presence
     end
 
     # Gets the password field from `git-credential-osxkeychain` for github.com,
@@ -183,26 +191,25 @@ module GitHub
     sig { returns(T.nilable(String)) }
     def self.keychain_username_password
       require "utils/uid"
-      Utils::UID.drop_euid do
-        git_credential_out, _, result = system_command("git",
-                                                       args:         ["credential-osxkeychain", "get"],
-                                                       input:        ["protocol=https\n", "host=github.com\n"],
-                                                       env:          { "HOME" => Utils::UID.uid_home }.compact,
-                                                       print_stderr: false).to_a
-        return unless result.success?
+      git_credential_out, _, result = system_command("git",
+                                                     args:            ["credential-osxkeychain", "get"],
+                                                     input:           ["protocol=https\n", "host=github.com\n"],
+                                                     env:             { "HOME" => Utils::UID.uid_home }.compact,
+                                                     print_stderr:    false,
+                                                     run_as_real_uid: true).to_a
+      return unless result.success?
 
-        git_credential_out.force_encoding("ASCII-8BIT")
-        github_username = git_credential_out[/^username=(.+)/, 1]
-        github_password = git_credential_out[/^password=(.+)/, 1]
-        return unless github_username
+      git_credential_out.force_encoding("ASCII-8BIT")
+      github_username = git_credential_out[/^username=(.+)/, 1]
+      github_password = git_credential_out[/^password=(.+)/, 1]
+      return unless github_username
 
-        # Don't use passwords from the keychain unless they look like
-        # GitHub Personal Access Tokens:
-        #   https://github.com/Homebrew/brew/issues/6862#issuecomment-572610344
-        return unless GITHUB_PERSONAL_ACCESS_TOKEN_REGEX.match?(github_password)
+      # Don't use passwords from the keychain unless they look like
+      # GitHub Personal Access Tokens:
+      #   https://github.com/Homebrew/brew/issues/6862#issuecomment-572610344
+      return unless GITHUB_PERSONAL_ACCESS_TOKEN_REGEX.match?(github_password)
 
-        github_password.presence
-      end
+      github_password.presence
     end
 
     sig { returns(T.nilable(String)) }
@@ -230,6 +237,7 @@ module GitHub
       env_token:                  "HOMEBREW_GITHUB_API_TOKEN",
       github_cli_token:           "GitHub CLI login",
       keychain_username_password: "macOS Keychain GitHub",
+      none:                       "none",
     }.freeze, T::Hash[Symbol, String])
 
     # Given an API response from GitHub, warn the user if their credentials
@@ -260,7 +268,7 @@ module GitHub
       end, T.nilable(String))
     end
 
-    sig {
+    T::Sig::WithoutRuntime.sig {
       params(
         url:              T.any(String, URI::Generic),
         data:             T::Hash[Symbol, T.untyped],
@@ -268,11 +276,7 @@ module GitHub
         request_method:   Symbol,
         scopes:           T::Array[String],
         parse_json:       T::Boolean,
-        _block:           T.nilable(
-          T.proc
-                          .params(data: T::Hash[String, T.untyped])
-                          .returns(T.untyped),
-        ),
+        _block:           T.nilable(T.proc.params(data: T::Hash[String, T.untyped]).returns(T.untyped)),
       ).returns(T.untyped)
     }
     def self.open_rest(url, data: T.unsafe(nil), data_binary_path: T.unsafe(nil), request_method: T.unsafe(nil),
@@ -349,7 +353,7 @@ module GitHub
       end
     end
 
-    sig {
+    T::Sig::WithoutRuntime.sig {
       params(
         url:                     T.any(String, URI::Generic),
         additional_query_params: String,
@@ -467,6 +471,10 @@ module GitHub
         raise MissingAuthenticationError if credentials_type == :none && scopes.present?
 
         raise HTTPNotFoundError, message
+      when "409"
+        raise GitRepositoryIsEmptyError, message if message.downcase.include? "git repository is empty"
+
+        raise Error, message
       when "422"
         errors = json&.[]("errors") || []
         raise ValidationFailedError.new(message, errors)

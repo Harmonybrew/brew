@@ -5,11 +5,13 @@ url: https://docs.brew.sh
 remote_theme: Homebrew/brew.sh
 
 exclude:
+  - AGENTS.md
   - bin
   - CNAME
   - docs_rubocop_style.yml
   - Gemfile*
   - Rakefile
+  - README.md
   - vale-styles
   - vendor
 include:
@@ -22,6 +24,8 @@ plugins:
   - jekyll-seo-tag
   - jekyll-sitemap
   - jekyll-titles-from-headings
+optional_front_matter:
+  remove_originals: true
 
 permalink: :title
 

@@ -1,16 +1,23 @@
 # typed: strict
 # frozen_string_literal: true
 
+require "cachable"
 require "keg_relocate"
 require "language/python"
 require "lock_file"
-require "cachable"
+require "pkg_version"
 require "utils/output"
 
 # Installation prefix of a formula.
 class Keg
+  extend T::Generic
   extend Cachable
   include Utils::Output::Mixin
+
+  # Sorbet type members are mutable by design and cannot be frozen.
+  # rubocop:disable Style/MutableConstant
+  Cache = type_template { { fixed: T::Hash[Symbol, T.untyped] } }
+  # rubocop:enable Style/MutableConstant
 
   # Error for when a keg is already linked.
   class AlreadyLinkedError < RuntimeError
@@ -315,7 +322,9 @@ class Keg
     CacheStoreDatabase.use(:linkage) do |db|
       break unless db.created?
 
-      LinkageCacheStore.new(path.to_s, db).delete!
+      LinkageCacheStore.new(path.to_s,
+                            T.cast(db,
+                                   CacheStoreDatabase[String, T::Hash[T.any(String, Symbol), T.anything]])).delete!
     end
 
     FileUtils.rm_r(path)
@@ -442,7 +451,6 @@ class Keg
 
   sig { returns(PkgVersion) }
   def version
-    require "pkg_version"
     PkgVersion.parse(path.basename.to_s)
   end
 

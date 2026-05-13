@@ -7,7 +7,6 @@ require "install"
 require "upgrade"
 require "cask/utils"
 require "cask/upgrade"
-require "cask/macos"
 require "api"
 require "reinstall"
 
@@ -18,6 +17,15 @@ module Homebrew
         const :formulae_to_install, T::Array[Formula]
         const :formulae_installer, T::Array[FormulaInstaller]
         const :dependants, Homebrew::Upgrade::Dependents
+        const :pinned_formulae, T::Array[Formula], default: []
+      end
+
+      class FinalUpgradeSummary < T::Struct
+        prop :version_changes, T::Array[String], default: []
+        prop :pinned_formulae, T::Array[String], default: []
+        prop :deprecated, T::Array[String], default: []
+        prop :disabled, T::Array[String], default: []
+        prop :source_build_formulae, T::Array[String], default: []
       end
 
       cmd_args do
@@ -97,14 +105,15 @@ module Homebrew
             description: "Skip installing cask dependencies.",
           }],
           [:switch, "-g", "--greedy", {
-            description: "Also include casks with `auto_updates true` or `version :latest`.",
+            description: "Also include casks with `version :latest` and `auto_updates true` casks " \
+                         "that would otherwise be skipped.",
             env:         :upgrade_greedy,
           }],
           [:switch, "--greedy-latest", {
             description: "Also include casks with `version :latest`.",
           }],
           [:switch, "--greedy-auto-updates", {
-            description: "Also include casks with `auto_updates true`.",
+            description: "Also include `auto_updates true` casks that would otherwise be skipped.",
           }],
           [:switch, "--[no-]binaries", {
             description: "Disable/enable linking of helper executables (default: enabled).",
@@ -144,7 +153,10 @@ module Homebrew
         )
         @prefetched_formulae_upgrade_context = T.let(nil, T.nilable(FormulaeUpgradeContext))
         prefetched_formulae_names = T.let([], T::Array[String])
+        prefetched_formulae_upgrades = T.let([], T::Array[String])
         prefetched_cask_names = T.let([], T::Array[String])
+        prefetched_cask_upgrades = T.let([], T::Array[String])
+        @final_upgrade_summary = T.let(FinalUpgradeSummary.new, T.nilable(FinalUpgradeSummary))
 
         if args.named.present?
           args.named.to_formulae_and_casks_and_unavailable(method: :resolve).each do |item|
@@ -172,40 +184,59 @@ module Homebrew
 
         formulae = Homebrew::Attestation.sort_formulae_for_install(formulae) if Homebrew::Attestation.enabled?
 
+        formulae_prefetched = T.let(false, T::Boolean)
         prefetched_casks = T.let(false, T::Boolean)
         shared_download_queue = T.let(nil, T.nilable(Homebrew::DownloadQueue))
         if !args.dry_run? && !only_upgrade_formulae && !only_upgrade_casks
           shared_download_queue = Homebrew::DownloadQueue.new(pour: true)
           begin
-            upgrade_outdated_formulae!(
+            formulae_prefetched = upgrade_outdated_formulae!(
               formulae,
               prefetch_only:          true,
               download_queue:         shared_download_queue,
               prefetch_names:         prefetched_formulae_names,
+              prefetch_upgrades:      prefetched_formulae_upgrades,
+              show_upgrade_summary:   false,
               show_downloads_heading: false,
             )
             prefetched_casks = prefetch_outdated_casks!(
               casks,
               download_queue:         shared_download_queue,
               prefetch_names:         prefetched_cask_names,
+              prefetch_upgrades:      prefetched_cask_upgrades,
               show_downloads_heading: false,
+            )
+            Cask::Upgrade.show_upgrade_summary(
+              prefetched_formulae_upgrades + prefetched_cask_upgrades,
+              dry_run: args.dry_run?,
             )
             Install.show_combined_fetch_downloads_heading(
               formula_names: prefetched_formulae_names,
               cask_names:    prefetched_cask_names,
             )
             shared_download_queue.fetch
+            if shared_download_queue.fetch_failed
+              formulae_prefetched = false
+              prefetched_casks = false
+            end
           ensure
             shared_download_queue.shutdown
           end
         end
 
-        upgrade_outdated_formulae!(formulae, use_prefetched: true) unless only_upgrade_casks
+        unless only_upgrade_casks
+          upgrade_outdated_formulae!(
+            formulae,
+            use_prefetched:       formulae_prefetched,
+            show_upgrade_summary: prefetched_formulae_upgrades.blank?,
+          )
+        end
         unless only_upgrade_formulae
           upgrade_outdated_casks!(
             casks,
-            skip_prefetch:  prefetched_casks,
-            download_queue: nil,
+            skip_prefetch:        prefetched_casks,
+            show_upgrade_summary: prefetched_cask_upgrades.blank?,
+            download_queue:       nil,
           )
         end
 
@@ -216,12 +247,14 @@ module Homebrew
         Homebrew::Reinstall.reinstall_pkgconf_if_needed!(dry_run: args.dry_run?)
 
         Homebrew.messages.display_messages(display_times: args.display_times?)
+
+        show_final_upgrade_summary
       end
 
       private
 
-      sig { params(formulae: T::Array[Formula]).returns(T.nilable(FormulaeUpgradeContext)) }
-      def formulae_upgrade_context(formulae)
+      sig { params(formulae: T::Array[Formula], show_upgrade_summary: T::Boolean).returns(T.nilable(FormulaeUpgradeContext)) }
+      def formulae_upgrade_context(formulae, show_upgrade_summary: true)
         if args.build_from_source?
           unless DevelopmentTools.installed?
             raise BuildFlagsError.new(["--build-from-source"], bottled: formulae.all?(&:bottled?))
@@ -277,19 +310,12 @@ module Homebrew
         end
 
         if formulae_to_install.empty?
-          oh1 "No packages to upgrade"
-        else
+          oh1 "No packages to upgrade" if show_upgrade_summary
+        elsif show_upgrade_summary
           verb = args.dry_run? ? "Would upgrade" : "Upgrading"
           oh1 "#{verb} #{formulae_to_install.count} outdated #{Utils.pluralize("package",
                                                                                formulae_to_install.count)}:"
-          formulae_upgrades = formulae_to_install.map do |f|
-            if f.optlinked?
-              "#{f.full_specified_name} #{Keg.new(f.opt_prefix).version} -> #{f.pkg_version}"
-            else
-              "#{f.full_specified_name} #{f.pkg_version}"
-            end
-          end
-          puts formulae_upgrades.join("\n") unless args.ask?
+          puts formula_upgrade_descriptions(formulae_to_install).join("\n") unless args.ask?
         end
 
         Install.perform_preinstall_checks_once
@@ -310,7 +336,16 @@ module Homebrew
           verbose:                    args.verbose?,
         )
 
-        return if formulae_installer.blank?
+        if formulae_installer.blank?
+          return if pinned.blank?
+
+          return FormulaeUpgradeContext.new(
+            formulae_to_install:,
+            formulae_installer:  formulae_installer,
+            dependants:          Homebrew::Upgrade::Dependents.new(upgradeable: [], pinned: [], skipped: []),
+            pinned_formulae:     pinned,
+          )
+        end
 
         dependants = Upgrade.dependants(
           formulae_to_install,
@@ -335,7 +370,103 @@ module Homebrew
           formulae_to_install:,
           formulae_installer:  formulae_installer,
           dependants:,
+          pinned_formulae:     pinned,
         )
+      end
+
+      sig { returns(FinalUpgradeSummary) }
+      def final_upgrade_summary
+        @final_upgrade_summary ||= T.let(FinalUpgradeSummary.new, T.nilable(FinalUpgradeSummary))
+        @final_upgrade_summary
+      end
+
+      sig { params(context: FormulaeUpgradeContext).void }
+      def record_formula_upgrade_summary(context)
+        summary = final_upgrade_summary
+        summary.version_changes.concat(formula_upgrade_descriptions(context.formulae_installer.map(&:formula)))
+        summary.version_changes.concat(formula_upgrade_descriptions(context.dependants.upgradeable))
+        summary.pinned_formulae.concat((context.pinned_formulae + context.dependants.pinned).map do |formula|
+          "#{formula.full_specified_name} #{formula.pkg_version}"
+        end)
+
+        formulae = context.formulae_to_install + context.pinned_formulae +
+                   context.dependants.upgradeable + context.dependants.pinned
+        summary.deprecated.concat(formulae.filter_map do |formula|
+          formula.full_specified_name if formula.deprecated?
+        end)
+        summary.disabled.concat(formulae.filter_map do |formula|
+          formula.full_specified_name if formula.disabled?
+        end)
+        summary.source_build_formulae.concat(context.formulae_installer.filter_map do |formula_installer|
+          formula = formula_installer.formula
+          next unless formula.core_formula?
+          next if formula_installer.pour_bottle?
+
+          formula.full_specified_name
+        end)
+      end
+
+      sig { void }
+      def show_final_upgrade_summary
+        summary = final_upgrade_summary
+        return if summary.version_changes.empty? && summary.pinned_formulae.empty? &&
+                  summary.deprecated.empty? && summary.disabled.empty? && summary.source_build_formulae.empty?
+
+        if summary.version_changes.present?
+          version_change_count = summary.version_changes.uniq.count
+          show_final_upgrade_summary_section(
+            "#{args.dry_run? ? "Would upgrade" : "Upgraded"} #{version_change_count} outdated " \
+            "#{Utils.pluralize("package", version_change_count)}",
+            summary.version_changes,
+          )
+        end
+        if summary.pinned_formulae.present?
+          pinned_count = summary.pinned_formulae.uniq.count
+          show_final_upgrade_summary_section(
+            "#{pinned_count} Pinned #{Utils.pluralize("formula", pinned_count)}",
+            summary.pinned_formulae,
+          )
+        end
+        deprecate_disable_summary = summary.deprecated.map { |item| "#{item} (deprecated)" } +
+                                    summary.disabled.map { |item| "#{item} (disabled)" }
+        deprecate_disable_count = deprecate_disable_summary.uniq.count
+        show_final_upgrade_summary_section(
+          "#{deprecate_disable_count} Deprecated or disabled #{Utils.pluralize("package", deprecate_disable_count)}",
+          deprecate_disable_summary,
+        )
+        source_build_count = summary.source_build_formulae.uniq.count
+        if args.dry_run?
+          show_final_upgrade_summary_section(
+            "#{source_build_count} homebrew/core " \
+            "#{Utils.pluralize("formula", source_build_count)} that would build from source",
+            summary.source_build_formulae,
+          )
+        else
+          show_final_upgrade_summary_section(
+            "#{source_build_count} homebrew/core #{Utils.pluralize("formula", source_build_count)} built from source",
+            summary.source_build_formulae,
+          )
+        end
+      end
+
+      sig { params(title: String, items: T::Array[String]).void }
+      def show_final_upgrade_summary_section(title, items)
+        items = items.uniq
+        return if items.empty?
+
+        oh1 title
+        puts items.join("\n")
+      end
+
+      sig { params(formulae: T::Array[Formula]).returns(T::Array[String]) }
+      def formula_upgrade_descriptions(formulae)
+        formulae.map do |formula|
+          if formula.optlinked?
+            "#{formula.full_specified_name} #{Keg.new(formula.opt_prefix).version} -> #{formula.pkg_version}"
+          else
+            "#{formula.full_specified_name} #{formula.pkg_version}"
+          end
+        end
       end
 
       sig {
@@ -345,12 +476,16 @@ module Homebrew
           use_prefetched:         T::Boolean,
           download_queue:         T.nilable(Homebrew::DownloadQueue),
           prefetch_names:         T.nilable(T::Array[String]),
+          prefetch_upgrades:      T.nilable(T::Array[String]),
+          show_upgrade_summary:   T::Boolean,
           show_downloads_heading: T::Boolean,
         ).returns(T::Boolean)
       }
       def upgrade_outdated_formulae!(formulae, prefetch_only: false, use_prefetched: false,
                                      download_queue: nil,
                                      prefetch_names: nil,
+                                     prefetch_upgrades: nil,
+                                     show_upgrade_summary: true,
                                      show_downloads_heading: true)
         return false if args.cask?
 
@@ -358,12 +493,19 @@ module Homebrew
         context = if use_prefetched_context
           @prefetched_formulae_upgrade_context
         else
-          formulae_upgrade_context(formulae)
+          formulae_upgrade_context(formulae, show_upgrade_summary:)
         end
         return false if context.blank?
 
         if prefetch_only
           prefetch_download_queue = download_queue || Homebrew.default_download_queue
+          if context.formulae_installer.any? do |fi|
+            fi.pour_bottle? && fi.formula.local_bottle_path.blank? &&
+            fi.formula.bottle&.github_packages_manifest_resource
+          end
+            oh1 "Fetching dependencies metadata"
+          end
+
           valid_formula_installers = Install.enqueue_formulae(context.formulae_installer,
                                                               download_queue: prefetch_download_queue)
           if show_downloads_heading
@@ -372,13 +514,17 @@ module Homebrew
             )
           end
           prefetch_names&.replace(valid_formula_installers.map { |fi| fi.formula.name })
+          prefetch_upgrades&.replace(formula_upgrade_descriptions(valid_formula_installers.map(&:formula)))
           @prefetched_formulae_upgrade_context = FormulaeUpgradeContext.new(
             formulae_to_install: context.formulae_to_install,
             formulae_installer:  valid_formula_installers,
             dependants:          context.dependants,
+            pinned_formulae:     context.pinned_formulae,
           )
           return valid_formula_installers.present?
         end
+
+        record_formula_upgrade_summary(context)
 
         Upgrade.upgrade_formulae(
           context.formulae_installer,
@@ -409,17 +555,20 @@ module Homebrew
       sig {
         params(casks: T::Array[Cask::Cask], download_queue: Homebrew::DownloadQueue,
                prefetch_names: T.nilable(T::Array[String]),
+               prefetch_upgrades: T.nilable(T::Array[String]),
                show_downloads_heading: T::Boolean)
           .returns(T::Boolean)
       }
-      def prefetch_outdated_casks!(casks, download_queue:, prefetch_names: nil, show_downloads_heading: true)
+      def prefetch_outdated_casks!(casks, download_queue:, prefetch_names: nil,
+                                   prefetch_upgrades: nil,
+                                   show_downloads_heading: true)
         return false if args.formula?
 
         outdated_casks = Cask::Upgrade.outdated_casks(
           casks,
           args:,
           force:               args.force?,
-          quiet:               args.quiet?,
+          quiet:               true,
           greedy:              args.greedy?,
           greedy_latest:       args.greedy_latest?,
           greedy_auto_updates: args.greedy_auto_updates?,
@@ -450,9 +599,12 @@ module Homebrew
           )
         end
         cask_names = outdated_casks.map(&:full_name)
-        prefetch_names&.replace(cask_names)
-        Install.show_combined_fetch_downloads_heading(cask_names:) if show_downloads_heading
         Install.enqueue_cask_installers(fetchable_cask_installers)
+        prefetch_names&.replace(cask_names)
+        prefetch_upgrades&.replace(
+          outdated_casks.map { |cask| "#{cask.full_name} #{cask.installed_version} -> #{cask.version}" },
+        )
+        Install.show_combined_fetch_downloads_heading(cask_names:) if show_downloads_heading
 
         true
       rescue => e
@@ -461,11 +613,11 @@ module Homebrew
       end
 
       sig {
-        params(casks: T::Array[Cask::Cask], skip_prefetch: T::Boolean,
+        params(casks: T::Array[Cask::Cask], skip_prefetch: T::Boolean, show_upgrade_summary: T::Boolean,
                download_queue: T.nilable(Homebrew::DownloadQueue))
           .returns(T::Boolean)
       }
-      def upgrade_outdated_casks!(casks, skip_prefetch: false,
+      def upgrade_outdated_casks!(casks, skip_prefetch: false, show_upgrade_summary: true,
                                   download_queue: nil)
         return false if args.formula?
 
@@ -473,19 +625,23 @@ module Homebrew
 
         Cask::Upgrade.upgrade_casks!(
           *casks,
-          force:               args.force?,
-          greedy:              args.greedy?,
-          greedy_latest:       args.greedy_latest?,
-          greedy_auto_updates: args.greedy_auto_updates?,
-          dry_run:             args.dry_run?,
-          binaries:            args.binaries?,
-          quarantine:          args.quarantine?,
-          require_sha:         args.require_sha?,
-          skip_cask_deps:      args.skip_cask_deps?,
-          verbose:             args.verbose?,
-          quiet:               args.quiet?,
+          force:                args.force?,
+          greedy:               args.greedy?,
+          greedy_latest:        args.greedy_latest?,
+          greedy_auto_updates:  args.greedy_auto_updates?,
+          dry_run:              args.dry_run?,
+          binaries:             args.binaries?,
+          quarantine:           args.quarantine?,
+          require_sha:          args.require_sha?,
+          skip_cask_deps:       args.skip_cask_deps?,
+          verbose:              args.verbose?,
+          quiet:                args.quiet?,
           skip_prefetch:,
+          show_upgrade_summary:,
           download_queue:,
+          summary_upgrades:     final_upgrade_summary.version_changes,
+          summary_deprecated:   final_upgrade_summary.deprecated,
+          summary_disabled:     final_upgrade_summary.disabled,
           args:,
         )
       rescue => e

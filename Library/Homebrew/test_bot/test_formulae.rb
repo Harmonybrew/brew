@@ -149,6 +149,8 @@ module Homebrew
 
         github_repository = ENV.fetch("GITHUB_REPOSITORY")
         owner, repo = *github_repository.split("/")
+        raise "github_repository #{github_repository} is invalid" if owner.nil? || repo.nil?
+
         pr_labels = GitHub.pull_request_labels(owner, repo, pull_number)
         # Also disable bottle cache for PRs modifying workflows to avoid cache poisoning.
         return if pr_labels.include?("CI-no-bottle-cache") || pr_labels.include?("workflows")
@@ -248,7 +250,7 @@ module Homebrew
           formula.recursive_dependencies
         else
           formula.recursive_dependencies do |_, dep|
-            Dependency.prune if dep.build? || dep.test?
+            next Dependable::PRUNE if dep.build? || dep.test?
           end
         end
 
@@ -416,6 +418,11 @@ module Homebrew
         return if unsatisfied_requirements.blank?
 
         unsatisfied_requirements.values.flatten.map(&:message).join("\n").presence
+      end
+
+      sig { returns(String) }
+      def previous_run_artifact_specifier
+        raise NotImplementedError, "#{self.class} must implement previous_run_artifact_specifier in extend/os."
       end
 
       sig { params(keep_formulae: T::Array[String], args: Homebrew::Cmd::TestBotCmd::Args).void }

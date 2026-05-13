@@ -1,3 +1,4 @@
+# typed: false
 # frozen_string_literal: true
 
 require "cmd/shared_examples/args_parse"
@@ -139,12 +140,14 @@ RSpec.describe Homebrew::DevCmd::BumpCaskPr do
     end
 
     context "when cask has on_system blocks/calls and `depends_on arch`" do
-      it "returns an array with combinations of `OnSystem::BASE_OS_OPTIONS` and `depends_on arch` value" do
+      it "returns an array with combinations of `OnSystem::BASE_OS_OPTIONS` and `OnSystem::ARCH_OPTIONS`" do
         Homebrew::SimulateSystem.with(os: :linux, arch: :arm) do
           expect(bump_cask_pr.send(:generate_system_options, c_on_system_depends_on_intel, new_version))
             .to eq([
               [newest_macos, :intel],
+              [newest_macos, :arm],
               [:linux, :intel],
+              [:linux, :arm],
             ])
         end
 
@@ -152,7 +155,39 @@ RSpec.describe Homebrew::DevCmd::BumpCaskPr do
           expect(bump_cask_pr.send(:generate_system_options, c_on_system_depends_on_intel, new_version))
             .to eq([
               [older_macos, :intel],
+              [older_macos, :arm],
               [:linux, :intel],
+              [:linux, :arm],
+            ])
+        end
+      end
+    end
+
+    context "when cask has `depends_on arch` scoped to an `on_os` block" do
+      it "returns all arch combinations for `OnSystem::BASE_OS_OPTIONS`" do
+        Homebrew::SimulateSystem.with(os: older_macos, arch: :arm) do
+          cask = Cask::Cask.new("test-on-macos-scoped-depends-on-arm") do
+            os macos: "darwin", linux: "linux"
+
+            version "0.0.1,2"
+
+            url "https://brew.sh/test-0.0.1.dmg"
+            name "Test"
+            desc "Test cask"
+            homepage "https://brew.sh"
+
+            on_macos do
+              depends_on arch: :arm64
+            end
+          end
+
+          expect(cask.depends_on.arch).to eq([{ type: :arm, bits: 64 }])
+          expect(bump_cask_pr.send(:generate_system_options, cask, new_version))
+            .to eq([
+              [older_macos, :intel],
+              [older_macos, :arm],
+              [:linux, :intel],
+              [:linux, :arm],
             ])
         end
       end
@@ -237,8 +272,40 @@ RSpec.describe Homebrew::DevCmd::BumpCaskPr do
         end
       end
     end
+    let(:c_throttle_days) do
+      Cask::Cask.new("throttle-days-test") do
+        version "1.2.3"
+
+        url "https://brew.sh/test-#{version}.dmg"
+        name "Test"
+        desc "Test cask"
+        homepage "https://brew.sh"
+
+        livecheck do
+          throttle days: 1
+        end
+      end
+    end
+    let(:c_throttle_rate_and_days) do
+      Cask::Cask.new("throttle-rate-and-days-test") do
+        version "1.2.3"
+
+        url "https://brew.sh/test-#{version}.dmg"
+        name "Test"
+        desc "Test cask"
+        homepage "https://brew.sh"
+
+        livecheck do
+          throttle 5, days: 1
+        end
+      end
+    end
     let(:new_version) { Homebrew::BumpVersionParser.new(general: "1.2.5") }
     let(:throttle_error) { "Error: throttle-test should only be updated every 5 releases on multiples of 5\n" }
+    let(:throttle_days_error) { "Error: throttle-days-test should only be updated every 1 day\n" }
+    let(:throttle_rate_days_error) do
+      "Error: throttle-rate-and-days-test should only be updated every 5 releases on multiples of 5 or 1 day\n"
+    end
     let(:tap) { Tap.fetch("test", "tap") }
 
     context "when cask is not in a tap" do
@@ -288,6 +355,56 @@ RSpec.describe Homebrew::DevCmd::BumpCaskPr do
         rescue SystemExit
           next
         end.to output(throttle_error).to_stderr
+      end
+    end
+
+    context "when patch version is not a multiple and throttle days are set" do
+      let(:new_version_indivisible) { Homebrew::BumpVersionParser.new(general: "1.2.4") }
+
+      before do
+        allow(c_throttle_rate_and_days).to receive(:tap).and_return(tap)
+      end
+
+      it "throttles version when throttle interval has not elapsed" do
+        allow(Homebrew::Livecheck).to receive(:throttle_interval_elapsed?).and_return(false)
+
+        expect do
+          bump_cask_pr.send(:check_throttle, c_throttle_rate_and_days, new_version: new_version_indivisible)
+        rescue SystemExit
+          next
+        end.to output(throttle_rate_days_error).to_stderr
+      end
+
+      it "does not throttle when throttle interval has elapsed" do
+        allow(Homebrew::Livecheck).to receive(:throttle_interval_elapsed?).and_return(true)
+
+        expect do
+          bump_cask_pr.send(:check_throttle, c_throttle_rate_and_days, new_version: new_version_indivisible)
+        end.not_to output.to_stderr
+      end
+    end
+
+    context "when only throttle days is set" do
+      before do
+        allow(c_throttle_days).to receive(:tap).and_return(tap)
+      end
+
+      it "throttles version when throttle interval has not elapsed" do
+        allow(Homebrew::Livecheck).to receive(:throttle_interval_elapsed?).and_return(false)
+
+        expect do
+          bump_cask_pr.send(:check_throttle, c_throttle_days, new_version:)
+        rescue SystemExit
+          next
+        end.to output(throttle_days_error).to_stderr
+      end
+
+      it "does not throttle when throttle interval has elapsed" do
+        allow(Homebrew::Livecheck).to receive(:throttle_interval_elapsed?).and_return(true)
+
+        expect do
+          bump_cask_pr.send(:check_throttle, c_throttle_days, new_version:)
+        end.not_to output.to_stderr
       end
     end
   end

@@ -1,3 +1,4 @@
+# typed: false
 # frozen_string_literal: true
 
 require "diagnostic"
@@ -87,9 +88,51 @@ RSpec.describe Homebrew::Diagnostic::Checks do
     HOMEBREW_CELLAR.mkpath
   end
 
+  specify "#check_homebrew_repository_git_hooks" do
+    mktmpdir do |path|
+      stub_const("HOMEBREW_REPOSITORY", path)
+
+      hook = path/".git/hooks/post-checkout"
+      hook.dirname.mkpath
+      hook.write("#!/bin/sh\n")
+      gitconfig = path/".gitconfig"
+      gitconfig.write("[safe]\n")
+
+      expect(checks.check_homebrew_repository_git_hooks).to eq <<~EOS
+        Git hooks or a repository-local `.gitconfig` were found in your Homebrew repository.
+        Homebrew does not use these, and they can break Homebrew operations.
+        Remove them with:
+          rm -rf "#{path}/.git/hooks" "#{path}/.gitconfig"
+
+        Paths found:
+          #{hook}
+          #{gitconfig}
+      EOS
+    end
+  end
+
+  specify "#check_homebrew_repository_git_hooks ignores sample hooks" do
+    mktmpdir do |path|
+      stub_const("HOMEBREW_REPOSITORY", path)
+
+      hook = path/".git/hooks/post-checkout.sample"
+      hook.dirname.mkpath
+      hook.write("#!/bin/sh\n")
+
+      expect(checks.check_homebrew_repository_git_hooks).to be_nil
+    end
+  end
+
   specify "#check_tmpdir" do
     ENV["TMPDIR"] = "/i/don/t/exis/t"
     expect(checks.check_tmpdir).to match("doesn't exist")
+  end
+
+  specify "#check_for_nix_homebrew" do
+    stub_const("HOMEBREW_REPOSITORY", HOMEBREW_PREFIX/"Library/.homebrew-is-managed-by-nix")
+
+    expect(checks.check_for_nix_homebrew)
+      .to include("This is a Tier 3 configuration", "https://github.com/zhaofengli/nix-homebrew/issues")
   end
 
   specify "#check_for_external_cmd_name_conflict" do
@@ -129,5 +172,19 @@ RSpec.describe Homebrew::Diagnostic::Checks do
     expect_any_instance_of(CoreCaskTap).to receive(:installed?).and_return(true)
 
     expect(checks.check_for_unnecessary_cask_tap).to match("unnecessary local Cask tap")
+  end
+
+  specify "#check_cask_corrupt_dirs" do
+    allow(Cask::Caskroom).to receive(:corrupt_cask_dirs).and_return(["google-chrome", "docker-desktop"])
+
+    expect(checks.check_cask_corrupt_dirs).to eq <<~EOS
+      Some directories in the Caskroom do not have valid metadata.
+        #{Cask::Caskroom.path}/google-chrome
+        #{Cask::Caskroom.path}/docker-desktop
+      The following casks cannot be upgraded as-is.
+      To fix this, run:
+        brew reinstall --cask --force google-chrome
+        brew reinstall --cask --force docker-desktop
+    EOS
   end
 end

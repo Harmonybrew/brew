@@ -136,9 +136,9 @@ and are now no longer needed.
 
 ### `bundle` \[*`subcommand`*\]
 
-Bundler for non-Ruby dependencies from Homebrew, Homebrew Cask, Mac App Store,
-Visual Studio Code (and forks/variants), Go packages, Cargo packages, uv tools
-and Flatpak.
+Bundler for non-Ruby dependencies from Homebrew, Homebrew Cask, Mac App Store
+dependencies, VSCode (and forks/variants) extensions, Go packages, Cargo
+packages, uv tools, Flatpak packages, Krew plugins and npm packages.
 
 Note: Flatpak support is only available on Linux.
 
@@ -193,14 +193,16 @@ By default, only Homebrew formula dependencies are listed.
 `brew bundle add` *`name`* \[...\]
 
 : Add entries to your `Brewfile`. Adds formulae by default. Use `--cask`,
-  `--tap`, `--vscode` or `--uv` to add the corresponding entry instead.
+  `--tap`, `--vscode`, `--go`, `--cargo`, `--uv`, `--flatpak`, `--krew` and
+  `--npm` to add the corresponding entry instead.
 
 `brew bundle remove` *`name`* \[...\]
 
 : Remove entries that match `name` from your `Brewfile`. Use `--formula`,
-  `--cask`, `--tap`, `--mas`, `--vscode` or `--uv` to remove only entries of the
-  corresponding type. Passing `--formula` also removes matches against formula
-  aliases and old formula names.
+  `--cask`, `--tap`, `--mas`, `--vscode`, `--go`, `--cargo`, `--uv`,
+  `--flatpak`, `--krew` and `--npm` to remove only entries of the corresponding
+  type. Passing `--formula` also removes matches against formula aliases and old
+  formula names.
 
 `brew bundle exec` \[`--check`\] \[`--no-secrets`\] *`command`*
 
@@ -259,6 +261,11 @@ flags which will help with finding keg-only dependencies like `openssl`,
 
 : Run `install` before continuing to other operations, e.g. `exec`.
 
+`--jobs`
+
+: `install` runs up to this many formula installations in parallel. Defaults to
+  1 (sequential). Use `auto` for the number of CPU cores (max 4).
+
 `--services`
 
 : Temporarily start services while running the `exec` or `sh` command. Enabled
@@ -301,19 +308,27 @@ flags which will help with finding keg-only dependencies like `openssl`,
 
 `--go`
 
-: `list` or `dump` Go packages.
+: `list`, `dump` or `cleanup` Go packages.
 
 `--cargo`
 
-: `list` or `dump` Cargo packages.
+: `list`, `dump` or `cleanup` Cargo packages.
 
 `--uv`
 
-: `list` or `dump` uv tools.
+: `list`, `dump` or `cleanup` uv tools.
 
 `--flatpak`
 
-: `list` or `dump` Flatpak packages. Note: Linux only.
+: `list`, `dump` or `cleanup` Flatpak packages. Note: Linux only.
+
+`--krew`
+
+: `list` or `dump` Krew plugins.
+
+`--npm`
+
+: `list`, `dump` or `cleanup` npm packages.
 
 `--no-vscode`
 
@@ -340,11 +355,21 @@ flags which will help with finding keg-only dependencies like `openssl`,
 : `dump` without Flatpak packages. Enabled by default if
   `$HOMEBREW_BUNDLE_DUMP_NO_FLATPAK` is set.
 
+`--no-krew`
+
+: `dump` without Krew plugins. Enabled by default if
+  `$HOMEBREW_BUNDLE_DUMP_NO_KREW` is set.
+
+`--no-npm`
+
+: `dump` without npm packages. Enabled by default if
+  `$HOMEBREW_BUNDLE_DUMP_NO_NPM` is set.
+
 `--describe`
 
-: `dump` adds a description comment above each line, unless the dependency does
-  not have a description. Enabled by default if `$HOMEBREW_BUNDLE_DUMP_DESCRIBE`
-  is set.
+: `dump` and `add` add a description comment above each line, unless the
+  dependency does not have a description. Enabled by default if
+  `$HOMEBREW_BUNDLE_DESCRIBE` is set.
 
 `--no-restart`
 
@@ -765,7 +790,9 @@ Display brief statistics for your Homebrew installation. If a *`formula`* or
 
 `--installed`
 
-: Print JSON of formulae that are currently installed.
+: Output a human-readable inventory of installed formulae and casks. If `--json`
+  is passed, print JSON for installed formulae and, with `--json=v2`, installed
+  casks.
 
 `--eval-all`
 
@@ -778,7 +805,8 @@ Display brief statistics for your Homebrew installation. If a *`formula`* or
 
 `-v`, `--verbose`
 
-: Show more verbose analytics data for *`formula`*.
+: Show more verbose data for *`formula`*, or full information with
+  `--installed`.
 
 `--formula`
 
@@ -937,13 +965,11 @@ upgrade *`formula`* if it is already installed but outdated.
 
 `--[no-]binaries`
 
-: Disable/enable linking of helper executables (default: enabled). Enabled by
-  default if `$HOMEBREW_CASK_OPTS_BINARIES` is set.
+: Disable/enable linking of helper executables (default: enabled).
 
 `--require-sha`
 
-: Require all casks to have a checksum. Enabled by default if
-  `$HOMEBREW_CASK_OPTS_REQUIRE_SHA` is set.
+: Require all casks to have a checksum.
 
 `--adopt`
 
@@ -1021,7 +1047,7 @@ paths within its current keg. If *`cask`* is provided, list its artifacts.
 
 `--multiple`
 
-: Only show formulae with multiple versions installed.
+: Only show formulae with multiple versions installed. Implies `--versions`.
 
 `--pinned`
 
@@ -1203,8 +1229,9 @@ otherwise.
 
 `-g`, `--greedy`
 
-: Also include outdated casks with `auto_updates true` or `version :latest`.
-  Enabled by default if `$HOMEBREW_UPGRADE_GREEDY` is set.
+: Also include outdated casks with `version :latest` and `auto_updates true`
+  casks that would otherwise be skipped. Enabled by default if
+  `$HOMEBREW_UPGRADE_GREEDY` is set.
 
 `--greedy-latest`
 
@@ -1212,7 +1239,8 @@ otherwise.
 
 `--greedy-auto-updates`
 
-: Also include outdated casks including those with `auto_updates true`.
+: Also include outdated `auto_updates true` casks that would otherwise be
+  skipped.
 
 ### `pin` *`installed_formula`* \[...\]
 
@@ -1349,13 +1377,11 @@ for the reinstalled formulae or, every 30 days, for all formulae.
 
 `--[no-]binaries`
 
-: Disable/enable linking of helper executables (default: enabled). Enabled by
-  default if `$HOMEBREW_CASK_OPTS_BINARIES` is set.
+: Disable/enable linking of helper executables (default: enabled).
 
 `--require-sha`
 
-: Require all casks to have a checksum. Enabled by default if
-  `$HOMEBREW_CASK_OPTS_REQUIRE_SHA` is set.
+: Require all casks to have a checksum.
 
 `--adopt`
 
@@ -1810,8 +1836,9 @@ for the upgraded formulae or, every 30 days, for all formulae.
 
 `-g`, `--greedy`
 
-: Also include casks with `auto_updates true` or `version :latest`. Enabled by
-  default if `$HOMEBREW_UPGRADE_GREEDY` is set.
+: Also include casks with `version :latest` and `auto_updates true` casks that
+  would otherwise be skipped. Enabled by default if `$HOMEBREW_UPGRADE_GREEDY`
+  is set.
 
 `--greedy-latest`
 
@@ -1819,17 +1846,15 @@ for the upgraded formulae or, every 30 days, for all formulae.
 
 `--greedy-auto-updates`
 
-: Also include casks with `auto_updates true`.
+: Also include `auto_updates true` casks that would otherwise be skipped.
 
 `--[no-]binaries`
 
-: Disable/enable linking of helper executables (default: enabled). Enabled by
-  default if `$HOMEBREW_CASK_OPTS_BINARIES` is set.
+: Disable/enable linking of helper executables (default: enabled).
 
 `--require-sha`
 
-: Require all casks to have a checksum. Enabled by default if
-  `$HOMEBREW_CASK_OPTS_REQUIRE_SHA` is set.
+: Require all casks to have a checksum.
 
 ### `uses` \[*`options`*\] *`formula`* \[...\]
 
@@ -2801,6 +2826,15 @@ generated files are written to the current directory.
 
 : Generate API data without writing it to files.
 
+### `generate-internal-api` \[`--dry-run`\]
+
+Generate internal API data files for <https://formulae.brew.sh>. The generated
+files are written to the current directory.
+
+`-n`, `--dry-run`
+
+: Generate internal API data without writing it to files.
+
 ### `generate-man-completions` \[`--no-exit-code`\]
 
 Generate Homebrew's manpages and shell completions.
@@ -2856,8 +2890,8 @@ Enter the interactive Homebrew Ruby shell.
 
 ### `lgtm` \[`--online`\]
 
-Run `brew typecheck`, `brew style --changed` and `brew tests --changed` in one
-go.
+Run `brew typecheck`, `brew style --changed` and the relevant `brew tests`,
+`brew audit` and `brew test` checks in one go.
 
 `--online`
 
@@ -3697,6 +3731,21 @@ Update versions for CPAN resource blocks in *`formula`*.
 
 : Continue processing even if some resources can't be resolved.
 
+### `update-portable-ruby` \[`--dry-run`\] \[`--skip-vendor-install`\]
+
+Update the vendored portable Ruby version files, bottle checksums,
+`utils/ruby.sh` and `Gemfile.lock` entries from the current `portable-ruby`
+formula.
+
+`-n`, `--dry-run`
+
+: Print what would be done rather than doing it.
+
+`--skip-vendor-install`
+
+: Do not run `brew vendor-install ruby`; skip the `utils/ruby.sh` and
+  `Gemfile.lock` updates.
+
 ### `update-python-resources` \[*`options`*\] *`formula`* \[...\]
 
 Update versions for PyPI resource blocks in *`formula`*.
@@ -4310,6 +4359,11 @@ command execution (e.g. `$(cat file)`).
 : If set, require `brew` to be invoked by the value of
   `$HOMEBREW_FORCE_BREW_WRAPPER` for non-trivial `brew` commands.
 
+`HOMEBREW_FORCE_BREW_WRAPPER_HELP_MESSAGE`
+
+: If set, appended to the `$HOMEBREW_FORCE_BREW_WRAPPER` error message to
+  provide additional help or context to the user.
+
 `HOMEBREW_FORCE_VENDOR_RUBY`
 
 : If set, always use Homebrew's vendored, relocatable Ruby version even if the
@@ -4507,6 +4561,11 @@ command execution (e.g. `$(cat file)`).
 : If set, `brew install` *`formula|cask`* will not upgrade *`formula|cask`* if
   it is installed but outdated.
 
+`HOMEBREW_NO_PATH_SHADOW_CHECK`
+
+: If set, `brew info` and `brew install` will not warn when a formula's
+  executables are shadowed by other commands earlier on `$PATH`.
+
 `HOMEBREW_NO_UPDATE_REPORT_NEW`
 
 : If set, `brew update` will not show the list of newly added formulae/casks.
@@ -4526,6 +4585,12 @@ command execution (e.g. `$(cat file)`).
 `HOMEBREW_PRY`
 
 : If set, use Pry for the `brew irb` command.
+
+`HOMEBREW_SBOM`
+
+: If set, Homebrew will write SBOM files and run SBOM-related installation
+  logic. This is a no-op until Homebrew 5.2.0, when it will become required for
+  that behaviour.
 
 `HOMEBREW_SIMULATE_MACOS_ON_LINUX`
 
@@ -4586,6 +4651,14 @@ command execution (e.g. `$(cat file)`).
 
 : If set, always use the latest stable tag (even if developer commands have been
   run).
+
+`HOMEBREW_UPGRADE_AUTO_UPDATES_CASKS`
+
+: If set, `brew upgrade` will automatically upgrade casks with `auto_updates
+  true` when Homebrew detects that the version in the app bundle is older than
+  the version in the tap. Does not affect `--greedy` or `--greedy-auto-updates`
+  upgrades. Enabled by default if `$HOMEBREW_DEVELOPER` is set. This will become
+  the default behavior in Homebrew 5.2.0.
 
 `HOMEBREW_UPGRADE_GREEDY`
 

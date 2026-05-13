@@ -8,6 +8,8 @@ Please follow these guidelines when contributing:
 
 When running commands in this repository, use `./bin/brew` (not a system `brew` on `PATH`).
 
+When running Ruby directly (e.g. `ruby -e ...`, `gem`, profiling tools), never use the system Ruby. Use `./bin/brew ruby -- <args>` to run Ruby scripts with Homebrew's vendored Ruby and libraries loaded. The system macOS Ruby is an incompatible older version.
+
 ## Code Standards
 
 ### Required Before Each Commit
@@ -22,14 +24,10 @@ When running commands in this repository, use `./bin/brew` (not a system `brew` 
 - Shortcut: `./bin/brew lgtm --online` runs all of the required checks above in one command.
 - All of the above can be run via the Homebrew MCP Server (launch with `./bin/brew mcp-server`).
 
-### Sandbox Setup
-
-- When working in a sandboxed environment e.g. OpenAI Codex, copy the contents of `$(./bin/brew --cache)/api/` to a writable location inside the repository (for example, `tmp/cache/api/`) and `export HOMEBREW_CACHE` to that writable directory before running `./bin/brew tests`. This avoids permission errors when the suite tries to write API cache or runtime logs.
-
 ### Development Flow
 
-- Write new code (using Sorbet `sig` type signatures and `typed: strict` for new files, but never for RSpec/test/`*_spec.rb` files)
-- Write new tests (avoid more than one `:integration_test` per file for speed).
+- Write new code (using Sorbet `sig` type signatures and `typed: strict` for new files).
+- Write new tests (avoid more than one `:integration_test` per file for speed). Try `typed: true` as a baseline but revert to `typed: false` if there are not easily fixable errors.
   Write fast tests by preferring a single `expect` per unit test and combine expectations in a single test when it is an integration test or has non-trivial `before` for test setup.
 - When adding or tightening tests, verify them with a red/green cycle using the exact `--only=file:line` target for the example you changed.
 - Formula classes created in specs may be frozen; avoid stubbing class methods on them with RSpec mocks and prefer instance-level stubs or test setup that does not require class-method stubbing.
@@ -59,3 +57,4 @@ When running commands in this repository, use `./bin/brew` (not a system `brew` 
 7. Keep diffs as minimal as possible.
 8. Prefer shelling out via `HOMEBREW_BREW_FILE` instead of requiring `cmd/` or `dev-cmd` when composing brew commands.
 9. Inline new or existing methods as methods or local variables unless they are reused 2+ times or needed for unit tests.
+10. Keep `extend/os/*` prepends as thin as possible; put the `prepend` in the OS-specific `linux` or `macos` file rather than the shared `extend/os/*` loader with an inline `if`, and prefer putting substantive logic in shared code outside `extend/` when practical so it can be tested on all platforms instead of relying on `:needs_linux` or `:needs_macos` specs.

@@ -73,6 +73,7 @@ module Homebrew
       ENV["HOMEBREW_GIT"] = ENV["HOMEBREW_GIT_PATH"] = GIT
       ENV["HOMEBREW_DISALLOW_LIBNSL1"] = "1"
       ENV["HOMEBREW_NO_ENV_HINTS"] = "1"
+      ENV["HOMEBREW_SBOM"] = "1"
       ENV["HOMEBREW_PATH"] = ENV["PATH"] =
         "#{HOMEBREW_PREFIX}/bin:#{HOMEBREW_PREFIX}/sbin:#{ENV.fetch("PATH")}"
 
@@ -141,3 +142,5 @@ module Homebrew
     end
   end
 end
+
+require "extend/os/test_bot"

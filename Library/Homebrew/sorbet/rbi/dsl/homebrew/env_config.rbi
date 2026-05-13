@@ -148,6 +148,9 @@ module Homebrew::EnvConfig
     sig { returns(T.nilable(::String)) }
     def force_brew_wrapper; end
 
+    sig { returns(T.nilable(::String)) }
+    def force_brew_wrapper_help_message; end
+
     sig { returns(T::Boolean) }
     def force_brewed_ca_certificates?; end
 
@@ -262,11 +265,17 @@ module Homebrew::EnvConfig
     sig { returns(T::Boolean) }
     def no_installed_dependents_check?; end
 
+    sig { returns(T::Boolean) }
+    def no_path_shadow_check?; end
+
     sig { returns(T.nilable(::String)) }
     def no_proxy; end
 
     sig { returns(T::Boolean) }
     def no_update_report_new?; end
+
+    sig { returns(T::Boolean) }
+    def no_upgrade_auto_updates_casks?; end
 
     sig { returns(T::Boolean) }
     def no_verify_attestations?; end
@@ -276,6 +285,9 @@ module Homebrew::EnvConfig
 
     sig { returns(T::Boolean) }
     def pry?; end
+
+    sig { returns(T::Boolean) }
+    def sbom?; end
 
     sig { returns(T::Boolean) }
     def simulate_macos_on_linux?; end

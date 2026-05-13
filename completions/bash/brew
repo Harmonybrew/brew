@@ -683,15 +683,20 @@ _brew_bundle() {
       --go
       --help
       --install
+      --jobs
+      --krew
       --mas
       --no-cargo
       --no-flatpak
       --no-go
+      --no-krew
+      --no-npm
       --no-restart
       --no-secrets
       --no-upgrade
       --no-uv
       --no-vscode
+      --npm
       --quiet
       --services
       --tap
@@ -1324,6 +1329,23 @@ _brew_generate_cask_ci_matrix() {
 }
 
 _brew_generate_formula_api() {
+  local cur="${COMP_WORDS[COMP_CWORD]}"
+  case "${cur}" in
+    -*)
+      __brewcomp "
+      --debug
+      --dry-run
+      --help
+      --quiet
+      --verbose
+      "
+      return
+      ;;
+    *) ;;
+  esac
+}
+
+_brew_generate_internal_api() {
   local cur="${COMP_WORDS[COMP_CWORD]}"
   case "${cur}" in
     -*)
@@ -3049,6 +3071,24 @@ _brew_update_perl_resources() {
   __brew_complete_formulae
 }
 
+_brew_update_portable_ruby() {
+  local cur="${COMP_WORDS[COMP_CWORD]}"
+  case "${cur}" in
+    -*)
+      __brewcomp "
+      --debug
+      --dry-run
+      --help
+      --quiet
+      --skip-vendor-install
+      --verbose
+      "
+      return
+      ;;
+    *) ;;
+  esac
+}
+
 _brew_update_python_resources() {
   local cur="${COMP_WORDS[COMP_CWORD]}"
   case "${cur}" in
@@ -3427,6 +3467,7 @@ _brew() {
     generate-cask-api) _brew_generate_cask_api ;;
     generate-cask-ci-matrix) _brew_generate_cask_ci_matrix ;;
     generate-formula-api) _brew_generate_formula_api ;;
+    generate-internal-api) _brew_generate_internal_api ;;
     generate-man-completions) _brew_generate_man_completions ;;
     generate-zap) _brew_generate_zap ;;
     gist-logs) _brew_gist_logs ;;
@@ -3501,6 +3542,7 @@ _brew() {
     update-license-data) _brew_update_license_data ;;
     update-maintainers) _brew_update_maintainers ;;
     update-perl-resources) _brew_update_perl_resources ;;
+    update-portable-ruby) _brew_update_portable_ruby ;;
     update-python-resources) _brew_update_python_resources ;;
     update-report) _brew_update_report ;;
     update-reset) _brew_update_reset ;;

@@ -7,8 +7,16 @@ require "requirement"
 class CaskDependent
   # Defines a dependency on another cask
   class Requirement < ::Requirement
+    # Sorbet type members are mutable by design and cannot be frozen.
+    # rubocop:disable Style/MutableConstant
+    Cache = type_template { { fixed: T::Hash[String, T.untyped] } }
+    # rubocop:enable Style/MutableConstant
+
     satisfy(build_env: false) do
-      Cask::CaskLoader.load(cask).installed?
+      cask_token = cask
+      raise "unexpected nil cask" unless cask_token
+
+      Cask::CaskLoader.load(cask_token).installed?
     end
   end
 
@@ -69,7 +77,9 @@ class CaskDependent
         dsl_reqs.cask.each do |cask_ref|
           requirements << CaskDependent::Requirement.new([{ cask: cask_ref }])
         end
+        requirements << dsl_reqs.linux if dsl_reqs.linux
         requirements << dsl_reqs.macos if dsl_reqs.macos
+        requirements << dsl_reqs.maximum_macos if dsl_reqs.maximum_macos
 
         requirements
       end,
@@ -77,12 +87,22 @@ class CaskDependent
     )
   end
 
-  sig { params(block: T.nilable(T.proc.returns(T::Array[Dependency]))).returns(T::Array[Dependency]) }
+  sig {
+    params(
+      block: T.nilable(T.proc.params(arg0: T.any(Formula, CaskDependent, SoftwareSpec),
+                                     arg1: ::Dependency).returns(T.nilable(Symbol))),
+    ).returns(T::Array[::Dependency])
+  }
   def recursive_dependencies(&block)
     Dependency.expand(self, &block)
   end
 
-  sig { params(block: T.nilable(T.proc.returns(CaskDependent::Requirement))).returns(Requirements) }
+  sig {
+    params(
+      block: T.nilable(T.proc.params(arg0: T.any(Formula, CaskDependent, SoftwareSpec),
+                                     arg1: ::Requirement).returns(T.nilable(Symbol))),
+    ).returns(Requirements)
+  }
   def recursive_requirements(&block)
     Requirement.expand(self, &block)
   end

@@ -65,6 +65,12 @@ class Homebrew::Cmd::Bundle::Args < Homebrew::CLI::Args
   sig { returns(T::Boolean) }
   def install?; end
 
+  sig { returns(T.nilable(String)) }
+  def jobs; end
+
+  sig { returns(T::Boolean) }
+  def krew?; end
+
   sig { returns(T::Boolean) }
   def mas?; end
 
@@ -76,6 +82,12 @@ class Homebrew::Cmd::Bundle::Args < Homebrew::CLI::Args
 
   sig { returns(T::Boolean) }
   def no_go?; end
+
+  sig { returns(T::Boolean) }
+  def no_krew?; end
+
+  sig { returns(T::Boolean) }
+  def no_npm?; end
 
   sig { returns(T::Boolean) }
   def no_restart?; end
@@ -91,6 +103,9 @@ class Homebrew::Cmd::Bundle::Args < Homebrew::CLI::Args
 
   sig { returns(T::Boolean) }
   def no_vscode?; end
+
+  sig { returns(T::Boolean) }
+  def npm?; end
 
   sig { returns(T::Boolean) }
   def services?; end

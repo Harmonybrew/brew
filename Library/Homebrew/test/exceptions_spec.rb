@@ -1,3 +1,4 @@
+# typed: false
 # frozen_string_literal: true
 
 require "exceptions"
@@ -48,7 +49,9 @@ RSpec.describe "Exception" do
 
     let(:tap) { instance_double(Tap, user: "u", repository: "r", to_s: "u/r", installed?: false) }
 
-    it(:to_s) { expect(error.to_s).to match(%r{Please tap it and then try again: brew tap u/r}) }
+    it(:to_s) {
+      expect(error.to_s).to match(%r{If you trust this tap, tap it explicitly and then try again:\n  brew tap u/r})
+    }
   end
 
   describe FormulaUnavailableError do
@@ -90,7 +93,9 @@ RSpec.describe "Exception" do
 
     let(:tap) { instance_double(Tap, user: "u", repository: "r", to_s: "u/r", installed?: false) }
 
-    it(:to_s) { expect(error.to_s).to match(%r{Please tap it and then try again: brew tap u/r}) }
+    it(:to_s) {
+      expect(error.to_s).to match(%r{If you trust this tap, tap it explicitly and then try again:\n  brew tap u/r})
+    }
   end
 
   describe FormulaClassUnavailableError do
@@ -100,9 +105,19 @@ RSpec.describe "Exception" do
       Module.new do
         # These are defined within an anonymous module to avoid polluting the global namespace.
         # rubocop:disable RSpec/LeakyConstantDeclaration,Lint/ConstantDefinitionInBlock
-        class Bar < Requirement; end
+        class Bar < Requirement
+          # Sorbet type members are mutable by design and cannot be frozen.
+          # rubocop:disable Style/MutableConstant
+          Cache = type_template { { fixed: T::Hash[String, T.untyped] } }
+          # rubocop:enable Style/MutableConstant
+        end
 
-        class Baz < Formula; end
+        class Baz < Formula
+          # Sorbet type members are mutable by design and cannot be frozen.
+          # rubocop:disable Style/MutableConstant
+          Cache = type_template { { fixed: T::Hash[Symbol, T.untyped] } }
+          # rubocop:enable Style/MutableConstant
+        end
         # rubocop:enable RSpec/LeakyConstantDeclaration,Lint/ConstantDefinitionInBlock
       end
     end
@@ -193,7 +208,7 @@ RSpec.describe "Exception" do
     context "when the file does not exist" do
       subject(:error) { described_class.new("file:///tmp/foo") }
 
-      it(:to_s) { expect(error.to_s).to eq("File does not exist: /tmp/foo") }
+      it(:to_s) { expect(error.to_s).to eq("File cannot be read: /tmp/foo") }
     end
 
     context "when the download failed" do
@@ -218,6 +233,26 @@ RSpec.describe "Exception" do
     let(:actual_checksum) { instance_double(Checksum, to_s: "deadcafe") }
 
     it(:to_s) { expect(error.to_s).to match(/SHA-256 mismatch/) }
+
+    it "does not add an HTML hint for non-HTML downloads" do
+      Tempfile.create("brew-checksum-test") do |file|
+        file.binmode
+        file.write("PK\x03\x04binary-content")
+        file.flush
+        message = described_class.new(Pathname(file.path), expected_checksum, actual_checksum).to_s
+        expect(message).not_to match(%r{HTML/XML})
+      end
+    end
+
+    it "adds an HTML hint when the download is an HTML page" do
+      Tempfile.create("brew-checksum-test") do |file|
+        file.binmode
+        file.write('<!doctype html><html lang="en"><head><title>Oh noes!</title>')
+        file.flush
+        message = described_class.new(Pathname(file.path), expected_checksum, actual_checksum).to_s
+        expect(message).to match(%r{HTML/XML, not a binary})
+      end
+    end
   end
 
   describe ResourceMissingError do
