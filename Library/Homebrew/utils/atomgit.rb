@@ -2,15 +2,15 @@
 # frozen_string_literal: true
 
 require "uri"
-require "utils/gitcode/api"
+require "utils/atomgit/api"
 require "utils/output"
 
 require "system_command"
 
-# A module that interfaces with GitCode, code like PAT scopes, credential handling and API errors.
+# A module that interfaces with AtomGit, code like PAT scopes, credential handling and API errors.
 #
 # @api internal
-module GitCode
+module AtomGit
   extend SystemCommand::Mixin
   extend Utils::Output::Mixin
 
@@ -50,13 +50,13 @@ module GitCode
 
   sig { params(repo: String, user: String).returns(T::Hash[String, T.untyped]) }
   def self.permission(repo, user)
-    # GitCode may not have a direct equivalent, return a default
+    # AtomGit may not have a direct equivalent, return a default
     { "permission" => "read" }
   end
 
   sig { params(repo: String, user: T.nilable(String)).returns(T::Boolean) }
   def self.write_access?(repo, user = nil)
-    # For GitCode, assume write access if credentials are present
+    # For AtomGit, assume write access if credentials are present
     API.credentials.present?
   end
 
@@ -113,7 +113,7 @@ module GitCode
     API.open_rest(url, data:, scopes:)
   end
 
-  # We default to private if we aren't sure or if the GitCode API is disabled.
+  # We default to private if we aren't sure or if the AtomGit API is disabled.
   sig { params(full_name: String).returns(T::Boolean) }
   def self.private_repo?(full_name)
     uri = url_to "repos", full_name
@@ -164,11 +164,11 @@ module GitCode
       .returns(T::Array[T::Hash[String, T.untyped]])
   }
   def self.fetch_pull_requests(name, tap_remote_repo, state: nil, version: nil)
-    return [] if Homebrew::EnvConfig.no_gitcode_api?
+    return [] if Homebrew::EnvConfig.no_atomgit_api?
 
     regex = pull_request_title_regex(name, version)
 
-    # Reference: https://docs.gitcode.com/docs/apis/get-api-v-5-repos-owner-repo-pulls
+    # Reference: https://docs.atomgit.com/docs/apis/get-api-v-5-repos-owner-repo-pulls
     uri = url_to("repos", tap_remote_repo, "pulls")
 
     # Build query parameters
@@ -255,7 +255,7 @@ module GitCode
   sig { params(tap_remote_repo: String, pull_request: T.any(String, Integer)).returns(T::Array[T.untyped]) }
   def self.get_pull_request_changed_files(tap_remote_repo, pull_request)
     files = []
-    # gitcode查询pr的文件列表接口不支持分页
+    # atomgit查询pr的文件列表接口不支持分页
     result = API.open_rest(url_to("repos", tap_remote_repo, "pulls", pull_request, "files"))
     files.concat(result)
   rescue API::HTTPNotFoundError
@@ -266,7 +266,7 @@ module GitCode
   def self.add_auth_token_to_url!(url)
     if API.credentials_type == :env_token
       token = API.credentials
-      url.sub!(%r{^https://gitcode\.com/}, "https://oauth2:#{token}@gitcode.com/")
+      url.sub!(%r{^https://atomgit\.com/}, "https://oauth2:#{token}@atomgit.com/")
     end
     url
   end
@@ -274,9 +274,9 @@ module GitCode
   sig { params(tap_remote_repo: String, org: T.nilable(String)).returns(T::Array[String]) }
   def self.forked_repo_info!(tap_remote_repo, org: nil)
     response = create_fork(tap_remote_repo, org:)
-    # GitCode API responds immediately but fork takes a few seconds to be ready.
+    # AtomGit API responds immediately but fork takes a few seconds to be ready.
     sleep 1 until fork_exists?(tap_remote_repo, org:)
-    remote_url = if system("git", "config", "--local", "--get-regexp", "remote..*.url", "git@gitcode.com:.*")
+    remote_url = if system("git", "config", "--local", "--get-regexp", "remote..*.url", "git@atomgit.com:.*")
       response.fetch("ssh_url")
     else
       add_auth_token_to_url!(response.fetch("html_url"))
@@ -350,7 +350,7 @@ module GitCode
                "-- #{changed_files.join(" ")}"
           ohai "git push --set-upstream #{remote_url} #{branch}:#{branch}"
           ohai "git checkout --quiet #{previous_branch}"
-          ohai "create pull request with GitCode API (base branch: #{remote_branch})"
+          ohai "create pull request with AtomGit API (base branch: #{remote_branch})"
         else
           safe_system "git", "add", *changed_files
           Utils::Git.set_name_email!
@@ -405,7 +405,7 @@ module GitCode
     # We don't enforce unofficial taps.
     return false if tap.nil? || !tap.official?
 
-    # For GitCode, we don't enforce this limit
+    # For AtomGit, we don't enforce this limit
     false
   end
 end

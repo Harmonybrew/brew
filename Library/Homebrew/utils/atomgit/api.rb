@@ -4,21 +4,21 @@
 require "system_command"
 require "utils/output"
 
-module GitCode
+module AtomGit
   sig { params(scopes: T::Array[String]).returns(String) }
   def self.pat_blurb(scopes = ALL_SCOPES)
     require "utils/formatter"
     require "utils/shell"
     <<~EOS
-      Create a GitCode personal access token:
+      Create a AtomGit personal access token:
         #{Formatter.url(
-          "https://gitcode.com/setting/token-classic",
+          "https://atomgit.com/setting/token-classic",
         )}
       #{Utils::Shell.set_variable_in_profile("HOMEBREW_GITCODE_API_TOKEN", "your_token_here")}
     EOS
   end
 
-  API_URL = "https://api.gitcode.com/api/v5"
+  API_URL = "https://api.atomgit.com/api/v5"
   API_MAX_PAGES = 50
   private_constant :API_MAX_PAGES
   API_MAX_ITEMS = 5000
@@ -32,7 +32,7 @@ module GitCode
   GITCODE_PERSONAL_ACCESS_TOKEN_REGEX = /^[a-f0-9]{40}$/
   private_constant :GITCODE_PERSONAL_ACCESS_TOKEN_REGEX
 
-  # Helper functions for accessing the GitCode API.
+  # Helper functions for accessing the AtomGit API.
   #
   # @api internal
   module API
@@ -44,35 +44,35 @@ module GitCode
       include Utils::Output::Mixin
 
       sig { returns(T.nilable(String)) }
-      attr_reader :gitcode_message
+      attr_reader :atomgit_message
 
-      sig { params(message: T.nilable(String), gitcode_message: String).void }
-      def initialize(message = nil, gitcode_message = T.unsafe(nil))
-        @gitcode_message = T.let(gitcode_message, T.nilable(String))
+      sig { params(message: T.nilable(String), atomgit_message: String).void }
+      def initialize(message = nil, atomgit_message = T.unsafe(nil))
+        @atomgit_message = T.let(atomgit_message, T.nilable(String))
         super(message)
       end
     end
 
     # Error when the requested URL is not found.
     class HTTPNotFoundError < Error
-      sig { params(gitcode_message: String).void }
-      def initialize(gitcode_message)
-        super(nil, gitcode_message)
+      sig { params(atomgit_message: String).void }
+      def initialize(atomgit_message)
+        super(nil, atomgit_message)
       end
     end
 
     # Error when the API rate limit is exceeded.
     class RateLimitExceededError < Error
-      sig { params(gitcode_message: String, reset: Integer).void }
-      def initialize(gitcode_message, reset:)
+      sig { params(atomgit_message: String, reset: Integer).void }
+      def initialize(atomgit_message, reset:)
         @reset = reset
-        new_pat_message = ", or:\n#{GitCode.pat_blurb}" if API.credentials.blank?
+        new_pat_message = ", or:\n#{AtomGit.pat_blurb}" if API.credentials.blank?
         message = <<~EOS
-          GitCode API Error: #{gitcode_message}
+          AtomGit API Error: #{atomgit_message}
           Rate limit exceeded.
           Try again in #{pretty_ratelimit_reset}#{new_pat_message}
         EOS
-        super(message, gitcode_message)
+        super(message, atomgit_message)
       end
 
       sig { returns(Integer) }
@@ -85,29 +85,29 @@ module GitCode
     end
 
     NO_CREDENTIALS_MESSAGE = T.let(<<~MESSAGE.freeze, String)
-      No GitCode credentials found in the environment.
-      #{GitCode.pat_blurb}
+      No AtomGit credentials found in the environment.
+      #{AtomGit.pat_blurb}
     MESSAGE
 
     # Error when authentication fails.
     class AuthenticationFailedError < Error
-      sig { params(credentials_type: Symbol, gitcode_message: String).void }
-      def initialize(credentials_type, gitcode_message)
-        message = "GitCode API Error: #{gitcode_message}\n"
+      sig { params(credentials_type: Symbol, atomgit_message: String).void }
+      def initialize(credentials_type, atomgit_message)
+        message = "AtomGit API Error: #{atomgit_message}\n"
         message << case credentials_type
         when :env_token
           <<~EOS
             `$HOMEBREW_GITCODE_API_TOKEN` may be invalid or expired; check:
-              https://gitcode.com/setting/token-classic
+              https://atomgit.com/setting/token-classic
           EOS
         when :none
           NO_CREDENTIALS_MESSAGE
         end
-        super message.freeze, gitcode_message
+        super message.freeze, atomgit_message
       end
     end
 
-    # Error when the user has no GitCode API credentials set at all.
+    # Error when the user has no AtomGit API credentials set at all.
     class MissingAuthenticationError < Error
       sig { void }
       def initialize
@@ -117,11 +117,11 @@ module GitCode
 
     # Error when the API returns a validation error.
     class ValidationFailedError < Error
-      sig { params(gitcode_message: String, errors: T::Array[String]).void }
-      def initialize(gitcode_message, errors)
-        gitcode_message = "#{gitcode_message}: #{errors}" unless errors.empty?
+      sig { params(atomgit_message: String, errors: T::Array[String]).void }
+      def initialize(atomgit_message, errors)
+        atomgit_message = "#{atomgit_message}: #{errors}" unless errors.empty?
 
-        super(gitcode_message, gitcode_message)
+        super(atomgit_message, atomgit_message)
       end
     end
 
@@ -136,12 +136,12 @@ module GitCode
     sig { returns(T.nilable(String)) }
     def self.credentials
       @credentials ||= T.let(nil, T.nilable(String))
-      @credentials ||= Homebrew::EnvConfig.gitcode_api_token.presence
+      @credentials ||= Homebrew::EnvConfig.atomgit_api_token.presence
     end
 
     sig { returns(Symbol) }
     def self.credentials_type
-      if Homebrew::EnvConfig.gitcode_api_token.present?
+      if Homebrew::EnvConfig.atomgit_api_token.present?
         :env_token
       else
         :none
@@ -152,7 +152,7 @@ module GitCode
       env_token: "HOMEBREW_GITCODE_API_TOKEN",
     }.freeze, T::Hash[Symbol, String])
 
-    # Given an API response from GitCode, warn the user if their credentials
+    # Given an API response from AtomGit, warn the user if their credentials
     # have insufficient permissions.
     sig { params(response_headers: T::Hash[String, String], needed_scopes: T::Array[String]).void }
     def self.credentials_error_message(response_headers, needed_scopes)
@@ -163,7 +163,7 @@ module GitCode
       credentials_scopes = response_headers["x-oauth-scopes"]
       return if needed_scopes.subset?(Set.new(credentials_scopes.to_s.split(", ")))
 
-      gitcode_permission_link = GitCode.pat_blurb(needed_scopes.to_a)
+      atomgit_permission_link = AtomGit.pat_blurb(needed_scopes.to_a)
       needed_scopes = needed_scopes.to_a.join(", ").presence || "none"
       credentials_scopes = "none" if credentials_scopes.blank?
 
@@ -173,7 +173,7 @@ module GitCode
           Your #{what} credentials do not have sufficient scope!
           Scopes required: #{needed_scopes}
           Scopes present:  #{credentials_scopes}
-          #{gitcode_permission_link}
+          #{atomgit_permission_link}
         EOS
         onoe error_message
         error_message
@@ -197,13 +197,13 @@ module GitCode
     }
     def self.open_rest(url, data: T.unsafe(nil), data_binary_path: T.unsafe(nil), request_method: T.unsafe(nil),
                        scopes: [].freeze, parse_json: true, &_block)
-      # This is a no-op if the user is opting out of using the GitCode API.
-      return block_given? ? yield({}) : {} if Homebrew::EnvConfig.no_gitcode_api?
+      # This is a no-op if the user is opting out of using the AtomGit API.
+      return block_given? ? yield({}) : {} if Homebrew::EnvConfig.no_atomgit_api?
 
       args = ["--header", "Accept: application/json", "--write-out", "\n%{http_code}"]
 
       token = credentials
-      # GitCode uses access_token as query parameter or Authorization header
+      # AtomGit uses access_token as query parameter or Authorization header
       if credentials_type != :none && token.present?
         args += ["--header", "Authorization: Bearer #{token}"]
       end
@@ -213,7 +213,7 @@ module GitCode
       if data
         begin
           data = JSON.pretty_generate data
-          data_tmpfile = Tempfile.new("gitcode_api_post", HOMEBREW_TEMP)
+          data_tmpfile = Tempfile.new("atomgit_api_post", HOMEBREW_TEMP)
         rescue JSON::ParserError => e
           raise Error, "Failed to parse JSON request:\n#{e.message}\n#{data}", e.backtrace
         end
@@ -226,7 +226,7 @@ module GitCode
           args += ["--header", "Content-Type: application/json"]
       end
 
-      headers_tmpfile = Tempfile.new("gitcode_api_headers", HOMEBREW_TEMP)
+      headers_tmpfile = Tempfile.new("atomgit_api_headers", HOMEBREW_TEMP)
       begin
         if data_tmpfile
           data_tmpfile.write data

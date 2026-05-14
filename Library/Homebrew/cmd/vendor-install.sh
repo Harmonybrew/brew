@@ -226,7 +226,7 @@ fetch() {
 Failed to download ${VENDOR_NAME} from the following locations:
 ${vendor_locations}
 
-Do not file an issue on GitCode about this;
+Do not file an issue on AtomGit about this;
 EOS
     fi
 

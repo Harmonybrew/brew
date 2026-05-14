@@ -303,7 +303,7 @@ class Tap
   # The default remote path to this {Tap}.
   sig { returns(String) }
   def default_remote
-    "https://gitcode.com/#{full_name}.git"
+    "https://atomgit.com/#{full_name}.git"
   end
 
   sig { returns(String) }
@@ -576,7 +576,7 @@ class Tap
       credentials each time you update, you can use git HTTP credential
       caching or issue the following command:
         cd #{path}
-        git remote set-url origin git@gitcode.com:#{full_name}.git
+        git remote set-url origin git@atomgit.com:#{full_name}.git
     EOS
   end
 
