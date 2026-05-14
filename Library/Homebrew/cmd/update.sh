@@ -1022,11 +1022,11 @@ EOS
 
     # Not a typo, these are the files we used to download that no longer need so should cleanup.
     rm -f "${HOMEBREW_CACHE}/api/formula.json" "${HOMEBREW_CACHE}/api/cask.json"
-    rm -f "${HOMEBREW_CACHE}"/api/internal/formula.*.jws.json
-    rm -f "${HOMEBREW_CACHE}"/api/internal/cask.*.jws.json
+    rm -f "${HOMEBREW_CACHE}"/api/internal/formula.*.jws.json(N)
+    rm -f "${HOMEBREW_CACHE}"/api/internal/cask.*.jws.json(N)
 
     # Remove API files from previous OS versions.
-    for f in "${HOMEBREW_CACHE}"/api/internal/packages.*.jws.json
+    for f in "${HOMEBREW_CACHE}"/api/internal/packages.*.jws.json(N)
     do
       case "${f}" in
         "${HOMEBREW_CACHE}/api/internal/packages.$(bottle_tag).jws.json") ;;
