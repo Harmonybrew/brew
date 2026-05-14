@@ -2,9 +2,9 @@
 # frozen_string_literal: true
 
 require "utils/github"
-require "utils/gitcode"
+require "utils/atomgit"
 
-# A module that provides a unified interface for Git hosting providers (GitHub, GitCode, etc.)
+# A module that provides a unified interface for Git hosting providers (GitHub, AtomGit, etc.)
 # This allows bump-formula-pr and bump commands to work with different Git hosting services.
 #
 # @api internal
@@ -16,16 +16,16 @@ module GitProvider
 
       remote_url = tap.remote || ""
 
-      if remote_url.include?("gitcode.com")
-        GitCode
+      if remote_url.include?("atomgit.com")
+        AtomGit
       else
         GitHub
       end
     end
 
     def for_remote(remote_url)
-      if remote_url.to_s.include?("gitcode.com")
-        GitCode
+      if remote_url.to_s.include?("atomgit.com")
+        AtomGit
       else
         GitHub
       end

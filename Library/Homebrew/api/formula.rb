@@ -63,7 +63,7 @@ module Homebrew
         tap = formula.tap&.full_name || "Harmonybrew/homebrew-core"
 
         download = Homebrew::API::SourceDownload.new(
-          "https://raw.gitcode.com/#{tap}/raw/#{git_head}/#{path}",
+          "https://raw.atomgit.com/#{tap}/raw/#{git_head}/#{path}",
           checksum,
           cache: HOMEBREW_CACHE_API_SOURCE/"#{tap}/#{git_head}"/path.dirname,
         )
