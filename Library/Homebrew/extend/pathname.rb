@@ -339,7 +339,7 @@ class Pathname
     dirname.mkpath
 
     write <<~SH
-      #!/bin/bash
+      #!/bin/sh
       #{env_export}exec "#{target}" #{args} "$@"
     SH
   end
@@ -375,7 +375,7 @@ class Pathname
   def write_jar_script(target_jar, script_name, java_opts = "", java_version: nil)
     mkpath
     (self/script_name).write <<~EOS
-      #!/bin/bash
+      #!/bin/sh
       export JAVA_HOME="#{Language::Java.overridable_java_home_env(java_version)[:JAVA_HOME]}"
       exec "${JAVA_HOME}/bin/java" #{java_opts} -jar "#{target_jar}" "$@"
     EOS
