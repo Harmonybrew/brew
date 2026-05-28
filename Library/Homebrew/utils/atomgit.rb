@@ -174,7 +174,7 @@ module AtomGit
     @open_pull_requests ||= T.let({}, T.nilable(T::Hash[String, T.untyped]))
     @open_pull_requests[cache_key] ||= begin
       url = url_to("repos", tap_remote_repo, "pulls")
-      additional_query_params = "state=open&sort=created&direction=desc"
+      additional_query_params = "state=open"
 
       pull_requests = []
       API.paginate_rest(url, additional_query_params:, per_page: MAX_PER_PAGE) do |result|

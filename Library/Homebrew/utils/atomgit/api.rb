@@ -210,6 +210,9 @@ module AtomGit
       # This is a no-op if the user is opting out of using the AtomGit API.
       return block_given? ? yield({}) : {} if Homebrew::EnvConfig.no_atomgit_api?
 
+      method = request_method || (data || data_binary_path ? :POST : :GET)
+      puts "AtomicGit API: #{method} #{url}"
+
       args = ["--header", "Accept: application/json", "--write-out", "\n%{http_code}"]
 
       token = credentials
