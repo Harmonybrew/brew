@@ -126,8 +126,10 @@ module Homebrew
         safe_system "git", "checkout", "--quiet", "-"
 
         begin
-          return AtomGit.create_pull_request(tap_remote_repo, pr_title,
-                                             branch, remote_branch, pr_message)["html_url"]
+          result = AtomGit.create_pull_request(tap_remote_repo, pr_title,
+                                             branch, remote_branch, pr_message)
+          puts "DEBUG PR response: #{result.inspect}"
+          return result["html_url"]
         rescue *AtomGit::API::ERRORS => e
           commits.each do |commit|
             commit.sourcefile_path.atomic_write(commit.old_contents)
