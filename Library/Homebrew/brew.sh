@@ -430,10 +430,18 @@ auto-update() {
     # Skip auto-update if all of the selected repositories have been checked in the
     # last $HOMEBREW_AUTO_UPDATE_SECS.
     needs_auto_update=
+    now="$(date +%s)"
     for repo_fetch_head in "${repo_fetch_heads[@]}"
     do
-      if [[ ! -f "${repo_fetch_head}" ]] ||
-         [[ -z "$(find "${repo_fetch_head}" -type f -newermt "-${HOMEBREW_AUTO_UPDATE_SECS} seconds" 2>/dev/null)" ]]
+      if [[ ! -f "${repo_fetch_head}" ]]
+      then
+        needs_auto_update=1
+        break
+      fi
+      repo_fetch_head_mtime="$(stat -c %Y "${repo_fetch_head}" 2>/dev/null)"
+      if [[ -z "${repo_fetch_head_mtime}" ]] ||
+         [[ "${repo_fetch_head_mtime}" -gt "${now}" ]] ||
+         (( (now - repo_fetch_head_mtime) >= HOMEBREW_AUTO_UPDATE_SECS ))
       then
         needs_auto_update=1
         break
