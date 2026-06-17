@@ -53,6 +53,9 @@ bottle_tag() {
   elif [[ -n "${HOMEBREW_MACOS}" ]]
   then
     echo "${HOMEBREW_PHYSICAL_PROCESSOR}_$(macos_version_name)"
+  elif [[ -n "${HOMEBREW_OHOS}" ]]
+  then
+    echo "${HOMEBREW_PHYSICAL_PROCESSOR}_ohos"
   elif [[ -n "${HOMEBREW_LINUX}" ]]
   then
     echo "${HOMEBREW_PHYSICAL_PROCESSOR}_linux"

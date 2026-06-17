@@ -142,7 +142,7 @@ if [[ -n "${HOMEBREW_MACOS}" ]]
 then
   HOMEBREW_MACOS_VERSION="$(/usr/bin/sw_vers -productVersion)"
 
-  IFS=. read -r -a MACOS_VERSION_ARRAY < <(printf '%s' "${HOMEBREW_MACOS_VERSION}")
+  IFS=. read -r -A MACOS_VERSION_ARRAY < <(printf '%s' "${HOMEBREW_MACOS_VERSION}")
   printf -v HOMEBREW_MACOS_VERSION_NUMERIC "%02d%02d%02d" "${MACOS_VERSION_ARRAY[@]}"
 
   unset MACOS_VERSION_ARRAY
@@ -155,9 +155,11 @@ fi
 # shellcheck disable=SC2249
 case "$1" in
   formulae)
-    source "${HOMEBREW_LIBRARY}/Homebrew/cmd/formulae.sh"
-    homebrew-formulae
-    exit 0
+    if [ -z "${HOMEBREW_FORCE_RUBY_COMMAND:-}" ]; then
+      source "${HOMEBREW_LIBRARY}/Homebrew/cmd/formulae.sh"
+      homebrew-formulae
+      exit 0
+    fi
     ;;
   casks)
     source "${HOMEBREW_LIBRARY}/Homebrew/cmd/casks.sh"
@@ -727,7 +729,7 @@ then
     HOMEBREW_PHYSICAL_PROCESSOR="arm64"
   fi
 
-  IFS=. read -r -a MACOS_VERSION_ARRAY < <(printf '%s' "${HOMEBREW_MACOS_OLDEST_ALLOWED}")
+  IFS=. read -r -A MACOS_VERSION_ARRAY < <(printf '%s' "${HOMEBREW_MACOS_OLDEST_ALLOWED}")
   printf -v HOMEBREW_MACOS_OLDEST_ALLOWED_NUMERIC "%02d%02d%02d" "${MACOS_VERSION_ARRAY[@]}"
 
   unset MACOS_VERSION_ARRAY

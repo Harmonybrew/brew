@@ -474,7 +474,7 @@ class Tap
   # @api public
   sig { returns(T::Boolean) }
   def official?
-    user == "Homebrew"
+    user == "Harmonybrew"
   end
 
   # Check whether the remote of this {Tap} is a private repository.

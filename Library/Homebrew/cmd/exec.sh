@@ -149,9 +149,9 @@ homebrew-exec() {
   if [[ "${formulae_seen}" -eq 1 ]]
   then
     [[ -n "${formulae_arg}" ]] || odie "\`--formulae\` requires a comma-separated formula list."
-    IFS=',' read -r -a formulae <<<"${formulae_arg}"
+    IFS=',' read -r -A formulae <<<"${formulae_arg}"
     local formula formula_index
-    for formula_index in "${!formulae[@]}"
+    for formula_index in "{1..$#formulae}"
     do
       formula="${formulae[formula_index]}"
       formula="${formula#"${formula%%[![:space:]]*}"}"

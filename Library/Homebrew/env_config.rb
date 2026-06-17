@@ -647,7 +647,7 @@ module Homebrew
                      "on Linux unless `$HOMEBREW_NO_SANDBOX_LINUX` is set.",
         boolean:     :set,
         disabled_by: :HOMEBREW_NO_SANDBOX_LINUX,
-        default:     true,
+        default:     false,
         odeprecated: true,
       },
       HOMEBREW_SBOM:                             {

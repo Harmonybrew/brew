@@ -58,7 +58,7 @@ module Homebrew
 
       sig { params(new_os: Symbol).void }
       def os=(new_os)
-        os_options = [:macos, :linux, *MacOSVersion::SYMBOLS.keys]
+        os_options = [:macos, :linux, :ohos, *MacOSVersion::SYMBOLS.keys]
         raise "Unknown OS: #{new_os}" unless os_options.include?(new_os)
 
         @os = T.let(new_os, T.nilable(Symbol))

@@ -76,10 +76,10 @@ homebrew-list() {
     fi
 
     local jq
-    jq="$(type -P jq)"
+    jq="$(whence -p jq)"
     if [[ -z "${jq}" && -n "${HOMEBREW_PATH:-}" ]]
     then
-      jq="$(PATH="${HOMEBREW_PATH}" type -P jq)"
+      jq="$(PATH="${HOMEBREW_PATH}" whence -p jq)"
     fi
     if [[ -z "${jq}" ]]
     then

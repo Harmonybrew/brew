@@ -12,7 +12,7 @@ homebrew-formulae() {
   if homebrew-tap-trust-required
   then
     if homebrew-trusted-items-with-api-names "${find_include_filter}" '.*Casks(/.*|$)' \
-       "trustedformulae" "homebrew/core" "Formula" "formula_names.txt"
+       "trustedformulae" "harmonybrew/core" "Formula" "formula_names.txt"
     then
       return
     fi

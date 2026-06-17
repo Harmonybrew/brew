@@ -79,9 +79,9 @@ homebrew-trusted-items() {
     $tap
   '
 
-  if ! jq="$(type -P jq)" && [[ -n "${HOMEBREW_PATH:-}" ]]
+  if ! jq="$(whence -p jq)" && [[ -n "${HOMEBREW_PATH:-}" ]]
   then
-    jq="$(PATH="${HOMEBREW_PATH}" type -P jq)"
+    jq="$(PATH="${HOMEBREW_PATH}" whence -p jq)"
   fi
   [[ -x "${jq}" ]] || return 1
 
@@ -182,23 +182,23 @@ homebrew-items-paths() {
   then
     find_args=("-E" "${HOMEBREW_REPOSITORY}/Library/Taps")
   else
-    find_args=("${HOMEBREW_REPOSITORY}/Library/Taps" "-regextype" "posix-extended")
+    find_args=("${HOMEBREW_REPOSITORY}/Library/Taps")
   fi
 
   # HOMEBREW_REPOSITORY is set by brew.sh
   # shellcheck disable=SC2154
   [[ -d "${HOMEBREW_REPOSITORY}/Library/Taps" ]] || return
-  find "${find_args[@]}" \
+  find "${(@)find_args}" \
     -type d \( \
-    -regex "${find_exclude_filter}" -o \
-    -name cmd -o \
-    -name .github -o \
-    \( -name lib -a ! -path '*/Formula/*' -a ! -path '*/Casks/*' \) -o \
-    -name spec -o \
-    -name vendor -o \
-    -name .git \
+      -path "${find_exclude_filter}" -o \
+      -name cmd -o \
+      -name .github -o \
+      \( -name lib -a ! -path '*/Formula/*' -a ! -path '*/Casks/*' \) -o \
+      -name spec -o \
+      -name vendor -o \
+      -name .git \
     \) \
-    -prune -false -o -path "${find_include_filter}"
+    -prune -o -path "${find_include_filter}" -print
 }
 
 homebrew-tap-trust-required() {

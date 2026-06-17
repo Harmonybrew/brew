@@ -251,7 +251,7 @@ module Utils
 
       sig { returns(T::Boolean) }
       def linux?
-        system == :linux
+        system == :linux || system == :ohos
       end
 
       sig { returns(T::Boolean) }
