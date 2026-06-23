@@ -13,16 +13,14 @@ RSpec.describe Homebrew::Livecheck::Strategy::Hackage do
     }
   end
   let(:non_hackage_url) { "https://brew.sh/test" }
-
   let(:generated) do
     {
       url:   "https://hackage.haskell.org/package/abc/src/",
       regex: %r{<h3>abc-(.*?)/?</h3>}i,
     }
   end
-
   let(:content) do
-    <<~EOS
+    <<~HTML
       <!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd">
       <html xmlns="http://www.w3.org/1999/xhtml">
       <head>
@@ -48,9 +46,8 @@ RSpec.describe Homebrew::Livecheck::Strategy::Hackage do
         </div>
       </body>
       </html>
-    EOS
+    HTML
   end
-
   let(:matches) { ["1.2.3"] }
 
   describe "::match?" do

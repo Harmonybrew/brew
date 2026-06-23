@@ -1,5 +1,5 @@
 ---
-last_review_date: "2026-04-10"
+last_review_date: "2026-06-10"
 ---
 
 # FAQ (Frequently Asked Questions)
@@ -33,7 +33,7 @@ Or upgrade a specific formula with:
 
 To stop something from being updated/upgraded:
 
-    brew pin <formula>
+    brew pin <formula_or_cask>
 
 If you also do not want Homebrew to automatically learn about newer versions until you choose to, disable auto-updating entirely:
 
@@ -41,11 +41,13 @@ If you also do not want Homebrew to automatically learn about newer versions unt
 
 For the tradeoffs and alternatives, see [Locking installed formulae at specific versions](Versions.md#locking-installed-formulae-at-specific-versions).
 
-To allow that formulae to update again:
+To allow that package to update again:
 
-    brew unpin <formula>
+    brew unpin <formula_or_cask>
 
 Note that pinned, outdated formulae that another formula depends on need to be upgraded when required, as we do not allow formulae to be built against outdated versions. If this is not desired, see [Locking installed formulae at specific versions](Versions.md#locking-installed-formulae-at-specific-versions) instead.
+
+Pinned casks are skipped by `brew upgrade`, but an app’s own updater may still update it outside Homebrew.
 
 ## How do I uninstall Homebrew?
 
@@ -134,6 +136,7 @@ Homebrew refuses to work using sudo.
 You should only ever sudo a tool you trust. Of course, you can trust Homebrew 😉 — but do you trust the multi-megabyte Makefile that Homebrew runs? Developers often understand C++ far better than they understand `make` syntax. It’s too high a risk to sudo such stuff. It could modify (or upload) any files on your system. And indeed, we’ve seen some build scripts try to modify `/usr` even when the prefix was specified as something else entirely.
 
 We use the macOS sandbox to stop this but this doesn't work when run as the `root` user (which also has read and write access to almost everything on the system).
+The sandbox is part of Homebrew's wider [Software Supply Chain Security](Supply-Chain-Security.md) measures.
 
 Did you `chown root /Applications/TextMate.app`? Probably not. So is it that important to `chown root wget`?
 
@@ -244,10 +247,10 @@ When software uses its built-in mechanisms to upgrade itself, it happens without
 
 There are a few ideas to fix this problem:
 
-* Try to prevent the software’s automated updates. It wouldn’t be a universal solution and may cause it to break. Most software on Homebrew Cask is closed-source, so we’d be guessing. This is also why pinning casks to a version isn’t available.
+* Try to prevent the software’s automated updates. `brew pin <cask>` can prevent Homebrew from upgrading a cask, but it does not disable an app’s own updater. Most software on Homebrew Cask is closed-source, so trying to control that for every app would be guesswork.
 * Try to extract the installed software’s version and compare it to the cask, deciding what to do at that time. It’d be a complicated solution that would break other parts of our methodology, such as using versions to interpolate `url` values (a definite win for maintainability). This solution also isn’t universal, as many software developers are inconsistent in their versioning schemes (and app bundles are meant to have two version strings) and it doesn’t work for all types of software we support.
 
-So we let software be. Anything installed with Homebrew Cask should behave the same as if it were installed manually. But since we also want to support software that doesn’t self-upgrade, we add [`auto_updates true`](https://github.com/Homebrew/homebrew-cask/blob/aa461148bbb5119af26b82cccf5003e2b4e50d95/Casks/a/alfred.rb#L18) to casks for software that does. These casks may still be skipped by `brew upgrade` unless you explicitly include them. You can also set `HOMEBREW_UPGRADE_AUTO_UPDATES_CASKS=1` so Homebrew will try to upgrade them automatically when it can detect that the version currently installed in the user’s `appdir` is older than the latest version in the tap. This will become the default behavior in Homebrew 5.2.0.
+So we let software be. Anything installed with Homebrew Cask should behave the same as if it were installed manually. But since we also want to support software that doesn’t self-upgrade, we add [`auto_updates true`](https://github.com/Homebrew/homebrew-cask/blob/aa461148bbb5119af26b82cccf5003e2b4e50d95/Casks/a/alfred.rb#L18) to casks for software that does. When Homebrew can detect that the version currently installed in the user’s `appdir` is older than the latest version in the tap, `brew upgrade` will try to upgrade these casks automatically. To disable this default behaviour, set `HOMEBREW_NO_UPGRADE_AUTO_UPDATES_CASKS=1`.
 
 Casks which use [`version :latest`](Cask-Cookbook.md#special-value-latest) are also excluded, because we have no way to track their installed version. It helps to ask the developers of such software to provide versioned releases (i.e. include the version in the path of the download `url`).
 
@@ -260,6 +263,20 @@ Or use the `--greedy` switch:
     brew upgrade --greedy
 
 Refer to the `upgrade` section of the [`brew` manual page](Manpage.md) for more details.
+
+## Why don't you rewrite Homebrew in Rust to make it faster?
+
+[We tried](https://github.com/Homebrew/brew-rs/blob/main/README.md).
+We built `brew-rs`, a Rust frontend, and benchmarked it against Ruby with zero delegation back to Ruby and cold-cache I/O included.
+Rust did win some narrow operations: it was faster at fetching batches of bottles, especially with a warm archive cache.
+But fetching is not where users spend their time.
+
+For `brew install`, the operation people actually care about, Ruby was faster on representative comparisons.
+A real install does far more than fetch a file: it resolves metadata, pours bottles, links files, writes tabs, runs postinstall and preserves Homebrew's existing semantics.
+The Rust frontend only looked faster when it skipped that work or delegated it back to Ruby, and delegating defeats the point.
+
+So a rewrite would mean reimplementing the Cellar layout, tabs, links, caveats, postinstall, cask behaviour, source fallback and tap logic in another language for little or no gain on the path that matters.
+The performance work that does help is happening in Ruby: starting useful network and disk I/O sooner, using API-backed bottle metadata earlier and trimming overhead in simple bottle fetch paths without duplicating install semantics in a second frontend.
 
 ## Why do my cask apps lose their Dock position / Launchpad position / permission settings when I run `brew upgrade`?
 

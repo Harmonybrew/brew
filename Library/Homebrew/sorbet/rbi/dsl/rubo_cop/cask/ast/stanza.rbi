@@ -103,6 +103,9 @@ class RuboCop::Cask::AST::Stanza
   def on_catalina?; end
 
   sig { returns(T::Boolean) }
+  def on_golden_gate?; end
+
+  sig { returns(T::Boolean) }
   def on_intel?; end
 
   sig { returns(T::Boolean) }
@@ -136,7 +139,13 @@ class RuboCop::Cask::AST::Stanza
   def postflight?; end
 
   sig { returns(T::Boolean) }
+  def postflight_steps?; end
+
+  sig { returns(T::Boolean) }
   def preflight?; end
+
+  sig { returns(T::Boolean) }
+  def preflight_steps?; end
 
   sig { returns(T::Boolean) }
   def prefpane?; end
@@ -175,7 +184,13 @@ class RuboCop::Cask::AST::Stanza
   def uninstall_postflight?; end
 
   sig { returns(T::Boolean) }
+  def uninstall_postflight_steps?; end
+
+  sig { returns(T::Boolean) }
   def uninstall_preflight?; end
+
+  sig { returns(T::Boolean) }
+  def uninstall_preflight_steps?; end
 
   sig { returns(T::Boolean) }
   def url?; end

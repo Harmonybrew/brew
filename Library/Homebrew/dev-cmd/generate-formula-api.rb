@@ -2,6 +2,8 @@
 # frozen_string_literal: true
 
 require "abstract_command"
+require "api"
+require "executables_db"
 require "fileutils"
 require "formula"
 
@@ -24,6 +26,8 @@ module Homebrew
                description: "Generate API data without writing it to files."
 
         named_args :none
+
+        hide_from_man_page!
       end
 
       sig { override.void }
@@ -36,6 +40,15 @@ module Homebrew
           FileUtils.rm_rf directories + ["_data/formula_canonical.json"]
           FileUtils.mkdir_p directories
         end
+
+        executables_path = Pathname("api/internal/executables.txt")
+        # Use the existing executables database as the API generation source.
+        # It is generated from GitHub Packages metadata, not generated API JSON.
+        if !args.dry_run? &&
+           !Homebrew::API.download_executables_file_from_github_packages!(executables_path)
+          odie "Failed to download #{executables_path}"
+        end
+        executables = ExecutablesDB.new(executables_path.to_s).to_hash
 
         Homebrew.with_no_api_env do
           tap_migrations_json = JSON.dump(tap.tap_migrations)
@@ -51,6 +64,7 @@ module Homebrew
               formula = Formulary.factory(name)
               name = formula.name
               all_formulae[name] = formula.to_hash_with_variations
+              all_formulae[name]["executables"] = executables[name] if executables.key?(name)
               json = JSON.pretty_generate(all_formulae[name])
               html_template_name = html_template(name)
 
@@ -68,23 +82,6 @@ module Homebrew
           canonical_json = JSON.pretty_generate(tap.formula_renames.merge(tap.alias_table))
           File.write("_data/formula_canonical.json", "#{canonical_json}\n") unless args.dry_run?
 
-          OnSystem::VALID_OS_ARCH_TAGS.each do |bottle_tag|
-            formulae = all_formulae.to_h do |name, hash|
-              hash = Homebrew::API::Formula::FormulaStructGenerator.generate_formula_struct_hash(hash, bottle_tag:)
-                                                                   .serialize(bottle_tag:)
-              [name, hash]
-            end
-
-            json_contents = {
-              formulae:,
-              aliases:        tap.alias_table,
-              renames:        tap.formula_renames,
-              tap_git_head:   tap.git_head,
-              tap_migrations: tap.tap_migrations,
-            }
-
-            File.write("api/internal/formula.#{bottle_tag}.json", JSON.generate(json_contents)) unless args.dry_run?
-          end
         end
       end
 

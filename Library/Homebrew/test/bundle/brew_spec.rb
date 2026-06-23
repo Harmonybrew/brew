@@ -1,4 +1,4 @@
-# typed: false
+# typed: true
 # frozen_string_literal: true
 
 require "bundle"
@@ -7,6 +7,7 @@ require "bundle/brew_services"
 require "tsort"
 require "formula"
 require "tab"
+require "trust"
 require "utils/bottles"
 
 RSpec.describe Homebrew::Bundle::Brew do
@@ -181,7 +182,7 @@ RSpec.describe Homebrew::Bundle::Brew do
 
       it "exits on cyclic exceptions" do
         expect(Formula).to receive(:installed).and_return([foo, bar, baz])
-        expect_any_instance_of(described_class::Topo).to receive(:tsort).and_raise(
+        expect_any_instance_of(Homebrew::Bundle::Brew::Topo).to receive(:tsort).and_raise(
           TSort::Cyclic,
           'topological sort failed: ["foo", "bar"]',
         )
@@ -230,13 +231,14 @@ RSpec.describe Homebrew::Bundle::Brew do
                           used_options:         []),
         )
         allow(Utils).to receive(:safe_popen_read).and_return("[]")
-        expected = <<~EOS
+        expected = <<~RUBY
           # barfoo
           brew "bar"
-          brew "bazzles/bizzles/baz", link: false
+          brew "bazzles/bizzles/baz", link: false, trusted: true
           # foobar
           brew "qux/quuz/foo"
-        EOS
+        RUBY
+        allow(Homebrew::Trust).to receive(:trusted_entries).with(:formula).and_return(["bazzles/bizzles/baz"])
         expect(dumper.dump(describe: true)).to eql(expected.chomp)
       end
     end
@@ -276,10 +278,17 @@ RSpec.describe Homebrew::Bundle::Brew do
     let(:installer) { described_class.new(formula_name, options) }
 
     before do
+      # Clear the class-level formula cache so a hash memoised by an earlier
+      # example (e.g. without conflicts) doesn't leak into this one.
+      described_class.reset!
+
       # don't try to load gcc/glibc
       allow(DevelopmentTools).to receive_messages(needs_libc_formula?: false, needs_compiler_formula?: false)
 
-      stub_formula_loader formula(formula_name) { url "mysql-1.0" }
+      stub_formula_loader formula(formula_name) {
+        T.bind(self, T.class_of(Formula))
+        url "mysql-1.0"
+      }
     end
 
     context "when the formula is installed" do
@@ -449,6 +458,7 @@ RSpec.describe Homebrew::Bundle::Brew do
       context "when the conflicts_with option is provided" do
         before do
           stub_formula_loader formula(formula_name) {
+            T.bind(self, T.class_of(Formula))
             url "mysql-1.0"
             conflicts_with "mysql55"
           }
@@ -576,6 +586,31 @@ RSpec.describe Homebrew::Bundle::Brew do
       end
     end
 
+    context "when the trusted option is true" do
+      let(:tapped_name) { "foo/bar/baz" }
+
+      before do
+        allow_any_instance_of(described_class).to receive_messages(installed?: false, resolve_conflicts!: true,
+                                                                   install_formula!: true)
+      end
+
+      it "trusts the formula before installing the tap that loads it" do
+        order = []
+        tap = instance_double(Tap, ensure_installed!: nil)
+        allow(Tap).to receive(:with_formula_name).with(tapped_name).and_return([tap, "baz"])
+        allow(tap).to receive(:ensure_installed!) { order << :tap }
+        allow(Homebrew::Trust).to receive(:trust!).with(:formula, tapped_name) { order << :trust }
+        described_class.install!(tapped_name, trusted: true)
+        expect(order).to eq([:trust, :tap])
+      end
+
+      it "does not trust an unqualified formula name" do
+        allow(Tap).to receive(:with_formula_name).and_return(nil)
+        expect(Homebrew::Trust).not_to receive(:trust!)
+        described_class.install!("baz", trusted: true)
+      end
+    end
+
     describe ".outdated_formulae" do
       it "calls Homebrew" do
         described_class.reset!
@@ -608,6 +643,7 @@ RSpec.describe Homebrew::Bundle::Brew do
       before do
         described_class.reset!
         allow_any_instance_of(Formula).to receive(:outdated?).and_return(true)
+        allow(Formula).to receive(:installed_formula_names).and_return(%w[foo bar])
         allow(described_class).to receive_messages(outdated_formulae: %w[bar], formulae: [
           {
             name:         "foo",
@@ -628,8 +664,14 @@ RSpec.describe Homebrew::Bundle::Brew do
             requirements: [],
           },
         ])
-        stub_formula_loader formula("foo") { url "foo-1.0" }
-        stub_formula_loader formula("bar") { url "bar-1.0" }
+        stub_formula_loader formula("foo") {
+          T.bind(self, T.class_of(Formula))
+          url "foo-1.0"
+        }
+        stub_formula_loader formula("bar") {
+          T.bind(self, T.class_of(Formula))
+          url "bar-1.0"
+        }
       end
 
       it "returns result" do
@@ -637,6 +679,41 @@ RSpec.describe Homebrew::Bundle::Brew do
         expect(described_class.formula_installed_and_up_to_date?("foobar")).to be(true)
         expect(described_class.formula_installed_and_up_to_date?("bar")).to be(false)
         expect(described_class.formula_installed_and_up_to_date?("baz")).to be(false)
+      end
+    end
+
+    describe ".formula_installed_and_up_to_date? with an untrusted tap formula" do
+      before do
+        described_class.reset!
+        allow(Homebrew::EnvConfig).to receive(:require_tap_trust?).and_return(true)
+        allow(Formula).to receive(:installed_formula_names).and_return(["php@7.2"])
+        allow(Homebrew::Trust).to receive(:trusted?).with(:formula, "shivammathur/php/php@7.2").and_return(false)
+      end
+
+      it "warns and marks the formula actionable without loading it" do
+        expect(Formula).not_to receive(:installed)
+        expect(Formula).not_to receive(:[])
+        expect { expect(described_class.formula_installed_and_up_to_date?("shivammathur/php/php@7.2")).to be(false) }
+          .to output(/Cannot check whether.*not trusted/).to_stderr
+      end
+
+      it "does not warn when upgrades are disabled" do
+        expect(Formula).not_to receive(:installed)
+        expect(Formula).not_to receive(:[])
+        expect do
+          expect(described_class.formula_installed_and_up_to_date?("shivammathur/php/php@7.2",
+                                                                   no_upgrade: true)).to be(true)
+        end
+          .not_to output.to_stderr
+      end
+
+      it "detects missing formulae without loading the formula" do
+        allow(Formula).to receive(:installed_formula_names).and_return([])
+
+        expect(Formula).not_to receive(:installed)
+        expect(Formula).not_to receive(:[])
+        expect { expect(described_class.formula_installed_and_up_to_date?("shivammathur/php/php@7.2")).to be(false) }
+          .not_to output.to_stderr
       end
     end
 
@@ -748,8 +825,10 @@ RSpec.describe Homebrew::Bundle::Brew do
           expect(described_class.new(formula_name).start_service_needed?).to be(false)
           expect(described_class.new(formula_name, start_service: true).start_service_needed?).to be(false)
           expect(described_class.new(formula_name, restart_service: true).start_service_needed?).to be(false)
-          expect(described_class.new(formula_name, restart_service: :changed).start_service_needed?).to be(false)
-          expect(described_class.new(formula_name, restart_service: :always).start_service_needed?).to be(false)
+          expect(described_class.new(formula_name,
+                                     restart_service: :changed).start_service_needed?).to be(false)
+          expect(described_class.new(formula_name,
+                                     restart_service: :always).start_service_needed?).to be(false)
         end
       end
 
@@ -762,7 +841,8 @@ RSpec.describe Homebrew::Bundle::Brew do
           expect(described_class.new(formula_name).start_service_needed?).to be(false)
           expect(described_class.new(formula_name, start_service: true).start_service_needed?).to be(true)
           expect(described_class.new(formula_name, restart_service: true).start_service_needed?).to be(true)
-          expect(described_class.new(formula_name, restart_service: :changed).start_service_needed?).to be(true)
+          expect(described_class.new(formula_name,
+                                     restart_service: :changed).start_service_needed?).to be(true)
           expect(described_class.new(formula_name, restart_service: :always).start_service_needed?).to be(true)
         end
       end
@@ -804,8 +884,10 @@ RSpec.describe Homebrew::Bundle::Brew do
 
         specify do
           expect(described_class.new(formula_name, restart_service: true).restart_service_needed?).to be(false)
-          expect(described_class.new(formula_name, restart_service: :always).restart_service_needed?).to be(true)
-          expect(described_class.new(formula_name, restart_service: :changed).restart_service_needed?).to be(false)
+          expect(described_class.new(formula_name,
+                                     restart_service: :always).restart_service_needed?).to be(true)
+          expect(described_class.new(formula_name,
+                                     restart_service: :changed).restart_service_needed?).to be(false)
         end
       end
 
@@ -816,8 +898,10 @@ RSpec.describe Homebrew::Bundle::Brew do
 
         specify do
           expect(described_class.new(formula_name, restart_service: true).restart_service_needed?).to be(true)
-          expect(described_class.new(formula_name, restart_service: :always).restart_service_needed?).to be(true)
-          expect(described_class.new(formula_name, restart_service: :changed).restart_service_needed?).to be(true)
+          expect(described_class.new(formula_name,
+                                     restart_service: :always).restart_service_needed?).to be(true)
+          expect(described_class.new(formula_name,
+                                     restart_service: :changed).restart_service_needed?).to be(true)
         end
       end
     end

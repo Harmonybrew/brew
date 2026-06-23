@@ -4,8 +4,10 @@
 require "tempfile"
 require "utils/shell"
 require "hardware"
+require "os/linux"
 require "os/linux/glibc"
 require "os/linux/kernel"
+require "sandbox"
 
 module OS
   module Linux
@@ -165,6 +167,53 @@ module OS
 
             #{support_tier_message(tier: 3)}
           EOS
+        end
+
+        sig { returns(T.nilable(String)) }
+        def check_linux_sandbox
+          return unless Homebrew::EnvConfig.sandbox_linux?
+          return if OS::Linux.inside_docker?
+
+          state = ::Sandbox.state
+          return if [:disabled, :available].include?(state)
+
+          reason = ::Sandbox.failure_reason || "The Linux sandbox is not available."
+          lines = case state
+          when :missing
+            missing_lines = [
+              reason,
+              "",
+              "Install Bubblewrap and ensure a rootless `bwrap` executable is available on `PATH`.",
+            ]
+            if (install_command = ::Sandbox.sandbox_install_command)
+              missing_lines.push("", "On this system, install it with:", "  #{install_command}")
+            end
+            missing_lines
+          when :setuid
+            [
+              reason,
+              "",
+              "Homebrew's Linux sandbox requires a rootless `bwrap` executable.",
+              "Install a non-setuid Bubblewrap or put it earlier on `PATH`.",
+            ]
+          when :unavailable
+            [
+              reason,
+              "",
+              "Homebrew's Linux sandbox requires rootless Bubblewrap and unprivileged",
+              "user namespaces. Run `sudo brew setup-sandbox` or check and update this system configuration:",
+              *::Sandbox.configuration_command_messages,
+            ]
+          else
+            [reason]
+          end
+
+          "#{[
+            *lines,
+            "",
+            "As a final workaround, disable the Linux sandbox:",
+            "  export HOMEBREW_NO_SANDBOX_LINUX=1",
+          ].join("\n")}\n"
         end
 
         sig { returns(T.nilable(String)) }

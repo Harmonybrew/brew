@@ -1,4 +1,4 @@
-# typed: false
+# typed: true
 # frozen_string_literal: true
 
 require "utils"
@@ -62,6 +62,20 @@ RSpec.describe Utils do
 
     it "returns nil for tap names" do
       expect(described_class.tap_from_full_name("homebrew/core")).to be_nil
+    end
+  end
+
+  describe ".full_name?" do
+    it "is true for a fully-qualified name" do
+      expect(described_class.full_name?("homebrew/core/wget")).to be(true)
+    end
+
+    it "is false for an unqualified name" do
+      expect(described_class.full_name?("wget")).to be(false)
+    end
+
+    it "is false for a tap name" do
+      expect(described_class.full_name?("homebrew/core")).to be(false)
     end
   end
 

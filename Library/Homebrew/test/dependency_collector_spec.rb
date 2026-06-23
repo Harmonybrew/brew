@@ -1,12 +1,12 @@
-# typed: false
+# typed: true
 # frozen_string_literal: true
 
 require "dependency_collector"
 
 RSpec.describe DependencyCollector do
-  alias_matcher :be_a_build_requirement, :be_build
-
   subject(:collector) { described_class.new }
+
+  alias_matcher :be_a_build_requirement, :be_build
 
   def find_dependency(name)
     collector.deps.find { |dep| dep.name == name }
@@ -94,6 +94,10 @@ RSpec.describe DependencyCollector do
 
     it "raises a TypeError for unknown classes" do
       expect { collector.add(Class.new) }.to raise_error(TypeError)
+    end
+
+    it "raises an ArgumentError for a removed codesign requirement" do
+      expect { collector.add(:codesign) }.to raise_error(ArgumentError, "Unsupported special dependency: :codesign")
     end
 
     it "raises a TypeError for unknown Types" do

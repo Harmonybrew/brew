@@ -2,6 +2,7 @@
 # frozen_string_literal: true
 
 require "cache_store"
+require "formula_versions"
 
 #
 # {DescriptionCacheStore} provides methods to fetch and mutate formula descriptions used
@@ -35,7 +36,7 @@ class DescriptionCacheStore < CacheStore
   #
   # @return [nil]
   sig { params(eval_all: T::Boolean).void }
-  def populate_if_empty!(eval_all: Homebrew::EnvConfig.eval_all?)
+  def populate_if_empty!(eval_all: Homebrew::EnvConfig.tap_trust_configured?)
     return unless eval_all
     return unless database.empty?
 
@@ -48,7 +49,7 @@ class DescriptionCacheStore < CacheStore
   # @return [nil]
   sig { params(report: ReporterHub).void }
   def update_from_report!(report)
-    unless Homebrew::EnvConfig.eval_all?
+    unless Homebrew::EnvConfig.tap_trust_configured?
       database.clear!
       return
     end
@@ -71,7 +72,7 @@ class DescriptionCacheStore < CacheStore
   # @return [nil]
   sig { params(formula_names: T::Array[String]).void }
   def update_from_formula_names!(formula_names)
-    unless Homebrew::EnvConfig.eval_all?
+    unless Homebrew::EnvConfig.tap_trust_configured?
       database.clear!
       return
     end
@@ -79,7 +80,7 @@ class DescriptionCacheStore < CacheStore
 
     formula_names.each do |name|
       update!(name, Formula[name].desc)
-    rescue FormulaUnavailableError, *FormulaVersions::IGNORED_EXCEPTIONS
+    rescue FormulaUnavailableError, Homebrew::UntrustedTapError, *FormulaVersions::IGNORED_EXCEPTIONS
       delete!(name)
     end
   end

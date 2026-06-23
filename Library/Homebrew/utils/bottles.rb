@@ -51,7 +51,7 @@ module Utils
 
       sig { params(filename: String).returns(T::Array[String]) }
       def extname_tag_rebuild(filename)
-        HOMEBREW_BOTTLES_EXTNAME_REGEX.match(filename).to_a
+        HOMEBREW_BOTTLES_EXTNAME_REGEX.match(filename).to_a.map(&:to_s)
       end
 
       sig { params(bottle_file: Pathname).returns(T.nilable(String)) }
@@ -177,6 +177,15 @@ module Utils
         new(system:, arch:)
       end
 
+      sig { params(arg: T.nilable(Symbol), os: Symbol, arch: Symbol).returns(T.attached_class) }
+      def self.from_arg(arg, os:, arch:)
+        if arg
+          from_symbol(arg)
+        else
+          new(system: os, arch:)
+        end
+      end
+
       sig { params(system: Symbol, arch: Symbol).void }
       def initialize(system:, arch:)
         @system = system
@@ -242,7 +251,7 @@ module Utils
 
       sig { returns(T::Boolean) }
       def linux?
-        system == :linux
+        system == :linux || system == :ohos
       end
 
       sig { returns(T::Boolean) }

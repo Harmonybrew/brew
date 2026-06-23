@@ -1,4 +1,4 @@
-# typed: false
+# typed: strict
 # frozen_string_literal: true
 
 require "test_bot"
@@ -14,6 +14,14 @@ RSpec.describe Homebrew::TestBot::Test do
       step = test_instance.send(:test, "git", "-C", Pathname.new("/some/path"), "status")
 
       expect(step.command).to eq(["git", "-C", "/some/path", "status"])
+      expect(step).to be_passed
+    end
+
+    it "allows nil environment values" do
+      test_instance = described_class.new(dry_run: true)
+
+      step = test_instance.send(:test, "brew", "install", env: { "HOMEBREW_DEVELOPER" => nil })
+
       expect(step).to be_passed
     end
   end

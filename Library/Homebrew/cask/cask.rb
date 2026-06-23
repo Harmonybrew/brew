@@ -9,6 +9,7 @@ require "cask/metadata"
 require "cask/tab"
 require "utils/output"
 require "api_hashable"
+require "trust"
 
 module Cask
   # An instance of a cask.
@@ -52,13 +53,16 @@ module Cask
 
     sig { params(eval_all: T::Boolean).returns(T::Array[Cask]) }
     def self.all(eval_all: false)
-      if !eval_all && !Homebrew::EnvConfig.eval_all?
-        raise ArgumentError, "Cask::Cask#all cannot be used without `--eval-all` or `HOMEBREW_EVAL_ALL=1`"
+      if !eval_all && !Homebrew::EnvConfig.tap_trust_configured?
+        raise ArgumentError,
+              "Cask::Cask#all cannot be used without `HOMEBREW_REQUIRE_TAP_TRUST=1` or " \
+              "`HOMEBREW_NO_REQUIRE_TAP_TRUST=1`"
       end
 
       # Load core casks from tokens so they load from the API when the core cask is not tapped.
       tokens_and_files = CoreCaskTap.instance.cask_tokens
       tokens_and_files += Tap.reject(&:core_cask_tap?).flat_map(&:cask_files)
+                             .then { |files| Homebrew::Trust.trusted_cask_files(files) }
       tokens_and_files.filter_map do |token_or_file|
         CaskLoader.load(token_or_file)
       rescue CaskUnreadableError => e
@@ -128,6 +132,13 @@ module Cask
     sig { returns(T::Boolean) }
     def loaded_from_internal_api? = @loaded_from_internal_api
 
+    sig { returns(T.any(String, Pathname)) }
+    def reloadable_ref
+      return full_name if loaded_from_api?
+
+      sourcefile_path || raise("unexpected nil cask sourcefile_path")
+    end
+
     sig { returns(T.nilable(T::Hash[String, T.untyped])) }
     attr_reader :api_source
 
@@ -152,17 +163,33 @@ module Cask
       refresh
     end
 
-    sig { params(skip_implicit_dependency: T::Boolean).void }
-    def refresh(skip_implicit_dependency: false)
+    sig { void }
+    def refresh
       @dsl = T.let(DSL.new(self), T.nilable(DSL))
-      @contains_os_specific_artifacts = nil
       return unless @block
 
       dsl!.instance_eval(&@block)
-      dsl!.add_implicit_macos_dependency unless skip_implicit_dependency
       dsl!.language_eval
     rescue NoMethodError => e
       raise CaskInvalidError.new(token, e.message), e.backtrace
+    end
+
+    # Refresh the cask as evaluated on `tag` and yield. Returns `nil` instead of
+    # raising when the cask has `on_system` blocks that omit the tag.
+    sig {
+      type_parameters(:U)
+        .params(tag: ::Utils::Bottles::Tag, _block: T.proc.returns(T.type_parameter(:U)))
+        .returns(T.nilable(T.type_parameter(:U)))
+    }
+    def refresh_for_tag(tag, &_block)
+      Homebrew::SimulateSystem.with(os: tag.system, arch: tag.arch) do
+        refresh
+        yield
+      end
+    rescue CaskInvalidError, CaskUnreadableError
+      raise unless on_system_blocks_exist?
+
+      nil
     end
 
     def_delegators :@dsl, *::Cask::DSL::DSL_METHODS
@@ -203,6 +230,9 @@ module Cask
     end
 
     sig { returns(T::Boolean) }
+    def any_version_installed? = installed?
+
+    sig { returns(T::Boolean) }
     def font?
       artifacts.all?(Artifact::Font)
     end
@@ -210,64 +240,13 @@ module Cask
     sig { returns(T::Boolean) }
     def supports_linux?
       return true if depends_on.requires_linux?
-      return false if depends_on.requires_macos?
 
-      if depends_on.macos_set_in_block?
-        return false if contains_os_specific_artifacts?
-
-        return true
-      end
-
-      return true if font?
-
-      # Cache the os value before contains_os_specific_artifacts? refreshes the cask
-      # (the refresh clears @dsl.os in generic/non-OS-specific contexts)
-      os_value = dsl!.os
-
-      return false if contains_os_specific_artifacts?
-
-      # Casks with OS-specific blocks rely on the os stanza for Linux support
-      return os_value.present? if dsl!.on_os_blocks_exist?
-
-      # Platform-agnostic casks: reject macOS-only artifacts and manual installers
-      artifacts.none? do |a|
-        Artifact::MACOS_ONLY_ARTIFACTS.include?(a.class) ||
-          (a.is_a?(Artifact::Installer) && a.manual_install)
-      end
+      !depends_on.requires_macos?
     end
 
     sig { returns(T::Boolean) }
     def supports_macos?
-      return false if depends_on.requires_linux?
-
-      true
-    end
-
-    sig { returns(T::Boolean) }
-    def contains_os_specific_artifacts?
-      return false unless @dsl&.on_system_blocks_exist?
-
-      return @contains_os_specific_artifacts unless @contains_os_specific_artifacts.nil?
-
-      any_loaded = T.let(false, T::Boolean)
-      OnSystem::VALID_OS_ARCH_TAGS.each do |bottle_tag|
-        Homebrew::SimulateSystem.with_tag(bottle_tag) do
-          refresh(skip_implicit_dependency: true)
-
-          any_loaded = true if artifacts.any? do |artifact|
-            (bottle_tag.linux? && ::Cask::Artifact::MACOS_ONLY_ARTIFACTS.include?(artifact.class)) ||
-            (bottle_tag.macos? && ::Cask::Artifact::LINUX_ONLY_ARTIFACTS.include?(artifact.class))
-          end
-        end
-      rescue CaskInvalidError
-        # Invalid for this OS/arch tag; treat as having no OS-specific artifacts.
-        next
-      ensure
-        refresh(skip_implicit_dependency: true)
-      end
-
-      @contains_os_specific_artifacts = T.let(any_loaded, T.nilable(T::Boolean))
-      any_loaded
+      !depends_on.requires_linux?
     end
 
     # The caskfile is needed during installation when there are
@@ -328,6 +307,48 @@ module Cask
 
       # <caskroom_path>/.metadata/<version>/<timestamp>/Casks/<token>.{rb,json} -> <version>
       installed_caskfile.dirname.dirname.dirname.basename.to_s
+    end
+
+    sig { void }
+    def pin
+      return unless (installed_version = self.installed_version)
+
+      versioned_path = caskroom_path/installed_version
+      return unless versioned_path.exist?
+
+      HOMEBREW_PINNED_CASKS.mkpath
+      return if pinned?
+
+      pin_path.unlink if pin_path.file? || pin_path.symlink?
+      pin_path.make_relative_symlink(versioned_path)
+    end
+
+    sig { void }
+    def unpin
+      pin_path.unlink if pin_path.symlink?
+      HOMEBREW_PINNED_CASKS.rmdir_if_possible
+    end
+
+    sig { returns(T::Boolean) }
+    def pinned?
+      pin_path.symlink? && pin_path.exist?
+    end
+
+    sig { returns(T::Boolean) }
+    def pinnable?
+      return false unless (installed_version = self.installed_version)
+
+      (caskroom_path/installed_version).exist?
+    end
+
+    sig { returns(T.nilable(String)) }
+    def pinned_version
+      pin_path.resolved_path.basename.to_s if pinned?
+    end
+
+    sig { returns(Pathname) }
+    def pin_path
+      HOMEBREW_PINNED_CASKS/token
     end
 
     sig { returns(T.nilable(String)) }
@@ -445,9 +466,13 @@ module Cask
           name:               token,
           installed_versions: [installed_version],
           current_version:    version,
+          pinned:             pinned?,
+          pinned_version:,
         }
       else
-        "#{token} (#{installed_version}) != #{version}"
+        pinned = " [pinned at #{pinned_version}]" if pinned?
+
+        "#{token} (#{installed_version}) != #{version}#{pinned}"
       end
     end
 
@@ -538,6 +563,8 @@ module Cask
         "installed_time"                  => install_time&.to_i,
         "bundle_version"                  => bundle_long_version,
         "bundle_short_version"            => bundle_short_version,
+        "pinned"                          => pinned?,
+        "pinned_version"                  => pinned_version,
         "outdated"                        => outdated?,
         "sha256"                          => sha256,
         "artifacts"                       => artifacts_list,
@@ -567,7 +594,7 @@ module Cask
       }
     end
 
-    HASH_KEYS_TO_SKIP = T.let(%w[outdated installed versions].freeze, T::Array[String])
+    HASH_KEYS_TO_SKIP = T.let(%w[outdated installed pinned pinned_version versions].freeze, T::Array[String])
     private_constant :HASH_KEYS_TO_SKIP
 
     AUTO_UPDATES_BAD_BUNDLE_VERSIONS = %w[0 0.0].freeze
@@ -589,7 +616,7 @@ module Cask
       if dsl!.on_system_blocks_exist?
         begin
           OnSystem::VALID_OS_ARCH_TAGS.each do |bottle_tag|
-            next if bottle_tag.linux? && dsl!.os.nil?
+            next if bottle_tag.linux? && dsl!.os.nil? && !dsl!.sha256_set_for_linux?
 
             macos_requirements = [depends_on.macos, depends_on.maximum_macos].compact
             next if bottle_tag.macos? &&
@@ -597,9 +624,7 @@ module Cask
                     !dsl!.depends_on_set_in_block? &&
                     macos_requirements.any? { |requirement| !requirement.allows?(bottle_tag.to_macos_version) }
 
-            Homebrew::SimulateSystem.with_tag(bottle_tag) do
-              refresh
-
+            refresh_for_tag(bottle_tag) do
               to_h.each do |key, value|
                 next if HASH_KEYS_TO_SKIP.include? key
                 next if value.to_s == hash[key].to_s
@@ -634,7 +659,12 @@ module Cask
           uninstall_artifact = artifact.respond_to?(:uninstall_phase) || artifact.respond_to?(:post_uninstall_phase)
           next if uninstall_only && !zap_artifact && !uninstall_artifact
 
-          { artifact.class.dsl_key => artifact.to_args }
+          entry = T.let(
+            { artifact.class.dsl_key => artifact.to_args },
+            T::Hash[Symbol, T.any(String, T::Array[T.anything])],
+          )
+          entry[:target] = artifact.target.to_s if !uninstall_only && artifact.is_a?(Artifact::Relocated)
+          entry
         end
       end
     end
@@ -718,6 +748,16 @@ module Cask
       installed_short_version = nil if AUTO_UPDATES_BAD_BUNDLE_VERSIONS.include?(installed_short_version)
       return false if installed_short_version.nil? && installed_bundle_version.nil?
 
+      # Some apps split a cask version like 2.61-2057 across the short
+      # version and bundle version fields.
+      if installed_short_version && installed_bundle_version
+        combined_version_comparisons = version.csv.filter_map do |candidate|
+          compare_version_strings("#{installed_short_version}-#{installed_bundle_version}", candidate.to_s)
+        end
+        return false if combined_version_comparisons.include?(0)
+        return false if combined_version_comparisons.present? && combined_version_comparisons.exclude?(-1)
+      end
+
       return false if [installed_short_version, installed_bundle_version].any? do |installed_plist_version|
         compare_version_strings(installed_plist_version, tap_short_version)&.zero?
       end
@@ -739,6 +779,8 @@ module Cask
     def api_to_local_hash(hash)
       hash["token"] = token
       hash["installed"] = installed_version
+      hash["pinned"] = pinned?
+      hash["pinned_version"] = pinned_version
       hash["outdated"] = outdated?
       hash
     end

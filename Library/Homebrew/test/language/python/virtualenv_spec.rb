@@ -12,6 +12,7 @@ RSpec.describe Language::Python::Virtualenv, :needs_python do
       formula "foo" do
         include virtualenv_module
 
+        T.bind(self, T.class_of(Formula))
         url "https://brew.sh/foo-1.0.tgz"
 
         resource "resource-a" do
@@ -152,7 +153,6 @@ RSpec.describe Language::Python::Virtualenv, :needs_python do
     subject(:virtualenv) { described_class.new(formula, dir, "python") }
 
     let(:dir) { mktmpdir }
-
     let(:resource) { instance_double(Resource, "resource", stage: true) }
     let(:formula_bin) { dir/"formula_bin" }
     let(:formula_man) { dir/"formula_man" }

@@ -38,10 +38,13 @@ require "language/python"
 require "tab"
 require "mktemp"
 require "find"
+require "install_steps"
 require "utils/spdx"
 require "on_system"
 require "api"
 require "api_hashable"
+require "release_cooldown"
+require "trust"
 require "utils/output"
 require "pypi_packages"
 require "time"
@@ -344,15 +347,22 @@ class Formula
 
   # Ensure the given formula is installed.
   # This is useful for installing a utility formula (e.g. `shellcheck` for `brew style`).
+  # When `executable` is provided, a matching system executable in `ORIGINAL_PATHS`
+  # can satisfy the request without installing the formula. When `latest` is true,
+  # the system executable's version is checked with `version_args` first.
+  # Returns the executable path if `executable` is provided, otherwise the formula.
   sig {
     params(
       reason:           String,
       latest:           T::Boolean,
       output_to_stderr: T::Boolean,
       quiet:            T::Boolean,
-    ).returns(T.self_type)
+      executable:       T.nilable(String),
+      version_args:     T::Array[String],
+    ).returns(T.any(T.self_type, Pathname))
   }
-  def ensure_installed!(reason: "", latest: false, output_to_stderr: true, quiet: false)
+  def ensure_installed!(reason: "", latest: false, output_to_stderr: true, quiet: false, executable: nil,
+                        version_args: ["--version"])
     if output_to_stderr || quiet
       file = if quiet
         File::NULL
@@ -361,8 +371,16 @@ class Formula
       end
       # Call this method itself with redirected stdout
       redirect_stdout(file) do
-        return ensure_installed!(latest:, reason:, output_to_stderr: false)
+        return ensure_installed!(latest:, reason:, output_to_stderr: false, executable:, version_args:)
       end
+    end
+
+    if executable && (system_executable = which(executable, ORIGINAL_PATHS))
+      return system_executable unless latest
+
+      require "system_command"
+      result = SystemCommand.run(system_executable, args: version_args, print_stderr: false)
+      return system_executable if result.success? && result.stdout[/\d+(?:\.\d+)+/] == version.to_s
     end
 
     reason = " for #{reason}" if reason.present?
@@ -375,9 +393,12 @@ class Formula
     if latest && !latest_version_installed?
       ohai "Upgrading `#{name}`#{reason}..."
       safe_system HOMEBREW_BREW_FILE, "upgrade", "--formula", full_name
+    elsif missing_dependencies.present?
+      ohai "Reinstalling `#{name}`#{reason}..."
+      safe_system HOMEBREW_BREW_FILE, "reinstall", "--formula", full_name
     end
 
-    self
+    executable ? opt_bin/executable : self
   end
 
   sig { returns(T::Boolean) }
@@ -480,6 +501,9 @@ class Formula
 
     alias_path || @unresolved_path
   end
+
+  sig { returns(T.any(String, Pathname)) }
+  def reloadable_ref = loaded_from_api? ? full_name : path
 
   # The name specified to find this formula.
   sig { returns(String) }
@@ -620,6 +644,11 @@ class Formula
   # @!method api_source
   # @see .api_source
   delegate api_source: :"self.class"
+
+  # The post-install steps.
+  # @!method post_install_steps
+  # @see .post_install_steps
+  delegate post_install_steps: :"self.class"
 
   sig { void }
   def update_head_version
@@ -1580,14 +1609,44 @@ class Formula
     method(:post_install).owner != Formula
   end
 
+  sig { returns(T::Boolean) }
+  def post_install_steps_defined? = self.class.post_install_steps_defined?
+
+  sig { returns(T::Boolean) }
+  def post_install_steps_conflict?
+    post_install_steps_defined? && post_install_defined?
+  end
+
+  sig { void }
+  def warn_on_post_install_steps_conflict
+    opoo "#{full_name}: `post_install` is ignored because `post_install_steps` are defined!"
+  end
+
   sig { void }
   def install_etc_var
     etc_var_dirs = [bottle_prefix/"etc", bottle_prefix/"var"]
     Find.find(*etc_var_dirs.select(&:directory?)) do |path|
       path = Pathname.new(path)
+      # Bottle installs and test-bot cleanup both restore `.bottle` files
+      # through `InstallRenamed`, matching formula-level `etc.install` handling.
       path.extend(InstallRenamed)
       path.cp_path_sub(bottle_prefix, HOMEBREW_PREFIX)
       path
+    end
+  end
+
+  sig { void }
+  def run_post_install_steps
+    return if post_install_steps.empty?
+
+    @prefix_returns_versioned_prefix = T.let(true, T.nilable(T::Boolean))
+
+    begin
+      with_logging("post_install_steps") do
+        Homebrew::InstallSteps::Runner.new(context: self).run(post_install_steps)
+      end
+    ensure
+      @prefix_returns_versioned_prefix = T.let(false, T.nilable(T::Boolean))
     end
   end
 
@@ -1603,17 +1662,26 @@ class Formula
         TMPDIR:        HOMEBREW_TEMP,
         TEMP:          HOMEBREW_TEMP,
         TMP:           HOMEBREW_TEMP,
-        _JAVA_OPTIONS: "-Djava.io.tmpdir=#{HOMEBREW_TEMP}",
         HOMEBREW_PATH: nil,
         PATH:          PATH.new(ORIGINAL_PATHS),
       }
 
-      with_env(new_env) do
-        ENV.clear_sensitive_environment!
-        ENV.activate_extensions!
+      Dir.mktmpdir("#{name}-postinstall-") do |home|
+        postinstall_home = Pathname(home)
+        new_env[:HOME] = postinstall_home.to_s
+        new_env.merge!(common_sandbox_env(postinstall_home))
+        # Keep postinstall Java temp files in Homebrew temp while the common
+        # sandbox environment points Java's user home at the cache.
+        new_env[:_JAVA_OPTIONS] += " -Djava.io.tmpdir=#{HOMEBREW_TEMP}"
+        setup_home postinstall_home
 
-        with_logging("post_install") do
-          post_install
+        with_env(new_env) do
+          ENV.clear_sensitive_environment!
+          ENV.activate_extensions!
+
+          with_logging("post_install") do
+            post_install
+          end
         end
       end
     ensure
@@ -1790,12 +1858,6 @@ class Formula
   # @return [Hash<Symbol, Object>]
   # @api private
   delegate disable_args: :"self.class"
-
-  sig { returns(T::Boolean) }
-  def skip_cxxstdlib_check?
-    odisabled "`Formula#skip_cxxstdlib_check?`"
-    false
-  end
 
   # Applies all patches in the {.patchlist} to the source tree.
   #
@@ -2159,7 +2221,7 @@ class Formula
     args = ["--verbose", "--no-deps", "--no-binary=:all:", "--ignore-installed", "--no-compile"]
     # Delay packages published in the last day so builds are less likely to
     # install a freshly compromised PyPI release.
-    args << "--uploaded-prior-to=#{(Time.now.utc - (24 * 60 * 60)).iso8601(0)}"
+    args << "--uploaded-prior-to=#{(Time.now.utc - Homebrew::RELEASE_COOLDOWN_SECONDS).iso8601(0)}"
     args << "--prefix=#{prefix}" if prefix
     args << "--no-build-isolation" unless build_isolation
     args
@@ -2172,19 +2234,24 @@ class Formula
   #
   # @api public
   sig {
-    params(prefix:       T.any(String, Pathname),
-           release_mode: Symbol).returns(T::Array[String])
+    params(
+      prefix:       T.any(String, Pathname),
+      release_mode: Symbol,
+      cpu:          T.nilable(Symbol),
+    ).returns(T::Array[String])
   }
-  def std_zig_args(prefix: self.prefix, release_mode: :fast)
+  def std_zig_args(prefix: self.prefix, release_mode: :fast, cpu: nil)
     raise ArgumentError, "Invalid Zig release mode: #{release_mode}" if [:safe, :fast, :small].exclude?(release_mode)
 
+    cpu ||= Hardware.zig_cpu(ENV.effective_arch)
     release_mode_downcased = release_mode.to_s.downcase
     release_mode_capitalized = release_mode.to_s.capitalize
     [
       "--prefix", prefix.to_s,
       "--release=#{release_mode_downcased}",
       "-Doptimize=Release#{release_mode_capitalized}",
-      "--summary", "all"
+      "--summary", "all",
+      "-Dcpu=#{cpu}"
     ]
   end
 
@@ -2503,14 +2570,18 @@ class Formula
   end
 
   # An array of each known {Formula}.
-  # Can only be used when users specify `--eval-all` with a command or set `HOMEBREW_EVAL_ALL=1`.
+  # Can only be used when users set `HOMEBREW_REQUIRE_TAP_TRUST=1` or `HOMEBREW_NO_REQUIRE_TAP_TRUST=1`.
   sig { params(eval_all: T::Boolean).returns(T::Array[Formula]) }
   def self.all(eval_all: false)
-    if !eval_all && !Homebrew::EnvConfig.eval_all?
-      raise ArgumentError, "Formula#all cannot be used without `--eval-all` or `HOMEBREW_EVAL_ALL=1`"
+    if !eval_all && !Homebrew::EnvConfig.tap_trust_configured?
+      raise ArgumentError,
+            "Formula#all cannot be used without `HOMEBREW_REQUIRE_TAP_TRUST=1` or " \
+            "`HOMEBREW_NO_REQUIRE_TAP_TRUST=1`"
     end
 
-    (core_names + tap_files).filter_map do |name_or_file|
+    trusted_tap_files = Homebrew::Trust.trusted_formula_files(tap_files)
+
+    (core_names + trusted_tap_files).filter_map do |name_or_file|
       Formulary.factory(name_or_file)
     rescue FormulaUnavailableError, FormulaUnreadableError, FormulaSpecificationError => e
       # Don't let one broken formula break commands. But do complain.
@@ -2624,17 +2695,14 @@ class Formula
 
   sig { returns(T::Boolean) }
   def supports_macos?
-    return false if active_spec.depends_on_linux_set_top_level
-
-    requirements.none?(LinuxRequirement)
+    !active_spec.depends_on_linux_set_top_level?
   end
 
   sig { returns(T::Boolean) }
   def supports_linux?
-    return true if active_spec.depends_on_linux_set_top_level
-    return false if active_spec.depends_on_macos_set_top_level?
+    return true if active_spec.depends_on_linux_set_top_level?
 
-    requirements.none? { |r| r.is_a?(MacOSRequirement) && !r.version_specified? }
+    !active_spec.depends_on_macos_set_top_level?
   end
 
   sig { params(options: T::Hash[Symbol, String]).void }
@@ -2833,7 +2901,8 @@ class Formula
       # A dep is "missing" if it's in the hide list (pretend uninstalled) or
       # genuinely not installed in the cellar.
       base_name = Utils.name_from_full_name(full_name)
-      next if hide.exclude?(base_name) && (HOMEBREW_CELLAR/base_name).directory?
+      next if hide.exclude?(base_name) && ((HOMEBREW_CELLAR/base_name).directory? ||
+                                           (HOMEBREW_PREFIX/"opt"/base_name).directory?)
 
       Dependency.new(full_name)
     end
@@ -2883,6 +2952,7 @@ class Formula
         "bottle" => bottle_defined?,
       },
       "urls"                            => urls_hash,
+      "patches"                         => serialized_patches,
       "revision"                        => revision,
       "version_scheme"                  => version_scheme,
       "compatibility_version"           => compatibility_version,
@@ -2922,6 +2992,7 @@ class Formula
       "disable_replacement_formula"     => disable_replacement_formula,
       "disable_replacement_cask"        => disable_replacement_cask,
       "disable_args"                    => disable_args,
+      "post_install_steps"              => post_install_steps,
       "post_install_defined"            => post_install_defined?,
       "service"                         => (service.to_hash if service?),
       "tap_git_head"                    => tap_git_head,
@@ -3061,6 +3132,25 @@ class Formula
   end
 
   sig { returns(T::Array[T::Hash[String, T.untyped]]) }
+  def serialized_patches
+    patchlist.map do |p|
+      h = { "strip" => p.strip.to_s }
+      if p.external?
+        external = T.cast(p, ExternalPatch)
+        h["url"] = external.url
+        h["sha256"] = external.resource.checksum&.hexdigest
+        h["apply"] = external.resource.patch_files.map(&:to_s) if external.resource.patch_files.any?
+        h["directory"] = external.resource.directory.to_s if external.resource.directory.present?
+      elsif p.is_a?(LocalPatch)
+        h["file"] = p.file.to_s
+      else
+        h["data"] = true
+      end
+      h
+    end
+  end
+
+  sig { returns(T::Array[T::Hash[String, T.untyped]]) }
   def serialized_requirements
     requirements = self.class.spec_syms.to_h do |sym|
       [sym, send(sym)&.requirements]
@@ -3196,17 +3286,21 @@ class Formula
       PATH:          PATH.new(ENV.fetch("PATH"), HOMEBREW_PREFIX/"bin"),
       HOMEBREW_TERM: ENV.fetch("TERM", nil),
       HOMEBREW_PATH: nil,
-    }.merge(common_stage_test_env)
-    test_env[:_JAVA_OPTIONS] += " -Djava.io.tmpdir=#{HOMEBREW_TEMP}"
+    }
 
     ENV.clear_sensitive_environment!
     Utils::Git.set_name_email!
 
     mktemp("#{name}-test") do |staging|
       staging.retain! if keep_tmp
-      @testpath = T.let(staging.tmpdir, T.nilable(Pathname))
-      test_env[:HOME] = @testpath
-      setup_home T.must(@testpath)
+      testpath = staging.tmpdir
+      raise "Test path is unexpectedly unset." if testpath.nil?
+
+      @testpath = T.let(testpath, T.nilable(Pathname))
+      test_env[:HOME] = testpath
+      test_env.merge!(common_sandbox_env(testpath))
+      test_env[:_JAVA_OPTIONS] += " -Djava.io.tmpdir=#{HOMEBREW_TEMP}"
+      setup_home testpath
       begin
         with_logging("test") do
           with_env(test_env) do
@@ -3658,17 +3752,23 @@ class Formula
     exit! 1 # never gets here unless exec threw or failed
   end
 
-  # Common environment variables used at both build and test time.
-  sig { returns(T::Hash[Symbol, String]) }
-  def common_stage_test_env
+  # Common environment variables used by sandboxed build, test and postinstall phases.
+  sig { params(home: Pathname).returns(T::Hash[Symbol, String]) }
+  def common_sandbox_env(home)
     {
       _JAVA_OPTIONS:           "-Duser.home=#{HOMEBREW_CACHE}/java_cache",
       GOCACHE:                 "#{HOMEBREW_CACHE}/go_cache",
+      GIT_CONFIG_GLOBAL:       Utils::Git.no_global_config_file,
+      GOENV:                   "off",
       GOPATH:                  "#{HOMEBREW_CACHE}/go_mod_cache",
       CARGO_HOME:              "#{HOMEBREW_CACHE}/cargo_cache",
+      BUNDLE_COOLDOWN:         Homebrew::RELEASE_COOLDOWN_DAYS.to_s,
       PIP_CACHE_DIR:           "#{HOMEBREW_CACHE}/pip_cache",
-      CURL_HOME:               ENV.fetch("CURL_HOME") { Dir.home },
+      PIP_CONFIG_FILE:         File::NULL,
+      NPM_CONFIG_USERCONFIG:   File::NULL,
+      CURL_HOME:               ENV.fetch("CURL_HOME") { home.to_s },
       PYTHONDONTWRITEBYTECODE: "1",
+      XDG_CONFIG_HOME:         "#{home}/.config",
     }
   end
 
@@ -3686,7 +3786,7 @@ class Formula
 
       unless interactive
         stage_env[:HOME] = env_home
-        stage_env.merge!(common_stage_test_env)
+        stage_env.merge!(common_sandbox_env(env_home))
       end
 
       setup_home env_home
@@ -3723,6 +3823,8 @@ class Formula
         @conflicts = T.let([], T.nilable(T::Array[FormulaConflict]))
         @skip_clean_paths = T.let(Set.new, T.nilable(T::Set[T.any(String, Symbol)]))
         @link_overwrite_paths = T.let(Set.new, T.nilable(T::Set[String]))
+        @post_install_steps = T.let([], T.nilable(Homebrew::InstallSteps::Steps))
+        @post_install_steps_defined = T.let(false, T.nilable(T::Boolean))
         @loaded_from_api = T.let(false, T.nilable(T::Boolean))
         @loaded_from_internal_api = T.let(false, T.nilable(T::Boolean))
         @api_source = T.let(nil, T.nilable(T::Hash[String, T.untyped]))
@@ -3742,6 +3844,7 @@ class Formula
       @conflicts.freeze
       @skip_clean_paths.freeze
       @link_overwrite_paths.freeze
+      @post_install_steps.freeze
       @preserve_rpath&.freeze
       super
     end
@@ -3919,8 +4022,42 @@ class Formula
     def network_access_allowed?(phase)
       raise ArgumentError, "Unknown phase: #{phase}" unless SUPPORTED_NETWORK_ACCESS_PHASES.include?(phase)
 
-      env_var = Homebrew::EnvConfig.send(:"formula_#{phase}_network")
+      env_var = Homebrew::EnvConfig.public_send(:"formula_#{phase}_network")
       env_var.nil? ? network_access_allowed[phase] : env_var == "allow"
+    end
+
+    sig { returns(T::Boolean) }
+    def post_install_steps_defined? = @post_install_steps_defined == true
+
+    # Declarative steps to run after bottle installation.
+    #
+    # ### Example
+    #
+    # ```ruby
+    # post_install_steps do
+    #   mkdir "log/foo", base: :var
+    # end
+    # ```
+    #
+    # @api public
+    sig { params(steps: T.untyped, block: T.nilable(T.proc.void)).returns(Homebrew::InstallSteps::Steps) }
+    def post_install_steps(*steps, &block)
+      current_steps = @post_install_steps || []
+      return current_steps if steps.empty? && block.nil?
+
+      @post_install_steps_defined = T.let(true, T.nilable(T::Boolean))
+      current_steps.concat(
+        if block
+          Homebrew::InstallSteps::DSL.build(
+            default_base:        :var,
+            default_source_base: :prefix,
+            default_target_base: :prefix,
+            &block
+          )
+        else
+          Homebrew::InstallSteps::DSL.normalise_steps(steps)
+        end,
+      )
     end
 
     # The homepage for the software. Used by users to get more information
@@ -4388,14 +4525,9 @@ class Formula
     # ```
     #
     # @api public
-    sig { params(name: T.any(String, Symbol), description: String).void }
+    sig { params(name: String, description: String).void }
     def option(name, description = "")
-      case name
-      when Symbol
-        odisabled "`option :#{name}`"
-      else
-        specs.each { |spec| spec.option(name, description) }
-      end
+      specs.each { |spec| spec.option(name, description) }
     end
 
     # Deprecated options are used to rename options and migrate users who used
@@ -4569,15 +4701,6 @@ class Formula
       @keg_only_reason = T.let(KegOnlyReason.new(reason, explanation), T.nilable(KegOnlyReason))
     end
 
-    # Pass `:skip` to this method to disable post-install stdlib checking.
-    #
-    # @api public
-    sig { params(check_type: Symbol).void }
-    def cxxstdlib_check(check_type)
-      odisabled "`cxxstdlib_check :skip`"
-      define_method(:skip_cxxstdlib_check?) { true } if check_type == :skip
-    end
-
     # Marks the {Formula} as failing with a particular compiler so it will fall back to others.
     #
     # ### Examples
@@ -4612,22 +4735,6 @@ class Formula
     sig { params(compiler: T.any(Symbol, T::Hash[Symbol, String]), block: T.nilable(T.proc.void)).void }
     def fails_with(compiler, &block)
       specs.each { |spec| spec.fails_with(compiler, &block) }
-    end
-
-    # Used to mark the {Formula} as needing a certain standard, so Homebrew
-    # would fall back to other compilers if the default compiler
-    # did not implement that standard.
-    #
-    # This is now a no-op as we prefer to {.depends_on} a desired compiler
-    # and explicitly use that compiler in a formula's {#install} block,
-    # rather than implicitly finding a suitable compiler with `needs`.
-    #
-    # @see .fails_with
-    #
-    # @api public
-    sig { params(_standards: Symbol).void }
-    def needs(*_standards)
-      odisabled "`needs :openmp`", '`depends_on "gcc"`'
     end
 
     # A test is required for new formulae and makes us happy.
@@ -4711,7 +4818,7 @@ class Formula
         raise ArgumentError, "'because' argument should use valid symbol or a string!"
       end
 
-      odeprecated "no_autobump! because: :requires_manual_review" if because == :requires_manual_review
+      odisabled "no_autobump! because: :requires_manual_review" if because == :requires_manual_review
 
       @no_autobump_defined = T.let(true, T.nilable(T::Boolean))
       @no_autobump_message = T.let(because, T.nilable(T.any(String, Symbol)))

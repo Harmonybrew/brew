@@ -1,6 +1,8 @@
 # typed: strict
 # frozen_string_literal: true
 
+require "formula_versions"
+
 #
 # {CaskDescriptionCacheStore} provides methods to fetch and mutate cask descriptions used
 # by the `brew desc` and `brew search` commands.
@@ -13,7 +15,7 @@ class CaskDescriptionCacheStore < DescriptionCacheStore
   #
   # @return [nil]
   sig { override.params(eval_all: T::Boolean).void }
-  def populate_if_empty!(eval_all: Homebrew::EnvConfig.eval_all?)
+  def populate_if_empty!(eval_all: Homebrew::EnvConfig.tap_trust_configured?)
     return unless eval_all
     return unless database.empty?
 
@@ -27,7 +29,7 @@ class CaskDescriptionCacheStore < DescriptionCacheStore
   # @return [nil]
   sig { override.params(report: ReporterHub).void }
   def update_from_report!(report)
-    unless Homebrew::EnvConfig.eval_all?
+    unless Homebrew::EnvConfig.tap_trust_configured?
       database.clear!
       return
     end
@@ -47,7 +49,7 @@ class CaskDescriptionCacheStore < DescriptionCacheStore
   # @return [nil]
   sig { params(cask_tokens: T::Array[String]).void }
   def update_from_cask_tokens!(cask_tokens)
-    unless Homebrew::EnvConfig.eval_all?
+    unless Homebrew::EnvConfig.tap_trust_configured?
       database.clear!
       return
     end
@@ -56,8 +58,8 @@ class CaskDescriptionCacheStore < DescriptionCacheStore
     cask_tokens.each do |token|
       c = Cask::CaskLoader.load(token)
       update!(c.full_name, [c.name.join(", "), c.desc.presence])
-    rescue Cask::CaskUnavailableError, *FormulaVersions::IGNORED_EXCEPTIONS
-      delete!(c.full_name) if c.present?
+    rescue Cask::CaskUnavailableError, Homebrew::UntrustedTapError, *FormulaVersions::IGNORED_EXCEPTIONS
+      delete!(token)
     end
   end
 end

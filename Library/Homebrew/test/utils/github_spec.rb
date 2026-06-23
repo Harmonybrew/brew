@@ -1,4 +1,4 @@
-# typed: false
+# typed: true
 # frozen_string_literal: true
 
 require "utils/github"
@@ -21,15 +21,22 @@ RSpec.describe GitHub do
     end
   end
 
-  describe "::search_issues", :needs_network do
+  describe "::search_issues" do
     it "queries GitHub issues with the passed parameters" do
-      results = described_class.search_issues("brew search",
-                                              repo:   "Homebrew/legacy-homebrew",
-                                              author: "MikeMcQuaid",
-                                              is:     "issue",
-                                              no:     "milestone")
-      expect(results).not_to be_empty
-      expect(results.first["title"]).to eq("Shall we move more things to taps?")
+      issue = { "title" => "Shall we move more things to taps?" }
+
+      expect(GitHub::API).to receive(:open_rest) do |uri|
+        expect(uri.to_s).to eq("https://api.github.com/search/issues?" \
+                               "q=brew+search+repo%3AHomebrew%2Flegacy-homebrew+" \
+                               "author%3AMikeMcQuaid+type%3Aissue+no%3Amilestone&per_page=100")
+        { "items" => [issue] }
+      end
+
+      expect(described_class.search_issues("brew search",
+                                           repo:   "Homebrew/legacy-homebrew",
+                                           author: "MikeMcQuaid",
+                                           type:   "issue",
+                                           no:     "milestone")).to eq([issue])
     end
   end
 
@@ -37,13 +44,6 @@ RSpec.describe GitHub do
     it "can get reviews for a pull request" do
       reviews = described_class.repository_approved_reviews("Homebrew", "homebrew-core", 1, commit: "deadbeef")
       expect(reviews).to eq([])
-    end
-  end
-
-  describe "::public_member_usernames", :needs_network do
-    it "gets the usernames of all publicly visible members of the organisation" do
-      response = described_class.public_member_usernames("Homebrew")
-      expect(response).to be_a(Array)
     end
   end
 

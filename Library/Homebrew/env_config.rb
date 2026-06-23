@@ -2,6 +2,7 @@
 # frozen_string_literal: true
 
 require "utils/output"
+require "bundle/extensions"
 
 module Homebrew
   # Helper module for querying Homebrew-specific environment variables.
@@ -13,11 +14,42 @@ module Homebrew
 
     module_function
 
+    BUNDLE_CORE_TYPES = T.let({
+      brew: "formula dependencies",
+      cask: "cask dependencies",
+      tap:  "tap dependencies",
+    }.freeze, T::Hash[Symbol, String])
+
+    BUNDLE_DISABLE_ENVS = T.let(
+      {
+        cleanup: [BUNDLE_CORE_TYPES, Homebrew::Bundle.extensions.select(&:cleanup_supported?).to_h do |extension|
+          [extension.type, extension.banner_name]
+        end],
+        dump:    [BUNDLE_CORE_TYPES, Homebrew::Bundle.extensions.select(&:dump_disable_supported?).to_h do |extension|
+          [extension.type, extension.banner_name]
+        end],
+      }.flat_map do |command, type_descriptions|
+        type_descriptions.reduce(&:merge).map do |type, description|
+          verb = (command == :cleanup) ? "clean up" : "dump"
+          [
+            :"HOMEBREW_BUNDLE_#{command.upcase}_NO_#{type.to_s.upcase}",
+            {
+              description: "If set, `brew bundle #{command}` will not #{verb} #{description}.",
+              boolean:     true,
+            },
+          ]
+        end
+      end.sort.to_h.freeze,
+      T::Hash[Symbol, T::Hash[Symbol, T.untyped]],
+    )
+
     ENVS = T.let({
       HOMEBREW_ALLOWED_TAPS:                     {
         description: "A space-separated list of taps. Homebrew will refuse to install a " \
                      "formula unless it and all of its dependencies are in an official tap " \
-                     "or in a tap on this list.",
+                     "or in a tap on this list. Each entry is a `user/repository` name " \
+                     "(which matches only taps using the default GitHub remote) or a remote " \
+                     "URL (required to match taps with a custom remote).",
       },
       HOMEBREW_API_AUTO_UPDATE_SECS:             {
         description: "Check Homebrew's API for new formulae or cask data every " \
@@ -51,12 +83,18 @@ module Homebrew
         description: "When `$HOMEBREW_ARTIFACT_DOMAIN` and `$HOMEBREW_ARTIFACT_DOMAIN_NO_FALLBACK` are both set, " \
                      "if the request to `$HOMEBREW_ARTIFACT_DOMAIN` fails then Homebrew will error rather than " \
                      "trying any other/default URLs.",
-        boolean:     true,
+        boolean:     :set,
       },
       HOMEBREW_ASK:                              {
-        description: "If set, pass `--ask` to all formulae `brew install`, `brew upgrade` and `brew reinstall` " \
-                     "commands.",
-        boolean:     true,
+        description: "Ask mode is the default for `brew install`, `brew upgrade` and " \
+                     "`brew reinstall` commands. Ask mode prints the plan before proceeding and prompts only " \
+                     "if the plan includes dependencies, dependants or packages other than named arguments. " \
+                     "Otherwise, it only prints the plan. The confirmation prompt is skipped without a TTY.",
+        boolean:     :set,
+        disabled_by: :HOMEBREW_NO_ASK,
+        default:     true,
+        replacement: "the default behaviour",
+        odeprecated: true,
       },
       HOMEBREW_AUTO_UPDATE_SECS:                 {
         description:  "Run `brew update` once every `$HOMEBREW_AUTO_UPDATE_SECS` seconds before some commands, " \
@@ -96,6 +134,64 @@ module Homebrew
         description:  "Use this as the browser when opening project homepages.",
         default_text: "`$BROWSER` or the OS's default browser.",
       },
+      **BUNDLE_DISABLE_ENVS.select { |env,| env < :HOMEBREW_BUNDLE_DESCRIBE },
+      HOMEBREW_BUNDLE_DESCRIBE:                  {
+        description: "If set, add a description comment above each line in `brew bundle dump` and " \
+                     "`brew bundle add`, unless the dependency does not have a description. This is the default " \
+                     "unless `$HOMEBREW_BUNDLE_NO_DESCRIBE` is set.",
+        boolean:     true,
+        disabled_by: :HOMEBREW_BUNDLE_NO_DESCRIBE,
+        default:     true,
+        replacement: "the default behaviour",
+        odeprecated: true,
+      },
+      HOMEBREW_BUNDLE_DUMP_DESCRIBE:             {
+        description: "If set, add a description comment above each line in `brew bundle dump` " \
+                     "unless the dependency does not have a description. Use `$HOMEBREW_BUNDLE_DESCRIBE` instead.",
+        boolean:     true,
+        replacement: :HOMEBREW_BUNDLE_DESCRIBE,
+        odeprecated: true,
+      },
+      **BUNDLE_DISABLE_ENVS.select { |env,| env > :HOMEBREW_BUNDLE_DESCRIBE },
+      HOMEBREW_BUNDLE_FORCE_INSTALL_CLEANUP:     {
+        description: "If set, run `brew bundle cleanup --force` after `brew bundle install`.",
+        boolean:     true,
+      },
+      HOMEBREW_BUNDLE_INSTALL_CLEANUP:           {
+        description: "If set, run `brew bundle cleanup` after `brew bundle install`.",
+        boolean:     true,
+        hidden:      true,
+      },
+      HOMEBREW_BUNDLE_JOBS:                      {
+        # `HOMEBREW_BUNDLE_JOBS=auto` is the default.
+        description: "Use this value as the number of formula installations to run in parallel for " \
+                     "`brew bundle install`. Use `auto` for the number of CPU cores (max 4).",
+        default:     "auto",
+      },
+      HOMEBREW_BUNDLE_NO_DESCRIBE:               {
+        description: "If set, do not enable bundle description comments from `$HOMEBREW_BUNDLE_DESCRIBE` or " \
+                     "the default. This does not disable an explicit `--describe`.",
+        boolean:     true,
+      },
+      HOMEBREW_BUNDLE_NO_JOBS:                   {
+        description: "If set, do not enable parallel jobs from `$HOMEBREW_BUNDLE_JOBS` or its default. " \
+                     "This does not disable an explicit `--jobs`.",
+        boolean:     true,
+      },
+      HOMEBREW_BUNDLE_NO_SECRETS:                {
+        description: "If set, `brew bundle exec`, `brew bundle env` and `brew bundle sh` will attempt to remove " \
+                     "secrets from the environment. This is the default unless `$HOMEBREW_BUNDLE_SECRETS` is set.",
+        boolean:     true,
+        disabled_by: :HOMEBREW_BUNDLE_SECRETS,
+        default:     true,
+        replacement: "the default behaviour",
+        odeprecated: true,
+      },
+      HOMEBREW_BUNDLE_SECRETS:                   {
+        description: "If set, do not enable the default secret scrubbing. " \
+                     "This does not disable an explicit `--no-secrets`.",
+        boolean:     true,
+      },
       HOMEBREW_BUNDLE_USER_CACHE:                {
         description: "If set, use this directory as the `bundle`(1) user cache.",
       },
@@ -112,15 +208,16 @@ module Homebrew
                      "`~/.profile`, `~/.bash_profile`, or `~/.zshenv`:" \
                      "\n\n    `export HOMEBREW_CASK_OPTS=\"--appdir=${HOME}/Applications --fontdir=/Library/Fonts\"`",
       },
-      # odeprecated: deprecate in 5.2.0
       HOMEBREW_CASK_OPTS_BINARIES:               {
-        description: "Enable linking of helper executables for casks.",
-        hidden:      true,
+        description: "Enable linking of helper executables for casks. Use " \
+                     "`$HOMEBREW_CASK_OPTS` instead.",
+        replacement: "HOMEBREW_CASK_OPTS",
+        odeprecated: true,
       },
-      # odeprecated: deprecate in 5.2.0
       HOMEBREW_CASK_OPTS_REQUIRE_SHA:            {
-        description: "Require all casks to have a checksum.",
-        hidden:      true,
+        description: "Require all casks to have a checksum. Use `$HOMEBREW_CASK_OPTS` instead.",
+        replacement: "HOMEBREW_CASK_OPTS",
+        odeprecated: true,
       },
       HOMEBREW_CLEANUP_MAX_AGE_DAYS:             {
         description: "Cleanup all cached files older than this many days.",
@@ -133,7 +230,8 @@ module Homebrew
       },
       HOMEBREW_COLOR:                            {
         description: "If set, force colour output on non-TTY outputs.",
-        boolean:     true,
+        boolean:     :set,
+        disabled_by: :HOMEBREW_NO_COLOR,
       },
       HOMEBREW_CORE_GIT_REMOTE:                  {
         description:  "Use this URL as the Homebrew/homebrew-core `git`(1) remote.",
@@ -160,12 +258,12 @@ module Homebrew
       },
       HOMEBREW_DEBUG:                            {
         description: "If set, always assume `--debug` when running commands.",
-        boolean:     true,
+        boolean:     :set,
       },
       HOMEBREW_DEVELOPER:                        {
         description: "If set, tweak behaviour to be more relevant for Homebrew developers (active or " \
                      "budding) by e.g. turning warnings into errors.",
-        boolean:     true,
+        boolean:     :set,
       },
       HOMEBREW_DISABLE_DEBREW:                   {
         description: "If set, the interactive formula debugger available via `--debug` will be disabled.",
@@ -215,9 +313,12 @@ module Homebrew
         boolean:     true,
       },
       HOMEBREW_EVAL_ALL:                         {
-        description: "If set, `brew` commands evaluate all formulae and casks, executing their arbitrary code, by " \
-                     "default without requiring `--eval-all`. Required to cache formula and cask descriptions.",
+        description: "If set, `brew` commands evaluate all trusted formulae and casks, " \
+                     "executing their arbitrary code. Use `$HOMEBREW_REQUIRE_TAP_TRUST` or " \
+                     "`$HOMEBREW_NO_REQUIRE_TAP_TRUST` instead.",
         boolean:     true,
+        replacement: "HOMEBREW_REQUIRE_TAP_TRUST or HOMEBREW_NO_REQUIRE_TAP_TRUST",
+        odeprecated: true,
       },
       HOMEBREW_FAIL_LOG_LINES:                   {
         description: "Output this many lines of output on formula `system` failures.",
@@ -253,7 +354,10 @@ module Homebrew
       },
       HOMEBREW_FORBIDDEN_TAPS:                   {
         description: "A space-separated list of taps. Homebrew will refuse to install a " \
-                     "formula if it or any of its dependencies is in a tap on this list.",
+                     "formula if it or any of its dependencies is in a tap on this list. " \
+                     "Each entry is a `user/repository` name (which matches only taps using " \
+                     "the default GitHub remote) or a remote URL (required to match taps " \
+                     "with a custom remote).",
       },
       HOMEBREW_FORBID_CASKS:                     {
         description: "If set, Homebrew will refuse to install any casks.",
@@ -273,17 +377,17 @@ module Homebrew
       HOMEBREW_FORCE_BREWED_CA_CERTIFICATES:     {
         description: "If set, always use a Homebrew-installed `ca-certificates` rather than the system version. " \
                      "Automatically set if the system version is too old.",
-        boolean:     true,
+        boolean:     :set,
       },
       HOMEBREW_FORCE_BREWED_CURL:                {
         description: "If set, always use a Homebrew-installed `curl`(1) rather than the system version. " \
                      "Automatically set if the system version of `curl` is too old.",
-        boolean:     true,
+        boolean:     :set,
       },
       HOMEBREW_FORCE_BREWED_GIT:                 {
         description: "If set, always use a Homebrew-installed `git`(1) rather than the system version. " \
                      "Automatically set if the system version of `git` is too old.",
-        boolean:     true,
+        boolean:     :set,
       },
       HOMEBREW_FORCE_BREW_WRAPPER:               {
         description: "If set, require `brew` to be invoked by the value of " \
@@ -296,7 +400,7 @@ module Homebrew
       HOMEBREW_FORCE_VENDOR_RUBY:                {
         description: "If set, always use Homebrew's vendored, relocatable Ruby version even if the system version " \
                      "of Ruby is new enough.",
-        boolean:     true,
+        boolean:     :set,
       },
       HOMEBREW_FORMULA_BUILD_NETWORK:            {
         description: "If set, controls network access to the sandbox for formulae builds. Overrides any " \
@@ -392,7 +496,11 @@ module Homebrew
       HOMEBREW_NO_ANALYTICS:                     {
         description: "If set, do not send analytics. Google Analytics were destroyed. " \
                      "For more information, see: <https://docs.brew.sh/Analytics>",
-        boolean:     true,
+        boolean:     :set,
+      },
+      HOMEBREW_NO_ASK:                           {
+        description: "If set, do not enable default ask mode. This does not disable an explicit `--ask`.",
+        boolean:     :set,
       },
       HOMEBREW_NO_AUTOREMOVE:                    {
         description: "If set, calls to `brew cleanup` and `brew uninstall` will not automatically " \
@@ -405,11 +513,11 @@ module Homebrew
                      "run this less often by setting `$HOMEBREW_AUTO_UPDATE_SECS` to a value higher than the " \
                      "default. Note that setting this and e.g. tapping new taps may result in a broken  " \
                      "configuration. Please ensure you always run `brew update` before reporting any issues.",
-        boolean:     true,
+        boolean:     :set,
       },
       HOMEBREW_NO_BOOTSNAP:                      {
         description: "If set, do not use Bootsnap to speed up repeated `brew` calls.",
-        boolean:     true,
+        boolean:     :set,
       },
       HOMEBREW_NO_CLEANUP_FORMULAE:              {
         description: "A comma-separated list of formulae. Homebrew will refuse to clean up " \
@@ -418,19 +526,27 @@ module Homebrew
       HOMEBREW_NO_COLOR:                         {
         description:  "If set, do not print text with colour added.",
         default_text: "`$NO_COLOR`.",
-        boolean:      true,
+        boolean:      :set,
       },
       HOMEBREW_NO_EMOJI:                         {
         description: "If set, do not print `$HOMEBREW_INSTALL_BADGE` on a successful build.",
-        boolean:     true,
+        boolean:     :set,
       },
       HOMEBREW_NO_ENV_HINTS:                     {
         description: "If set, do not print any hints about changing Homebrew's behaviour with environment variables.",
+        boolean:     :set,
+      },
+      HOMEBREW_NO_EVAL_ENV_SCRUBBING:            {
+        # odeprecated: remove in a later release
+        description: "If set, sensitive environment variables are available while evaluating " \
+                     "formulae and casks. `$HOMEBREW_GITHUB_API_TOKEN` is still available during evaluation " \
+                     "when this is unset. This setting will be removed in a later release.",
         boolean:     true,
+        odeprecated: true,
       },
       HOMEBREW_NO_FORCE_BREW_WRAPPER:            {
         description: "`Deprecated:` If set, disables `$HOMEBREW_FORCE_BREW_WRAPPER` behaviour, even if set.",
-        boolean:     true,
+        boolean:     :set,
       },
       HOMEBREW_NO_GITHUB_API:                    {
         description: "If set, do not use the GitHub API, e.g. for searches or fetching relevant issues " \
@@ -455,12 +571,12 @@ module Homebrew
                      "cleanup installed/upgraded/reinstalled formulae or all formulae every " \
                      "`$HOMEBREW_CLEANUP_PERIODIC_FULL_DAYS` days. Alternatively, `$HOMEBREW_NO_CLEANUP_FORMULAE` " \
                      "allows specifying specific formulae to not clean up.",
-        boolean:     true,
+        boolean:     :set,
       },
       HOMEBREW_NO_INSTALL_FROM_API:              {
         description: "If set, do not install formulae and casks in homebrew/core and homebrew/cask taps using " \
                      "Homebrew's API and instead use (large, slow) local checkouts of these repositories.",
-        boolean:     true,
+        boolean:     :set,
       },
       HOMEBREW_NO_INSTALL_UPGRADE:               {
         description: "If set, `brew install` <formula|cask> will not upgrade <formula|cask> if it is installed but " \
@@ -472,6 +588,24 @@ module Homebrew
                      "shadowed by other commands earlier on `$PATH`.",
         boolean:     true,
       },
+      HOMEBREW_NO_REQUIRE_TAP_TRUST:             {
+        # odeprecated: remove in a later release after tap trust checks are the default.
+        description: "If set, do not require non-official tap formulae, casks or commands to be trusted. " \
+                     "This is not recommended and will be removed in a later release. Also enables commands " \
+                     "that evaluate all formulae and casks.",
+        boolean:     :set,
+      },
+      HOMEBREW_NO_SANDBOX_CASK:                  {
+        # odeprecated: make cask executable sandboxing mandatory in a future release.
+        description: "If set, disable sandboxing for cask artifacts that generate files by running " \
+                     "executables.",
+        boolean:     true,
+        odeprecated: true,
+      },
+      HOMEBREW_NO_SANDBOX_LINUX:                 {
+        description: "If set, disable the Linux sandbox.",
+        boolean:     :set,
+      },
       HOMEBREW_NO_UPDATE_REPORT_NEW:             {
         description: "If set, `brew update` will not show the list of newly added formulae/casks.",
         boolean:     true,
@@ -479,13 +613,16 @@ module Homebrew
       HOMEBREW_NO_UPGRADE_AUTO_UPDATES_CASKS:    {
         description: "If set, `brew upgrade` will not automatically upgrade casks with `auto_updates true`. " \
                      "Does not affect `--greedy` or `--greedy-auto-updates` upgrades.",
+        boolean:     :set,
+      },
+      HOMEBREW_NO_UPGRADE_QUIT_CASKS:            {
+        description: "If set, `brew upgrade` will not quit running applications for casks during upgrades.",
         boolean:     true,
-        hidden:      true, # odeprecated: remove in 5.2.0
       },
       HOMEBREW_NO_VERIFY_ATTESTATIONS:           {
         description: "If set, Homebrew will not verify cryptographic attestations of build provenance for bottles " \
                      "from homebrew-core.",
-        boolean:     true,
+        boolean:     :set,
       },
       HOMEBREW_PIP_INDEX_URL:                    {
         description:  "If set, `brew install` <formula> will use this URL to download PyPI package resources.",
@@ -495,10 +632,26 @@ module Homebrew
         description: "If set, use Pry for the `brew irb` command.",
         boolean:     true,
       },
+      HOMEBREW_REQUIRE_TAP_TRUST:                {
+        # odeprecated: make tap trust checks default in a later release.
+        description: "If set, require non-official tap formulae, casks and commands to be trusted with " \
+                     "`brew trust` before Homebrew loads them. This is the default unless " \
+                     "`$HOMEBREW_NO_REQUIRE_TAP_TRUST` is set. Also enables commands that evaluate all formulae " \
+                     "and casks.",
+        boolean:     :set,
+        disabled_by: :HOMEBREW_NO_REQUIRE_TAP_TRUST,
+        default:     true,
+      },
+      HOMEBREW_SANDBOX_LINUX:                    {
+        description: "The `bwrap`(1) sandbox is the default for formula installation and testing " \
+                     "on Linux unless `$HOMEBREW_NO_SANDBOX_LINUX` is set.",
+        boolean:     :set,
+        disabled_by: :HOMEBREW_NO_SANDBOX_LINUX,
+        default:     false,
+        odeprecated: true,
+      },
       HOMEBREW_SBOM:                             {
-        # odeprecated: edit in 5.2.0
-        description: "If set, Homebrew will write SBOM files and run SBOM-related installation logic. " \
-                     "This is a no-op until Homebrew 5.2.0, when it will become required for that behaviour.",
+        description: "If set, Homebrew will write SBOM files and run SBOM-related installation logic.",
         boolean:     true,
       },
       HOMEBREW_SIMULATE_MACOS_ON_LINUX:          {
@@ -513,13 +666,13 @@ module Homebrew
       },
       HOMEBREW_SORBET_RECURSIVE:                 {
         description: "If set along with `$HOMEBREW_SORBET_RUNTIME`, enable recursive typechecking using Sorbet. " \
-                     "Auomatically enabled when running tests.",
+                     "Automatically enabled when running `brew tests`.",
         boolean:     true,
       },
       HOMEBREW_SORBET_RUNTIME:                   {
         description: "If set, enable runtime typechecking using Sorbet. " \
-                     "Set by default for `$HOMEBREW_DEVELOPER` or when running some developer commands.",
-        boolean:     true,
+                     "Set by default when running `brew test`, `brew test-bot` or `brew tests`.",
+        boolean:     :set,
       },
       HOMEBREW_SSH_CONFIG_PATH:                  {
         description:  "If set, Homebrew will use the given config file instead of `~/.ssh/config` when " \
@@ -538,7 +691,7 @@ module Homebrew
       HOMEBREW_SYSTEM_ENV_TAKES_PRIORITY:        {
         description: "If set in Homebrew's system-wide environment file (`/etc/homebrew/brew.env`), " \
                      "the system-wide environment file will be loaded last to override any prefix or user settings.",
-        boolean:     true,
+        boolean:     :set,
       },
       HOMEBREW_TEMP:                             {
         description:  "Use this path as the temporary directory for building packages. Changing " \
@@ -552,15 +705,18 @@ module Homebrew
       HOMEBREW_UPDATE_TO_TAG:                    {
         description: "If set, always use the latest stable tag (even if developer commands " \
                      "have been run).",
-        boolean:     true,
+        boolean:     :set,
       },
       HOMEBREW_UPGRADE_AUTO_UPDATES_CASKS:       {
-        # odeprecated: edit in 5.2.0
         description: "If set, `brew upgrade` will automatically upgrade casks with `auto_updates true` when " \
                      "Homebrew detects that the version in the app bundle is older than the version in the tap. " \
-                     "Does not affect `--greedy` or `--greedy-auto-updates` upgrades. Enabled by default if " \
-                     "`$HOMEBREW_DEVELOPER` is set. This will become the default behavior in Homebrew 5.2.0.",
-        boolean:     true,
+                     "Does not affect `--greedy` or `--greedy-auto-updates` upgrades. This is the default unless " \
+                     "`$HOMEBREW_NO_UPGRADE_AUTO_UPDATES_CASKS` is set.",
+        boolean:     :set,
+        disabled_by: :HOMEBREW_NO_UPGRADE_AUTO_UPDATES_CASKS,
+        default:     true,
+        replacement: "the default behaviour",
+        odeprecated: true,
       },
       HOMEBREW_UPGRADE_GREEDY:                   {
         description: "If set, pass `--greedy` to all cask upgrade commands.",
@@ -571,12 +727,14 @@ module Homebrew
                      "if `--greedy` was passed when upgrading any cask on this list.",
       },
       HOMEBREW_USE_INTERNAL_API:                 {
-        description: "If set, test the new beta internal API for fetching formula and cask data.",
-        boolean:     true,
+        description: "If set, fetch formula and cask data from Homebrew's internal API. This is now the default.",
+        boolean:     :set,
+        replacement: "the default behaviour",
+        odeprecated: true,
       },
       HOMEBREW_VERBOSE:                          {
         description: "If set, always assume `--verbose` when running commands.",
-        boolean:     true,
+        boolean:     :set,
       },
       HOMEBREW_VERBOSE_USING_DOTS:               {
         description: "If set, verbose output will print a `.` no more than once a minute. This can be " \
@@ -586,7 +744,8 @@ module Homebrew
       HOMEBREW_VERIFY_ATTESTATIONS:              {
         description: "If set, Homebrew will use the `gh` tool to verify cryptographic attestations " \
                      "of build provenance for bottles from homebrew-core.",
-        boolean:     true,
+        boolean:     :set,
+        disabled_by: :HOMEBREW_NO_VERIFY_ATTESTATIONS,
       },
       HOMEBREW_OHOS_BOTTLE_BINARY_SIGN: {
         description: "If set, automatically sign ELF binaries in bottles for OHOS.",
@@ -622,17 +781,28 @@ module Homebrew
       method_name
     end
 
+    sig { params(hash: T::Hash[Symbol, T.untyped]).returns(T::Boolean) }
+    def hidden?(hash)
+      !!(hash[:hidden] || hash[:odeprecated] || hash[:odisabled])
+    end
+
+    # Defaults and parsing that cannot be expressed by the generated helpers.
     CUSTOM_IMPLEMENTATIONS = T.let(Set.new([
-      :HOMEBREW_MAKE_JOBS,
+      :HOMEBREW_BUNDLE_JOBS,
       :HOMEBREW_CASK_OPTS,
-      :HOMEBREW_CASK_OPTS_BINARIES,
-      :HOMEBREW_CASK_OPTS_REQUIRE_SHA,
-      :HOMEBREW_FORBID_PACKAGES_FROM_PATHS,
       :HOMEBREW_DOWNLOAD_CONCURRENCY,
-      :HOMEBREW_UPGRADE_AUTO_UPDATES_CASKS,
-      :HOMEBREW_USE_INTERNAL_API,
+      :HOMEBREW_FORBID_PACKAGES_FROM_PATHS,
+      :HOMEBREW_MAKE_JOBS,
     ]).freeze, T::Set[Symbol])
 
+    # This tracks process-local warnings, so it must remain mutable.
+    WARNED_DEPRECATED_ENVS = T.let(Set.new, T::Set[String]) # rubocop:disable Style/MutableConstant
+
+    # Boolean env vars have two generated parsing modes. Use `boolean: true`
+    # for Ruby-only toggles that accept explicit false values like `0` or
+    # `false`. Use `boolean: :set` for toggles used by Bash or with inverse
+    # `_NO_` variants, where any non-empty value must mean enabled. Use
+    # `disabled_by:` when one boolean env var should override another.
     FALSY_VALUES = T.let(%w[false no off nil 0].freeze, T::Array[String])
 
     ENVS.each do |env, hash|
@@ -644,19 +814,65 @@ module Homebrew
 
       if hash[:boolean]
         define_method(method_name) do
-          env_value = ENV.fetch(env, nil)
+          return false if hash[:disabled_by] &&
+                          Homebrew::EnvConfig.public_send(
+                            env_method_name(hash[:disabled_by], ENVS.fetch(hash[:disabled_by])),
+                          )
 
-          env_value.present? && FALSY_VALUES.exclude?(env_value.downcase)
+          env_value = env_value(env, hash)
+          return true if hash[:default] == true && env_value.blank?
+
+          env_value.present? && (hash[:boolean] == :set || FALSY_VALUES.exclude?(env_value.downcase))
         end
       elsif hash[:default].present?
         define_method(method_name) do
-          ENV[env].presence || hash.fetch(:default).to_s
+          env_value(env, hash).presence || hash.fetch(:default).to_s
         end
       else
         define_method(method_name) do
-          ENV[env].presence
+          env_value(env, hash).presence
         end
       end
+    end
+
+    sig { params(env: T.any(String, Symbol), hash: T::Hash[Symbol, T.untyped]).returns(T.nilable(String)) }
+    def env_value(env, hash)
+      env = env.to_s
+      env_value = ENV.fetch(env, nil)
+      return if env_value.nil?
+
+      if env_value.present? && (hash[:default] != true || FALSY_VALUES.exclude?(env_value.downcase))
+        odeprecated_env(env, hash)
+      end
+      if (replacement = hash[:replacement]).is_a?(Symbol)
+        ENV[replacement.to_s] ||= env_value
+      end
+      env_value
+    end
+
+    sig { params(env: String, hash: T::Hash[Symbol, T.untyped]).void }
+    def odeprecated_env(env, hash)
+      return if !hash[:odeprecated] && !hash[:odisabled]
+      return unless env_deprecation_applies?(hash)
+
+      replacement = hash[:replacement] if hash.key?(:replacement)
+      return if !Homebrew.raise_deprecation_exceptions? && ENV["HOMEBREW_TESTS"].blank? &&
+                !WARNED_DEPRECATED_ENVS.add?(env)
+
+      odeprecated env, replacement, disable: hash.fetch(:odisabled, false)
+    end
+
+    sig { params(hash: T::Hash[Symbol, T.untyped]).returns(T::Boolean) }
+    def env_deprecation_applies?(hash)
+      commands = Array(hash[:commands]).map(&:to_s)
+      command = ENV.fetch("HOMEBREW_COMMAND", nil)
+      return false if commands.present? && command.present? && commands.exclude?(command)
+
+      subcommands = Array(hash[:subcommands]).map(&:to_s)
+      subcommand = ENV.fetch("HOMEBREW_SUBCOMMAND", nil)
+      return false if subcommands.present? && subcommand.present? && subcommands.exclude?(subcommand)
+
+      true
     end
 
     sig { returns(String) }
@@ -675,11 +891,6 @@ module Homebrew
       Shellwords.shellsplit(ENV.fetch("HOMEBREW_CASK_OPTS", ""))
     end
 
-    sig { returns(T.nilable(String)) }
-    def cask_opts_binaries
-      ENV["HOMEBREW_CASK_OPTS_BINARIES"].presence
-    end
-
     sig { returns(T::Boolean) }
     def cask_opts_binaries?
       cask_opts.reverse_each do |opt|
@@ -687,9 +898,9 @@ module Homebrew
         return false if opt == "--no-binaries"
       end
 
-      if (env_value = ENV.fetch("HOMEBREW_CASK_OPTS_BINARIES", nil)).present?
-        return FALSY_VALUES.exclude?(env_value.downcase)
-      end
+      method_name = :cask_opts_binaries
+      env_value = T.cast(Homebrew::EnvConfig.public_send(method_name), T.nilable(String))
+      return FALSY_VALUES.exclude?(env_value.downcase) if env_value.present?
 
       true
     end
@@ -704,18 +915,26 @@ module Homebrew
       true
     end
 
-    sig { returns(T.nilable(String)) }
-    def cask_opts_require_sha
-      ENV["HOMEBREW_CASK_OPTS_REQUIRE_SHA"].presence
-    end
-
     sig { returns(T::Boolean) }
     def cask_opts_require_sha?
-      cask_opts.include?("--require-sha") ||
-        begin
-          env_value = ENV.fetch("HOMEBREW_CASK_OPTS_REQUIRE_SHA", nil)
-          env_value.present? && FALSY_VALUES.exclude?(env_value.downcase)
-        end
+      return true if cask_opts.include?("--require-sha")
+
+      method_name = :cask_opts_require_sha
+      env_value = T.cast(Homebrew::EnvConfig.public_send(method_name), T.nilable(String))
+      env_value.present? && FALSY_VALUES.exclude?(env_value.downcase)
+    end
+
+    sig { returns(T.nilable(String)) }
+    def bundle_jobs
+      if (env_value = ENV.fetch("HOMEBREW_BUNDLE_NO_JOBS", nil)).present? && FALSY_VALUES.exclude?(env_value.downcase)
+        return
+      end
+
+      default = ENVS.fetch(:HOMEBREW_BUNDLE_JOBS).fetch(:default).to_s
+      jobs = ENV["HOMEBREW_BUNDLE_JOBS"].presence
+      opoo "HOMEBREW_BUNDLE_JOBS=#{default} is now the default and no longer needs to be set." if jobs == default
+
+      jobs || default
     end
 
     sig { returns(T::Boolean) }
@@ -728,24 +947,6 @@ module Homebrew
       # Provide an opt-out for tests and developers.
       # Our testing framework installs formulae from file paths all over the place.
       ENV["HOMEBREW_TESTS"].blank? && ENV["HOMEBREW_DEVELOPER"].blank?
-    end
-
-    sig { returns(T::Boolean) }
-    def upgrade_auto_updates_casks?
-      upgrade_auto_updates_casks = ENV.fetch("HOMEBREW_UPGRADE_AUTO_UPDATES_CASKS", nil)
-      upgrade_auto_updates_casks = upgrade_auto_updates_casks.present? &&
-                                   FALSY_VALUES.exclude?(upgrade_auto_updates_casks.downcase)
-      no_upgrade_auto_updates_casks = T.unsafe(self).no_upgrade_auto_updates_casks?
-
-      if upgrade_auto_updates_casks && no_upgrade_auto_updates_casks
-        raise UsageError,
-              "`HOMEBREW_UPGRADE_AUTO_UPDATES_CASKS` and `HOMEBREW_NO_UPGRADE_AUTO_UPDATES_CASKS` " \
-              "cannot both be set."
-      end
-
-      return false if no_upgrade_auto_updates_casks
-
-      upgrade_auto_updates_casks || T.unsafe(self).developer?
     end
 
     sig { returns(T::Boolean) }
@@ -773,11 +974,8 @@ module Homebrew
     end
 
     sig { returns(T::Boolean) }
-    def use_internal_api?
-      return false if Homebrew::EnvConfig.no_install_from_api?
-
-      use_internal_api = ENV.fetch("HOMEBREW_USE_INTERNAL_API", nil)
-      use_internal_api.present? && FALSY_VALUES.exclude?(use_internal_api.downcase)
+    def tap_trust_configured?
+      Homebrew::EnvConfig.require_tap_trust? || Homebrew::EnvConfig.no_require_tap_trust?
     end
   end
 end

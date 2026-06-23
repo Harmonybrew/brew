@@ -350,25 +350,6 @@ class Resource
     def download_queue_name = "#{T.must(owner).name} (#{version})"
   end
 
-  # A resource containing a Go package.
-  class Go < Resource
-    # This is a legacy override that should be refactored for compatibility with the parent class.
-    # rubocop:disable Sorbet/AllowIncompatibleOverride
-    sig {
-      override(allow_incompatible: true).params(
-        target: Pathname,
-        block:  T.nilable(T.proc.params(arg0: ResourceStageContext).void),
-      ).void
-    }
-    # rubocop:enable Sorbet/AllowIncompatibleOverride
-    def stage(target, &block)
-      resource_name = name
-      raise "Resource name is nil" if resource_name.nil?
-
-      super(target/resource_name, &block)
-    end
-  end
-
   # A resource for a bottle manifest.
   class BottleManifest < Resource
     class Error < RuntimeError; end
@@ -383,10 +364,27 @@ class Resource
       @manifest_annotations = T.let(nil, T.nilable(T::Hash[String, T.untyped]))
     end
 
+    sig { override.void }
+    def clear_cache
+      super
+      @manifest_annotations = nil
+    end
+
     sig { override.params(_filename: Pathname).void }
     def verify_download_integrity(_filename)
       # We don't have a checksum, but we can at least try parsing it.
       tab
+    end
+
+    sig { override.returns(T::Boolean) }
+    def downloaded_and_valid?
+      return false unless downloaded?
+
+      with_context(quiet: true) { verify_download_integrity(cached_download) }
+      true
+    rescue Error
+      clear_cache
+      false
     end
 
     sig { returns(T::Hash[String, T.untyped]) }

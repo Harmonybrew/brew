@@ -102,6 +102,9 @@ class DependencyCollector
   sig { params(related_formula_names: T::Set[String]).returns(T.nilable(Dependency)) }
   def glibc_dep_if_needed(related_formula_names); end
 
+  sig { params(related_formula_names: T::Set[String]).returns(T.nilable(Dependency)) }
+  def bubblewrap_dep_if_needed(related_formula_names); end
+
   sig { params(tags: T::Array[T.any(String, Symbol)]).returns(T.nilable(Dependency)) }
   def git_dep_if_needed(tags)
     require "utils/git"
@@ -195,7 +198,6 @@ class DependencyCollector
     # whether `Homebrew::API::Formula::FormulaStructGenerator::API_SUPPORTED_REQUIREMENTS` should also be changed.
     case spec
     when :arch          then ArchRequirement.new(T.cast(tags, T::Array[Symbol]))
-    when :codesign      then CodesignRequirement.new(tags)
     when :linux         then LinuxRequirement.new(tags)
     when :macos         then MacOSRequirement.new(tags)
     when :maximum_macos then MacOSRequirement.new(tags, comparator: "<=")
