@@ -8,15 +8,12 @@ RSpec.describe Homebrew::Livecheck::Strategy::Pypi do
 
   let(:pypi_url) { "https://files.pythonhosted.org/packages/ab/cd/efg/example-package-1.2.3.tar.gz" }
   let(:non_pypi_url) { "https://brew.sh/test" }
-
   let(:regex) { /^v?(\d+(?:\.\d+)+)/i }
-
   let(:generated) do
     {
       url: "https://pypi.org/pypi/example-package/json",
     }
   end
-
   # This is a limited subset of a PyPI JSON API response object, for the sake
   # of testing. Typical versions use a `1.2.3` format but this adds a suffix,
   # so we can test regex matching.
@@ -29,22 +26,7 @@ RSpec.describe Homebrew::Livecheck::Strategy::Pypi do
       }
     JSON
   end
-
   let(:matches) { ["1.2.3-456"] }
-
-  let(:find_versions_return_hash) do
-    {
-      matches: {
-        "1.2.3-456" => Version.new("1.2.3-456"),
-      },
-      regex:,
-      url:     generated[:url],
-    }
-  end
-
-  let(:find_versions_cached_return_hash) do
-    find_versions_return_hash.merge({ cached: true })
-  end
 
   describe "::match?" do
     it "returns true for a PyPI URL" do

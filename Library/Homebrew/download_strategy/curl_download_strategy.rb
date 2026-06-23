@@ -74,8 +74,15 @@ class CurlDownloadStrategy < AbstractFileDownloadStrategy
         end
         @last_modified = last_modified
 
-        # Authorization is no longer valid after redirects
-        meta[:headers]&.delete_if { |header| header.start_with?("Authorization") } if is_redirection
+        # Caller-supplied headers (e.g. tokens) are no longer valid after a
+        # redirect to another host, and `Authorization` after any redirect.
+        if is_redirection
+          if resolved_url && URI(url).host != URI(resolved_url).host
+            meta.delete(:headers)
+          else
+            meta[:headers]&.delete_if { |header| header.start_with?("Authorization") }
+          end
+        end
 
         # The cached location is no longer fresh if either:
         # - Last-Modified value is newer than the file's timestamp
@@ -232,14 +239,18 @@ class CurlDownloadStrategy < AbstractFileDownloadStrategy
   def _fetch(url:, resolved_url:, timeout:)
     ohai "Downloading from #{resolved_url}" if url != resolved_url
 
-    if Homebrew::EnvConfig.no_insecure_redirect? &&
-       url.start_with?("https://") && !resolved_url.start_with?("https://")
-      error_message = "HTTPS to HTTP redirect detected and `$HOMEBREW_NO_INSECURE_REDIRECT` is set."
-      $stderr.puts error_message unless quiet?
-      raise CurlDownloadStrategyError.new(url, error_message)
-    end
+    ensure_no_insecure_redirect!(url:, resolved_url:)
 
     _curl_download resolved_url, temporary_path, timeout
+  end
+
+  sig { params(url: String, resolved_url: String).void }
+  def ensure_no_insecure_redirect!(url:, resolved_url:)
+    return unless insecure_redirect?(url:, resolved_url:)
+
+    error_message = "HTTPS to HTTP redirect detected and `$HOMEBREW_NO_INSECURE_REDIRECT` is set."
+    $stderr.puts error_message unless quiet?
+    raise CurlDownloadStrategyError.new(url, error_message)
   end
 
   sig {
@@ -262,7 +273,7 @@ class CurlDownloadStrategy < AbstractFileDownloadStrategy
 
     args += ["--user", meta.fetch(:user)] if meta.key?(:user)
 
-    args += meta.fetch(:headers, []).flat_map { |h| ["--header", h.strip] }
+    args += meta.fetch(:headers, []).flat_map { |h| ["--header", ENV.expand_deferred_environment(h).strip] }
 
     args
   end

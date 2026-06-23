@@ -218,6 +218,8 @@ RSpec.describe Cask::DSL, :cask, :no_api do
         end
       end
 
+      let(:languages) { [] }
+
       before do
         config = cask.config
         config.languages = languages
@@ -473,11 +475,20 @@ RSpec.describe Cask::DSL, :cask, :no_api do
       end
     end
 
-    context "when bare macOS and a macOS version are used" do
-      let(:token) { "invalid-depends-on-macos-bare-and-version" }
+    context "when bare macOS and a block-scoped macOS version are used" do
+      it "allows the active block to provide the macOS version" do
+        Homebrew::SimulateSystem.with(os: :tahoe, arch: :intel) do
+          cask = Cask::Cask.new("with-block-scoped-macos-version") do
+            depends_on :macos
 
-      it "refuses to load" do
-        expect { cask }.to raise_error(Cask::CaskInvalidError)
+            on_intel do
+              depends_on macos: :ventura
+            end
+          end
+
+          expect(cask.depends_on.macos).to eq(MacOSRequirement.new([:ventura], comparator: ">="))
+          expect(cask.depends_on.requires_macos?).to be true
+        end
       end
     end
   end
@@ -509,11 +520,11 @@ RSpec.describe Cask::DSL, :cask, :no_api do
       end
     end
 
-    context "when the comparator is not an upper bound" do
+    context "when a deprecated string comparator is used" do
       let(:token) { "invalid-depends-on-maximum-macos-comparator" }
 
       it "refuses to load" do
-        expect { cask }.to raise_error(Cask::CaskInvalidError)
+        expect { cask }.to raise_error(MethodDeprecatedError)
       end
     end
 

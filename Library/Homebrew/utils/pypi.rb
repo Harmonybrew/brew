@@ -1,7 +1,7 @@
 # typed: strict
 # frozen_string_literal: true
 
-require "utils/inreplace"
+require "release_cooldown"
 require "utils/output"
 require "utils/ast"
 require "time"
@@ -234,7 +234,7 @@ module PyPI
       dependencies:             T.nilable(T::Array[String]),
       install_dependencies:     T.nilable(T::Boolean),
       print_only:               T.nilable(T::Boolean),
-      silent:                   T.nilable(T::Boolean),
+      quiet:                    T.nilable(T::Boolean),
       verbose:                  T.nilable(T::Boolean),
       ignore_errors:            T.nilable(T::Boolean),
       ignore_non_pypi_packages: T.nilable(T::Boolean),
@@ -242,7 +242,7 @@ module PyPI
   }
   def self.update_python_resources!(formula, version: nil, package_name: nil, extra_packages: nil,
                                     exclude_packages: nil, dependencies: nil, install_dependencies: false,
-                                    print_only: false, silent: false, verbose: false,
+                                    print_only: false, quiet: false, verbose: false,
                                     ignore_errors: false, ignore_non_pypi_packages: false)
     if [package_name, extra_packages, exclude_packages, dependencies].all?(&:blank?)
       list_entry = formula.pypi_packages_info
@@ -346,7 +346,7 @@ module PyPI
     Formula[python_name].ensure_installed!
 
     # Resolve the dependency tree of all input packages
-    show_info = !print_only && !silent
+    show_info = !print_only && !quiet
     ohai "Retrieving PyPI dependencies for \"#{input_packages.join(" ")}\"..." if show_info
 
     print_stderr = verbose && show_info
@@ -373,6 +373,7 @@ module PyPI
         exclude_packages.delete package
         next
       end
+      next if existing_resources_by_name[T.must(package.name)]&.livecheck_defined?
 
       ohai "Getting PyPI info for \"#{package}\"" if show_info
       name, url, checksum, version, package_error = package.pypi_info(ignore_errors: ignore_errors)
@@ -438,36 +439,16 @@ module PyPI
       Please update the resources manually.
     EOS
 
-    # Check whether resources already exist (excluding virtualenv dependencies)
-    if formula.resources.all? { |resource| resource.name.start_with?("homebrew-") }
-      # Place resources above install method
-      inreplace_regex = /  def install/
-      resource_section += "  def install"
-    else
-      # Replace existing resource blocks with new resource blocks
-      inreplace_regex = /
-        \ \ (
-        (\#\ RESOURCE-ERROR:\ .*\s+)*
-        resource\ .*\ do\s+
-          url\ .*\s+
-          sha256\ .*\s+
-          ((\#.*\s+)*
-          patch\ (.*\ )?do\s+
-            url\ .*\s+
-            sha256\ .*\s+
-          end\s+)*
-        end\s+)+
-      /x
-      resource_section += "  "
+    ohai "Updating resource blocks" unless quiet
+    formula_ast = Utils::AST::FormulaAST.new(formula.path.read)
+    if formula_ast.replace_resource_stanzas(
+      resource_section,
+      replace_existing:   formula.resources.any? { |resource| !resource.name.start_with?("homebrew-") },
+      preserve_livecheck: true,
+    ) == :multiple_groups
+      odie "Unable to update resource blocks for \"#{formula.name}\" automatically. Please update them manually."
     end
-
-    ohai "Updating resource blocks" unless silent
-    Utils::Inreplace.inreplace formula.path do |s|
-      if s.inreplace_string.split(/^  test do\b/, 2).fetch(0).scan(inreplace_regex).length > 1
-        odie "Unable to update resource blocks for \"#{formula.name}\" automatically. Please update them manually."
-      end
-      s.sub! inreplace_regex, resource_section
-    end
+    formula.path.atomic_write(formula_ast.process)
 
     if package_errors.present?
       ofail "Unable to resolve some dependencies. Please check #{formula.path} for RESOURCE-ERROR comments."
@@ -515,7 +496,8 @@ module PyPI
     # likely to pick a freshly compromised PyPI release.
     command = [
       Formula[python_name].opt_libexec/"bin/python", "-m", "pip", "install", "-q", "--disable-pip-version-check",
-      "--dry-run", "--ignore-installed", "--uploaded-prior-to=#{(Time.now.utc - (24 * 60 * 60)).iso8601(0)}",
+      "--dry-run", "--ignore-installed",
+      "--uploaded-prior-to=#{(Time.now.utc - Homebrew::RELEASE_COOLDOWN_SECONDS).iso8601(0)}",
       "--report=/dev/stdout", *packages.map(&:to_s)
     ]
     options = {}

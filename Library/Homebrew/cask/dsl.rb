@@ -37,6 +37,7 @@ module Cask
     ORDINARY_ARTIFACT_CLASSES = [
       Artifact::Installer,
       Artifact::App,
+      Artifact::AppImage,
       Artifact::Artifact,
       Artifact::AudioUnitPlugin,
       Artifact::Binary,
@@ -74,6 +75,27 @@ module Cask
       Artifact::PreflightBlock,
       Artifact::PostflightBlock,
     ].freeze
+
+    INSTALL_STEP_ARTIFACT_CLASSES = [
+      Artifact::PreflightSteps,
+      Artifact::PostflightSteps,
+      Artifact::UninstallPreflightSteps,
+      Artifact::UninstallPostflightSteps,
+    ].freeze
+
+    InstallStepFlightBlockClasses = T.type_alias do
+      T::Hash[
+        T.class_of(Artifact::AbstractInstallSteps),
+        [T.class_of(Artifact::AbstractFlightBlock), Symbol],
+      ]
+    end
+
+    INSTALL_STEP_FLIGHT_BLOCK_CLASSES = T.let({
+      Artifact::PreflightSteps           => [Artifact::PreflightBlock, :preflight],
+      Artifact::PostflightSteps          => [Artifact::PostflightBlock, :postflight],
+      Artifact::UninstallPreflightSteps  => [Artifact::PreflightBlock, :uninstall_preflight],
+      Artifact::UninstallPostflightSteps => [Artifact::PostflightBlock, :uninstall_postflight],
+    }.freeze, InstallStepFlightBlockClasses)
 
     DSL_METHODS = T.let(Set.new([
       :arch,
@@ -120,6 +142,7 @@ module Cask
       *ORDINARY_ARTIFACT_CLASSES.map(&:dsl_key),
       *ACTIVATABLE_ARTIFACT_CLASSES.map(&:dsl_key),
       *ARTIFACT_BLOCK_CLASSES.flat_map { |klass| [klass.dsl_key, klass.uninstall_dsl_key] },
+      *INSTALL_STEP_ARTIFACT_CLASSES.map(&:dsl_key),
     ]).freeze, T::Set[Symbol])
 
     include OnSystem::MacOSAndLinux
@@ -218,6 +241,7 @@ module Cask
       @os_set_in_block = T.let(false, T::Boolean)
       @rename = T.let([], T::Array[DSL::Rename])
       @sha256 = T.let(nil, T.nilable(T.any(Checksum, Symbol)))
+      @sha256_set_for_linux = T.let(false, T::Boolean)
       @sha256_set_in_block = T.let(false, T::Boolean)
       @staged_path = T.let(nil, T.nilable(Pathname))
       @token = T.let(cask.token, String)
@@ -244,6 +268,9 @@ module Cask
 
     sig { returns(T::Boolean) }
     def on_os_blocks_exist? = @on_os_blocks_exist
+
+    sig { returns(T::Boolean) }
+    def sha256_set_for_linux? = @sha256_set_for_linux
 
     # Specifies the cask's name.
     #
@@ -508,6 +535,7 @@ module Cask
         if arm.present? || x86_64.present? || x86_64_linux.present? || arm64_linux.present?
           @on_system_blocks_exist = true
         end
+        @sha256_set_for_linux = true if x86_64_linux.present? || arm64_linux.present?
 
         val = arg || on_system_conditional(
           macos: on_arch_conditional(arm:, intel: x86_64),
@@ -597,15 +625,6 @@ module Cask
         raise CaskInvalidError.new(cask, e)
       end
       @depends_on
-    end
-
-    # @api private
-    sig { void }
-    def add_implicit_macos_dependency
-      return if @depends_on.os_support_specified?
-      return if @cask.supports_linux?
-
-      depends_on macos: ">= #{MacOSVersion.new(HOMEBREW_MACOS_OLDEST_ALLOWED).to_sym.inspect}"
     end
 
     # Declare conflicts that keep a cask from installing or working correctly.
@@ -806,9 +825,61 @@ module Cask
       [klass.dsl_key, klass.uninstall_dsl_key].each do |dsl_key|
         define_method(dsl_key) do |&block|
           T.bind(self, DSL)
-          artifacts.add(klass.new(cask, dsl_key => block))
+          if install_step_artifact_defined?(dsl_key)
+            warn_on_install_step_conflict(dsl_key, T.must(install_step_artifact_class(dsl_key)).dsl_key)
+          else
+            artifacts.add(klass.new(cask, dsl_key => block))
+          end
         end
       end
+    end
+
+    INSTALL_STEP_ARTIFACT_CLASSES.each do |klass|
+      define_method(klass.dsl_key) do |steps = nil, **kwargs, &block|
+        T.bind(self, DSL)
+        steps = if block
+          Homebrew::InstallSteps::DSL.build(default_base: :staged_path, default_source_base: :staged_path,
+                                            default_target_base: :staged_path, &block)
+        else
+          Homebrew::InstallSteps::DSL.normalise_steps([kwargs[:steps] || steps].flatten.compact)
+        end
+        remove_conflicting_flight_blocks(klass)
+        artifacts.add(klass.new(cask, steps))
+      end
+    end
+
+    sig { params(dsl_key: Symbol).returns(T::Boolean) }
+    def install_step_artifact_defined?(dsl_key)
+      return false unless (klass = install_step_artifact_class(dsl_key))
+
+      artifacts.any?(klass)
+    end
+
+    sig { params(dsl_key: Symbol).returns(T.nilable(T.class_of(Artifact::AbstractInstallSteps))) }
+    def install_step_artifact_class(dsl_key)
+      INSTALL_STEP_FLIGHT_BLOCK_CLASSES.find do |_step_class, (_block_class, block_dsl_key)|
+        block_dsl_key == dsl_key
+      end&.first
+    end
+
+    sig { params(klass: T.class_of(Artifact::AbstractInstallSteps)).void }
+    def remove_conflicting_flight_blocks(klass)
+      flight_block_class, dsl_key = INSTALL_STEP_FLIGHT_BLOCK_CLASSES.fetch(klass)
+      conflicting_flight_blocks = artifacts.select do |artifact|
+        next false unless artifact.is_a?(flight_block_class)
+
+        artifact.directives.key?(dsl_key)
+      end
+
+      conflicting_flight_blocks.each do |artifact|
+        warn_on_install_step_conflict(dsl_key, klass.dsl_key)
+        artifacts.delete(artifact)
+      end
+    end
+
+    sig { params(dsl_key: Symbol, steps_key: Symbol).void }
+    def warn_on_install_step_conflict(dsl_key, steps_key)
+      opoo "#{token}: `#{dsl_key}` is ignored because `#{steps_key}` is defined!"
     end
 
     sig { override.params(method: Symbol, _args: T.anything).returns(T.noreturn) }
@@ -853,7 +924,7 @@ module Cask
         raise CaskInvalidError.new(cask, "'no_autobump!' stanza may only appear once.")
       end
 
-      odeprecated "no_autobump! because: :requires_manual_review" if because == :requires_manual_review
+      odisabled "no_autobump! because: :requires_manual_review" if because == :requires_manual_review
 
       @no_autobump_defined = true
       @no_autobump_message = because

@@ -1,4 +1,4 @@
-# typed: false
+# typed: true
 # frozen_string_literal: true
 
 require "formula"
@@ -7,7 +7,12 @@ require "caveats"
 RSpec.describe Caveats do
   subject(:caveats) { described_class.new(f) }
 
-  let(:f) { formula { url "foo-1.0" } }
+  let(:f) do
+    formula do
+      T.bind(self, T.class_of(Formula))
+      url "foo-1.0"
+    end
+  end
 
   specify "#f" do
     expect(caveats.formula).to eq(f)
@@ -20,6 +25,7 @@ RSpec.describe Caveats do
 
     it "returns false if the Formula has caveats" do
       f = formula do
+        T.bind(self, T.class_of(Formula))
         url "foo-1.0"
 
         def caveats
@@ -39,8 +45,10 @@ RSpec.describe Caveats do
 
       it "gives information about service" do
         f = formula do
+          T.bind(self, T.class_of(Formula))
           url "foo-1.0"
           service do
+            T.bind(self, Homebrew::Service)
             run [bin/"php", "test"]
           end
         end
@@ -53,8 +61,10 @@ RSpec.describe Caveats do
 
       it "prints warning when no service daemon is found" do
         f = formula do
+          T.bind(self, T.class_of(Formula))
           url "foo-1.0"
           service do
+            T.bind(self, Homebrew::Service)
             run [bin/"cmd"]
           end
         end
@@ -65,8 +75,10 @@ RSpec.describe Caveats do
 
       it "prints service startup information when service.require_root is true" do
         f = formula do
+          T.bind(self, T.class_of(Formula))
           url "foo-1.0"
           service do
+            T.bind(self, Homebrew::Service)
             run [bin/"cmd"]
             require_root true
           end
@@ -77,8 +89,10 @@ RSpec.describe Caveats do
 
       it "prints service login information" do
         f = formula do
+          T.bind(self, T.class_of(Formula))
           url "foo-1.0"
           service do
+            T.bind(self, Homebrew::Service)
             run [bin/"cmd"]
           end
         end
@@ -88,8 +102,10 @@ RSpec.describe Caveats do
 
       it "gives information about require_root restarting services after upgrade" do
         f = formula do
+          T.bind(self, T.class_of(Formula))
           url "foo-1.0"
           service do
+            T.bind(self, Homebrew::Service)
             run [bin/"cmd"]
             require_root true
           end
@@ -101,8 +117,10 @@ RSpec.describe Caveats do
 
       it "gives information about user restarting services after upgrade" do
         f = formula do
+          T.bind(self, T.class_of(Formula))
           url "foo-1.0"
           service do
+            T.bind(self, Homebrew::Service)
             run [bin/"cmd"]
           end
         end
@@ -113,8 +131,10 @@ RSpec.describe Caveats do
 
       it "gives information about require_root starting services after upgrade" do
         f = formula do
+          T.bind(self, T.class_of(Formula))
           url "foo-1.0"
           service do
+            T.bind(self, Homebrew::Service)
             run [bin/"cmd"]
             require_root true
           end
@@ -126,8 +146,10 @@ RSpec.describe Caveats do
 
       it "gives information about user starting services after upgrade" do
         f = formula do
+          T.bind(self, T.class_of(Formula))
           url "foo-1.0"
           service do
+            T.bind(self, Homebrew::Service)
             run [bin/"cmd"]
           end
         end
@@ -138,8 +160,10 @@ RSpec.describe Caveats do
 
       it "gives information about service manual command" do
         f = formula do
+          T.bind(self, T.class_of(Formula))
           url "foo-1.0"
           service do
+            T.bind(self, Homebrew::Service)
             run [bin/"cmd", "start"]
             environment_variables VAR: "foo"
           end
@@ -153,8 +177,10 @@ RSpec.describe Caveats do
 
       it "prints info when there are custom service files" do
         f = formula do
+          T.bind(self, T.class_of(Formula))
           url "foo-1.0"
           service do
+            T.bind(self, Homebrew::Service)
             name macos: "custom.mxcl.foo", linux: "custom.foo"
           end
         end
@@ -167,6 +193,7 @@ RSpec.describe Caveats do
     context "when f.keg_only is not nil" do
       let(:f) do
         formula do
+          T.bind(self, T.class_of(Formula))
           url "foo-1.0"
           keg_only "some reason"
         end
@@ -218,6 +245,7 @@ RSpec.describe Caveats do
       context "when joining different caveat types together" do
         let(:f) do
           formula do
+            T.bind(self, T.class_of(Formula))
             url "foo-1.0"
             keg_only "some reason"
 
@@ -226,6 +254,7 @@ RSpec.describe Caveats do
             end
 
             service do
+              T.bind(self, Homebrew::Service)
               run [bin/"cmd"]
             end
           end
@@ -244,12 +273,18 @@ RSpec.describe Caveats do
     end
 
     describe "PATH shadowing" do
-      let(:f) { formula { url "foo-1.0" } }
+      let(:f) do
+        formula do
+          T.bind(self, T.class_of(Formula))
+          url "foo-1.0"
+        end
+      end
 
       before do
         Pathname.new(f.opt_bin).mkpath
         FileUtils.touch(f.opt_bin/"foo")
         FileUtils.chmod(0755, f.opt_bin/"foo")
+        allow(f).to receive(:any_version_installed?).and_return(true)
         allow_any_instance_of(Object).to receive(:which).and_call_original
       end
 
@@ -279,6 +314,7 @@ RSpec.describe Caveats do
 
       it "does not warn for keg-only formulae" do
         keg_only_f = formula do
+          T.bind(self, T.class_of(Formula))
           url "foo-1.0"
           keg_only "some reason"
         end
@@ -291,15 +327,66 @@ RSpec.describe Caveats do
         expect(described_class.new(keg_only_f).caveats).not_to include("shadowed")
       end
 
+      it "does not warn when the queried formula itself is not installed" do
+        uninstalled_f = formula("foo@old") do
+          T.bind(self, T.class_of(Formula))
+          url "foo-1.0"
+          keg_only :versioned_formula
+        end
+        Pathname.new(uninstalled_f.opt_bin).mkpath
+        FileUtils.touch(uninstalled_f.opt_bin/"foo")
+        FileUtils.chmod(0755, uninstalled_f.opt_bin/"foo")
+
+        sibling_keg_bin = HOMEBREW_CELLAR/"foo@2.0/2.0/bin"
+        sibling_keg_bin.mkpath
+        sibling_shadower = sibling_keg_bin/"foo"
+        sibling_shadower.write("#!/bin/sh\n")
+        sibling_shadower.chmod(0755)
+
+        allow(uninstalled_f).to receive_messages(versioned_formulae_names: ["foo@2.0"],
+                                                 unversioned_formula_name: "foo",
+                                                 any_version_installed?:   false)
+        allow_any_instance_of(Object).to receive(:which).with("foo", ORIGINAL_PATHS).and_return(sibling_shadower)
+
+        expect(described_class.new(uninstalled_f).caveats).not_to include("shadowed")
+      end
+
+      it "warns for a keg-only formula when a sibling keg is linked over it" do
+        keg_only_f = formula("foo@1.0") do
+          T.bind(self, T.class_of(Formula))
+          url "foo-1.0"
+          keg_only :versioned_formula
+        end
+        Pathname.new(keg_only_f.opt_bin).mkpath
+        FileUtils.touch(keg_only_f.opt_bin/"foo")
+        FileUtils.chmod(0755, keg_only_f.opt_bin/"foo")
+
+        sibling_keg_bin = HOMEBREW_CELLAR/"foo@2.0/2.0/bin"
+        sibling_keg_bin.mkpath
+        sibling_shadower = sibling_keg_bin/"foo"
+        sibling_shadower.write("#!/bin/sh\n")
+        sibling_shadower.chmod(0755)
+
+        allow(keg_only_f).to receive_messages(versioned_formulae_names: ["foo@2.0"],
+                                              unversioned_formula_name: "foo",
+                                              any_version_installed?:   true)
+        allow_any_instance_of(Object).to receive(:which).with("foo", ORIGINAL_PATHS).and_return(sibling_shadower)
+
+        caveats = described_class.new(keg_only_f).caveats
+        expect(caveats).to include("foo (shadowed by #{sibling_shadower} from foo@2.0)")
+        expect(caveats).to include("Run `brew link foo@1.0`")
+      end
+
       it "warns when a keg-only formula has been linked" do
         keg_only_f = formula do
+          T.bind(self, T.class_of(Formula))
           url "foo-1.0"
           keg_only "some reason"
         end
         Pathname.new(keg_only_f.opt_bin).mkpath
         FileUtils.touch(keg_only_f.opt_bin/"foo")
         FileUtils.chmod(0755, keg_only_f.opt_bin/"foo")
-        allow(keg_only_f).to receive(:linked?).and_return(true)
+        allow(keg_only_f).to receive_messages(linked?: true, any_version_installed?: true)
         shadower = Pathname.new("/usr/local/bin/foo")
         allow_any_instance_of(Object).to receive(:which).with("foo", ORIGINAL_PATHS).and_return(shadower)
         allow(shadower).to receive(:realpath).and_return(shadower)
@@ -331,11 +418,53 @@ RSpec.describe Caveats do
 
         expect(described_class.new(f).caveats).not_to include("HOMEBREW_NO_PATH_SHADOW_CHECK")
       end
+
+      it "annotates sibling-keg shadowers with the keg name and adds a `brew link` hint" do
+        sibling_keg_bin = HOMEBREW_CELLAR/"#{f.name}@1.0/1.0/bin"
+        sibling_keg_bin.mkpath
+        sibling_shadower = sibling_keg_bin/"foo"
+        sibling_shadower.write("#!/bin/sh\n")
+        sibling_shadower.chmod(0755)
+
+        allow(f).to receive_messages(versioned_formulae_names: ["#{f.name}@1.0"], unversioned_formula_name: nil)
+        allow_any_instance_of(Object).to receive(:which).with("foo", ORIGINAL_PATHS).and_return(sibling_shadower)
+
+        caveats = described_class.new(f).caveats
+        expect(caveats).to include("shadowed by other linked Homebrew commands")
+        expect(caveats).to include("foo (shadowed by #{sibling_shadower} from #{f.name}@1.0)")
+        expect(caveats).to include("Run `brew link #{f.name}`")
+        expect(caveats).not_to include("earlier in your PATH")
+      end
+
+      it "annotates only the sibling line when shadowers are mixed" do
+        Pathname.new(f.opt_bin).mkpath
+        FileUtils.touch(f.opt_bin/"bar")
+        FileUtils.chmod(0755, f.opt_bin/"bar")
+
+        sibling_keg_bin = HOMEBREW_CELLAR/"#{f.name}@1.0/1.0/bin"
+        sibling_keg_bin.mkpath
+        sibling_shadower = sibling_keg_bin/"foo"
+        sibling_shadower.write("#!/bin/sh\n")
+        sibling_shadower.chmod(0755)
+
+        bar_shadower = Pathname.new("/usr/local/bin/bar")
+        allow(bar_shadower).to receive(:realpath).and_return(bar_shadower)
+
+        allow(f).to receive_messages(versioned_formulae_names: ["#{f.name}@1.0"], unversioned_formula_name: nil)
+        allow_any_instance_of(Object).to receive(:which).with("foo", ORIGINAL_PATHS).and_return(sibling_shadower)
+        allow_any_instance_of(Object).to receive(:which).with("bar", ORIGINAL_PATHS).and_return(bar_shadower)
+
+        caveats = described_class.new(f).caveats
+        expect(caveats).to include("foo (shadowed by #{sibling_shadower} from #{f.name}@1.0)")
+        expect(caveats).to include("bar (shadowed by #{bar_shadower})")
+        expect(caveats).to include("Run `brew link #{f.name}`")
+      end
     end
 
     describe "shell completions" do
       let(:f) do
         formula do
+          T.bind(self, T.class_of(Formula))
           url "foo-1.0"
         end
       end

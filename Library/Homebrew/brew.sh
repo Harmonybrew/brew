@@ -268,6 +268,8 @@ fi
 ##### Next, define all other helper functions.
 #####
 
+source "${HOMEBREW_LIBRARY}/Homebrew/utils.sh"
+
 check-run-command-as-root() {
   [[ -z ${HOMEBREW_OHOS} ]] || return
   [[ "${EUID}" == 0 || "${UID}" == 0 ]] || return
@@ -276,6 +278,14 @@ check-run-command-as-root() {
   [[ -f /.dockerenv ]] && return
   [[ -f /run/.containerenv ]] && return
   [[ -f /proc/1/cgroup ]] && grep -E "azpl_job|actions_job|docker|garden|kubepods" -q /proc/1/cgroup && return
+
+  # `brew as-console-user` is run by root-owned MDM/Munki/Jamf workflows so it
+  # can immediately dispatch the requested Homebrew command as the console user.
+  [[ "${HOMEBREW_COMMAND}" == "as-console-user" ]] && return
+
+  # `brew setup-sandbox` is intended to be run with `sudo` to prepare the
+  # Homebrew sandbox.
+  [[ "${HOMEBREW_COMMAND}" == "setup-sandbox" ]] && return
 
   # `brew services` may need `sudo` for system-wide daemons.
   if [[ "${HOMEBREW_COMMAND}" == "services" ]]
@@ -370,6 +380,8 @@ auto-update() {
   [[ -z "${HOMEBREW_AUTO_UPDATING}" ]] || return
   [[ -z "${HOMEBREW_UPDATE_AUTO}" ]] || return
   [[ -z "${HOMEBREW_AUTO_UPDATE_CHECKED}" ]] || return
+  # Worktrees may share Git metadata with another checkout, so skip background updates.
+  [[ ! -f "${HOMEBREW_REPOSITORY}/.git" ]] || return
 
   # If we've checked for updates, we don't need to check again.
   export HOMEBREW_AUTO_UPDATE_CHECKED="1"
@@ -978,7 +990,17 @@ case "${HOMEBREW_COMMAND}" in
   -v) HOMEBREW_COMMAND="--version" ;;
   lc) HOMEBREW_COMMAND="livecheck" ;;
   tc) HOMEBREW_COMMAND="typecheck" ;;
+  x) HOMEBREW_COMMAND="exec" ;;
 esac
+# `update.sh` assumes normal repositories, so fail before it mutates a worktree.
+if [[ "${HOMEBREW_COMMAND}" == "update" && -z "${HOMEBREW_HELP}" && -f "${HOMEBREW_REPOSITORY}/.git" ]]
+then
+  for arg in "$@"
+  do
+    [[ "${arg}" == "--auto-update" ]] && exit 0
+  done
+  odie "Cannot \`brew update\` in a Homebrew/brew Git worktree."
+fi
 if [[ ("${HOMEBREW_COMMAND}" == "audit" || "${HOMEBREW_COMMAND}" == "lgtm" ||
       "${HOMEBREW_COMMAND}" == "style" || "${HOMEBREW_COMMAND}" == "tests") &&
       "${HOMEBREW_CACHE}" != "${HOMEBREW_REPOSITORY}/tmp/cache" ]]
@@ -1100,23 +1122,30 @@ EOS
   export HOMEBREW_DEV_CMD_RUN="1"
 fi
 
+# Enable features for developers and CI before they become the default for everyone.
+if [[ -n "${HOMEBREW_DEVELOPER}" ]]
+then
+  :
+fi
+
+# Enable features for users who have run a devcmd before they become the default for everyone.
 if [[ -n "${HOMEBREW_DEVELOPER}" || -n "${HOMEBREW_DEV_CMD_RUN}" ]]
 then
-  # Always run with Sorbet for Homebrew developers or when a Homebrew developer command has been run.
+  :
+fi
+
+# Only enable runtime typechecking for commands where correctness matters more
+# than performance.
+if [[ "${HOMEBREW_COMMAND}" == "test" || "${HOMEBREW_COMMAND}" == "test-bot" ||
+      "${HOMEBREW_COMMAND}" == "tests" ]]
+then
   export HOMEBREW_SORBET_RUNTIME="1"
 fi
 
-# Provide a (temporary, undocumented) way to disable Sorbet globally if needed
-# to avoid reverting the above.
-if [[ -n "${HOMEBREW_NO_SORBET_RUNTIME}" ]]
-then
-  unset HOMEBREW_SORBET_RUNTIME
-fi
-
-if [[ -f "${HOMEBREW_LIBRARY}/Homebrew/cmd/${HOMEBREW_COMMAND}.sh" ]]
+if [[ -z "${HOMEBREW_FORCE_RUBY_COMMAND:-}" && -f "${HOMEBREW_LIBRARY}/Homebrew/cmd/${HOMEBREW_COMMAND}.sh" ]]
 then
   HOMEBREW_BASH_COMMAND="${HOMEBREW_LIBRARY}/Homebrew/cmd/${HOMEBREW_COMMAND}.sh"
-elif [[ -f "${HOMEBREW_LIBRARY}/Homebrew/dev-cmd/${HOMEBREW_COMMAND}.sh" ]]
+elif [[ -z "${HOMEBREW_FORCE_RUBY_COMMAND:-}" && -f "${HOMEBREW_LIBRARY}/Homebrew/dev-cmd/${HOMEBREW_COMMAND}.sh" ]]
 then
   HOMEBREW_BASH_COMMAND="${HOMEBREW_LIBRARY}/Homebrew/dev-cmd/${HOMEBREW_COMMAND}.sh"
 fi

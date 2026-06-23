@@ -51,7 +51,7 @@ module Utils
 
       sig { params(filename: String).returns(T::Array[String]) }
       def extname_tag_rebuild(filename)
-        HOMEBREW_BOTTLES_EXTNAME_REGEX.match(filename).to_a
+        HOMEBREW_BOTTLES_EXTNAME_REGEX.match(filename).to_a.map(&:to_s)
       end
 
       sig { params(bottle_file: Pathname).returns(T.nilable(String)) }
@@ -175,6 +175,15 @@ module Utils
         system = T.must(match[:system]).to_sym
         arch = match[:arch]&.to_sym || :x86_64
         new(system:, arch:)
+      end
+
+      sig { params(arg: T.nilable(Symbol), os: Symbol, arch: Symbol).returns(T.attached_class) }
+      def self.from_arg(arg, os:, arch:)
+        if arg
+          from_symbol(arg)
+        else
+          new(system: os, arch:)
+        end
       end
 
       sig { params(system: Symbol, arch: Symbol).void }

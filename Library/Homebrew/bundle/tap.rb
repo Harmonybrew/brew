@@ -3,6 +3,7 @@
 
 require "json"
 require "bundle/package_type"
+require "trust"
 
 module Homebrew
   module Bundle
@@ -70,6 +71,8 @@ module Homebrew
             return false
           end
 
+          require "tap"
+          ::Tap.fetch(name).clear_cache
           installed_taps << name
           true
         end
@@ -90,7 +93,9 @@ module Homebrew
               end
               ", \"#{tap_remote}\""
             end
-            "tap \"#{tap.name}\"#{remote}"
+            tapline = "tap \"#{tap.name}\"#{remote}"
+            tapline += ", trusted: true" if Homebrew::Trust.explicitly_trusted_tap?(tap)
+            tapline
           end.sort.uniq.join("\n")
         end
 

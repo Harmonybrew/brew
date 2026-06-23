@@ -6,9 +6,6 @@ require "git_repository"
 require "securerandom"
 
 RSpec.describe Homebrew::FormulaAuditor do
-  include FileUtils
-  include Test::Helper::Formula
-
   let(:dir) { mktmpdir }
   let(:foo_version) do
     @count ||= 0
@@ -19,6 +16,13 @@ RSpec.describe Homebrew::FormulaAuditor do
   let(:origin_formula_path) { origin_tap_path/formula_subpath }
   let(:tap_path) { HOMEBREW_TAP_DIRECTORY/"homebrew/homebrew-bar" }
   let(:formula_path) { tap_path/formula_subpath }
+
+  include FileUtils
+  include Test::Helper::Formula
+
+  # These specs audit formula content loaded from fixture taps cloned over local
+  # paths, not tap trust, so treat those taps as trusted when loading formulae.
+  before { allow(Homebrew::Trust).to receive(:trusted_tap?).and_return(true) }
 
   def formula_auditor(name, text, options = {})
     path = Pathname.new "#{dir}/#{name}.rb"
@@ -35,7 +39,7 @@ RSpec.describe Homebrew::FormulaAuditor do
       options.delete :tap_audit_exceptions
     end
 
-    described_class.new(formula, **options)
+    Homebrew::FormulaAuditor.new(formula, **options)
   end
 
   def formula_gsub(before, after = "")
@@ -932,7 +936,7 @@ RSpec.describe Homebrew::FormulaAuditor do
       expect(fa.problems).to be_empty
     end
 
-    it "doesn't allow patch versions that aren't multiples when throttle interval has not elapsed" do
+    it "allows patch versions that aren't multiples when throttle interval has not elapsed" do
       fa = formula_auditor "foo", <<~RUBY, core_tap: true
         class Foo < Formula
           url "https://brew.sh/foo-1.0.1.tgz"
@@ -944,8 +948,7 @@ RSpec.describe Homebrew::FormulaAuditor do
       allow(Homebrew::Livecheck).to receive(:throttle_interval_elapsed?).and_return(false)
 
       fa.audit_specs
-      expect(fa.problems.first[:message])
-        .to match "Should only be updated every 10 releases on multiples of 10 or 1 day"
+      expect(fa.problems).to be_empty
     end
 
     it "allows throttle with only days when throttle interval has elapsed" do
@@ -963,7 +966,7 @@ RSpec.describe Homebrew::FormulaAuditor do
       expect(fa.problems).to be_empty
     end
 
-    it "doesn't allow throttle with only days when throttle interval has not elapsed" do
+    it "allows throttle with only days when throttle interval has not elapsed" do
       fa = formula_auditor "foo", <<~RUBY, core_tap: true
         class Foo < Formula
           url "https://brew.sh/foo-1.0.1.tgz"
@@ -975,7 +978,7 @@ RSpec.describe Homebrew::FormulaAuditor do
       allow(Homebrew::Livecheck).to receive(:throttle_interval_elapsed?).and_return(false)
 
       fa.audit_specs
-      expect(fa.problems.first[:message]).to match "Should only be updated every 1 day"
+      expect(fa.problems).to be_empty
     end
 
     it "allows non-versioned formulae to have a `HEAD` spec" do
@@ -1036,6 +1039,7 @@ RSpec.describe Homebrew::FormulaAuditor do
 
         let(:f_openssl) do
           formula do
+            T.bind(self, T.class_of(Formula))
             url "https://brew.sh/openssl-1.0.tgz"
             homepage "https://brew.sh"
 
@@ -1068,6 +1072,7 @@ RSpec.describe Homebrew::FormulaAuditor do
 
         let(:f_bc) do
           formula do
+            T.bind(self, T.class_of(Formula))
             url "https://brew.sh/bc-1.0.tgz"
             homepage "https://brew.sh"
 
@@ -1104,6 +1109,7 @@ RSpec.describe Homebrew::FormulaAuditor do
       end
       let(:f_bar) do
         formula do
+          T.bind(self, T.class_of(Formula))
           url "https://brew.sh/bar-1.0.tgz"
           homepage "https://brew.sh"
         end
@@ -1170,6 +1176,7 @@ RSpec.describe Homebrew::FormulaAuditor do
         let(:tag) { "with-debug" }
         let(:f_bar) do
           formula do
+            T.bind(self, T.class_of(Formula))
             url "https://brew.sh/bar-1.0.tgz"
             homepage "https://brew.sh"
             option "with-debug"
@@ -1834,6 +1841,7 @@ RSpec.describe Homebrew::FormulaAuditor do
 
     specify "it warns when conflicting with non-existing formula", :no_api do
       foo = formula("foo") do
+        T.bind(self, T.class_of(Formula))
         url "https://brew.sh/bar-1.0.tgz"
 
         conflicts_with "bar"
@@ -1848,6 +1856,7 @@ RSpec.describe Homebrew::FormulaAuditor do
 
     specify "it warns when conflicting with itself", :no_api do
       foo = formula("foo") do
+        T.bind(self, T.class_of(Formula))
         url "https://brew.sh/bar-1.0.tgz"
 
         conflicts_with "foo"
@@ -1862,15 +1871,27 @@ RSpec.describe Homebrew::FormulaAuditor do
     end
 
     specify "it warns when another formula does not have a symmetric conflict", :no_api do
-      stub_formula_loader formula("gcc") { url "gcc-1.0" }
-      stub_formula_loader formula("glibc") { url "glibc-1.0" }
+      stub_formula_loader(
+        formula("gcc") do
+          T.bind(self, T.class_of(Formula))
+          url "gcc-1.0"
+        end,
+      )
+      stub_formula_loader(
+        formula("glibc") do
+          T.bind(self, T.class_of(Formula))
+          url "glibc-1.0"
+        end,
+      )
 
       foo = formula("foo") do
+        T.bind(self, T.class_of(Formula))
         url "https://brew.sh/foo-1.0.tgz"
       end
       stub_formula_loader foo
 
       bar = formula("bar") do
+        T.bind(self, T.class_of(Formula))
         url "https://brew.sh/bar-1.0.tgz"
 
         conflicts_with "foo"

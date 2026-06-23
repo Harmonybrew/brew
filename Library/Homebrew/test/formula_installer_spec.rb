@@ -20,10 +20,12 @@ RSpec.describe FormulaInstaller do
   def temporary_install(formula, **options)
     expect(formula).not_to be_latest_version_installed
 
-    installer = described_class.new(formula, **options)
+    installer = FormulaInstaller.new(formula, **options)
 
-    installer.fetch
-    installer.install
+    with_env(HOMEBREW_NO_INSTALL_FROM_API: "1") do
+      installer.fetch
+      installer.install
+    end
 
     keg = Keg.new(formula.prefix)
 
@@ -84,6 +86,39 @@ RSpec.describe FormulaInstaller do
     end
   end
 
+  describe "#build_bottle_postinstall" do
+    let(:f) do
+      formula "bottle-config" do
+        T.bind(self, T.class_of(Formula))
+        url "foo-1.0"
+      end
+    end
+    let(:config_file) { HOMEBREW_PREFIX/"etc/bottle-config.conf" }
+
+    before do
+      FileUtils.rm_rf f.rack
+      FileUtils.rm_f config_file
+      FileUtils.rm_f Pathname("#{config_file}.default")
+    end
+
+    after do
+      FileUtils.rm_rf f.rack
+      FileUtils.rm_f config_file
+      FileUtils.rm_f Pathname("#{config_file}.default")
+    end
+
+    it "stores new prefix config where install_etc_var restores it from" do
+      installer = described_class.new(f)
+      installer.build_bottle_preinstall
+      config_file.dirname.mkpath
+      config_file.write "new\n"
+
+      installer.build_bottle_postinstall
+
+      expect((f.bottle_prefix/"etc/bottle-config.conf").read).to eq("new\n")
+    end
+  end
+
   describe "#verify_deps_exist" do
     it "does not install an untapped dependency tap" do
       formula = Testball.new
@@ -101,9 +136,66 @@ RSpec.describe FormulaInstaller do
     end
   end
 
+  describe "#fetch_bottle_tab" do
+    it "does not enqueue cached bottle manifests" do
+      formula = formula("deno") do
+        T.bind(self, T.class_of(Formula))
+        url "https://brew.sh/deno-2.7.11.tar.gz"
+
+        bottle do
+          root_url HOMEBREW_BOTTLE_DEFAULT_DOMAIN
+          sha256 cellar: :any_skip_relocation,
+                 Utils::Bottles.tag.to_sym => "d7b9f4e8bf83608b71fe958a99f19f2e5e68bb2582965d32e41759c24f1aef97"
+        end
+      end
+      installer = described_class.new(formula)
+      installer.download_queue = instance_double(Homebrew::DownloadQueue)
+      manifest_resource = formula.bottle&.github_packages_manifest_resource
+      cached_download = manifest_resource&.cached_download
+
+      allow(manifest_resource).to receive(:downloaded?).and_return(true)
+      expect(manifest_resource).to receive(:verify_download_integrity).with(cached_download) do
+        expect(Context.current.quiet?).to be(true)
+      end
+      expect(manifest_resource).not_to receive(:clear_cache)
+      expect(installer.download_queue).not_to receive(:enqueue)
+
+      installer.fetch_bottle_tab(enqueue: true)
+    end
+
+    it "enqueues invalid cached bottle manifests" do
+      formula = formula("deno") do
+        T.bind(self, T.class_of(Formula))
+        url "https://brew.sh/deno-2.7.11.tar.gz"
+
+        bottle do
+          root_url HOMEBREW_BOTTLE_DEFAULT_DOMAIN
+          sha256 cellar: :any_skip_relocation,
+                 Utils::Bottles.tag.to_sym => "d7b9f4e8bf83608b71fe958a99f19f2e5e68bb2582965d32e41759c24f1aef97"
+        end
+      end
+      installer = described_class.new(formula)
+      installer.download_queue = instance_double(Homebrew::DownloadQueue)
+      manifest_resource = formula.bottle&.github_packages_manifest_resource
+
+      allow(manifest_resource).to receive(:downloaded?).and_return(true)
+      manifest_resource&.instance_variable_set(:@manifest_annotations, {})
+      expect(manifest_resource).to receive(:verify_download_integrity) do
+        expect(Context.current.quiet?).to be(true)
+        raise Resource::BottleManifest::Error
+      end
+      expect(installer.download_queue).to receive(:enqueue).with(manifest_resource)
+
+      installer.fetch_bottle_tab(enqueue: true)
+
+      expect(manifest_resource&.instance_variable_get(:@manifest_annotations)).to be_nil
+    end
+  end
+
   describe "linking defaults" do
     it "links non-keg-only formulae when link_keg is false" do
       ordinary_formula = formula "homebrew-link-default" do
+        T.bind(self, T.class_of(Formula))
         url "foo-1.0"
       end
 
@@ -112,12 +204,17 @@ RSpec.describe FormulaInstaller do
 
     it "links non-keg-only dependencies even when they were not previously linked" do
       dependency_formula = formula "homebrew-link-default-dependency" do
+        T.bind(self, T.class_of(Formula))
         url "foo-1.0"
       end
       dependency = instance_double(Dependency, to_formula: dependency_formula, name: dependency_formula.name,
                                                options: Options.new)
       installer = described_class.new(Testball.new)
-      child_installer = nil
+      # Sorbet doesn't like `T.let(nil, T.nilable(described_class))`, but the
+      # RuboCop will always autocorrect to that.
+      # rubocop:disable RSpec/DescribedClass
+      child_installer = T.let(nil, T.nilable(FormulaInstaller))
+      # rubocop:enable RSpec/DescribedClass
 
       allow(dependency_formula).to receive_messages(
         linked_keg:                Pathname("/tmp/nonexistent-linked-keg"),
@@ -147,6 +244,7 @@ RSpec.describe FormulaInstaller do
     let(:formula_name) { "#{base_name}@1.0" }
     let(:keg_only_formula) do
       formula formula_name do
+        T.bind(self, T.class_of(Formula))
         url "foo-1.0"
         keg_only :versioned_formula
       end
@@ -187,6 +285,7 @@ RSpec.describe FormulaInstaller do
 
     it "does not link by default when another @-versioned formula is installed" do
       other_version = formula "#{base_name}@2.0" do
+        T.bind(self, T.class_of(Formula))
         url "foo-2.0"
         keg_only :versioned_formula
       end
@@ -200,6 +299,7 @@ RSpec.describe FormulaInstaller do
 
     it "does not link by default when the unversioned sibling is installed" do
       unversioned_formula = formula base_name do
+        T.bind(self, T.class_of(Formula))
         url "foo-1.0"
       end
       allow(unversioned_formula).to receive(:any_version_installed?).and_return(true)
@@ -212,6 +312,7 @@ RSpec.describe FormulaInstaller do
 
     it "does not link by default when the unversioned sibling is keg-only" do
       unversioned_formula = formula base_name do
+        T.bind(self, T.class_of(Formula))
         url "foo-1.0"
         keg_only "some reason"
       end
@@ -224,6 +325,7 @@ RSpec.describe FormulaInstaller do
 
     it "does not link by default when the -full variant is installed" do
       full_variant = formula "#{base_name}-full" do
+        T.bind(self, T.class_of(Formula))
         url "foo-full-1.0"
         keg_only :versioned_formula
       end
@@ -237,10 +339,12 @@ RSpec.describe FormulaInstaller do
 
     it "does not link by default when the non-full variant is installed" do
       full_formula = formula "#{base_name}-full" do
+        T.bind(self, T.class_of(Formula))
         url "foo-full-1.0"
         keg_only :versioned_formula
       end
       non_full_variant = formula base_name do
+        T.bind(self, T.class_of(Formula))
         url "foo-1.0"
         keg_only :versioned_formula
       end
@@ -257,12 +361,14 @@ RSpec.describe FormulaInstaller do
   describe "#link" do
     let(:versioned_formula) do
       formula "homebrew-versioned-formula@1.0" do
+        T.bind(self, T.class_of(Formula))
         url "foo-1.0"
         keg_only :versioned_formula
       end
     end
     let(:other_version) do
       formula "homebrew-versioned-formula" do
+        T.bind(self, T.class_of(Formula))
         url "foo-2.0"
         keg_only :versioned_formula
       end
@@ -307,6 +413,7 @@ RSpec.describe FormulaInstaller do
     let(:formula_name) { "#{base_name}@1.0" }
     let(:keg_only_formula) do
       formula formula_name do
+        T.bind(self, T.class_of(Formula))
         url "foo-1.0"
         keg_only :versioned_formula
       end
@@ -314,6 +421,7 @@ RSpec.describe FormulaInstaller do
 
     it "explains why a versioned formula was installed but not linked" do
       unversioned_formula = formula base_name do
+        T.bind(self, T.class_of(Formula))
         url "foo-1.0"
       end
       allow(unversioned_formula).to receive_messages(any_version_installed?: true, linked?: true)
@@ -343,7 +451,7 @@ RSpec.describe FormulaInstaller do
           depends_on "#{dep_name}"
         end
       RUBY
-      Formulary.cache.delete(dep_path)
+      Formulary.cache.delete(dep_path.to_s)
       f = Formulary.factory(dep_name)
 
       fi = described_class.new(f)
@@ -366,7 +474,7 @@ RSpec.describe FormulaInstaller do
           depends_on "#{formula2_name}"
         end
       RUBY
-      Formulary.cache.delete(formula1_path)
+      Formulary.cache.delete(formula1_path.to_s)
       formula1 = Formulary.factory(formula1_name)
 
       formula2_path = CoreTap.instance.new_formula_path(formula2_name)
@@ -380,6 +488,78 @@ RSpec.describe FormulaInstaller do
       Formulary.cache.delete(formula2_path)
 
       fi = described_class.new(formula1)
+
+      expect do
+        fi.check_install_sanity
+      end.to raise_error(CannotInstallFormulaError)
+    end
+
+    it "does not raise on cyclic dependency through direct implicit Bubblewrap" do
+      ENV["HOMEBREW_DEVELOPER"] = "1"
+
+      formula_name = "homebrew-test-formula"
+      f = formula formula_name do
+        T.bind(self, T.class_of(Formula))
+        url "foo-1.0"
+      end
+      dep = Dependency.new("bubblewrap", [:implicit])
+
+      allow(f).to receive_messages(deps: [dep], recursive_dependencies: [])
+
+      fi = described_class.new(f)
+
+      expect do
+        fi.check_install_sanity
+      end.not_to raise_error
+    end
+
+    it "does not raise on cyclic dependency through recursive implicit Bubblewrap" do
+      ENV["HOMEBREW_DEVELOPER"] = "1"
+
+      formula_name = "homebrew-test-formula"
+      f = formula formula_name do
+        T.bind(self, T.class_of(Formula))
+        url "foo-1.0"
+      end
+      dep = Dependency.new("cmake", [:build])
+      implicit_bubblewrap = Dependency.new("bubblewrap", [:implicit])
+      recursive_dep = Dependency.new(formula_name)
+      dep_formula = instance_double(Formula)
+
+      allow(f).to receive_messages(deps: [dep], recursive_dependencies: [])
+      allow(dep).to receive(:to_formula).and_return(dep_formula)
+      allow(dep_formula).to receive(:recursive_dependencies) do |&block|
+        (block&.call(dep_formula, implicit_bubblewrap) == Dependable::PRUNE) ? [] : [recursive_dep]
+      end
+
+      fi = described_class.new(f)
+
+      expect do
+        fi.check_install_sanity
+      end.not_to raise_error
+    end
+
+    it "raises on cyclic dependency through recursive explicit Bubblewrap" do
+      ENV["HOMEBREW_DEVELOPER"] = "1"
+
+      formula_name = "homebrew-test-formula"
+      f = formula formula_name do
+        T.bind(self, T.class_of(Formula))
+        url "foo-1.0"
+      end
+      dep = Dependency.new("cmake", [:build])
+      explicit_bubblewrap = Dependency.new("bubblewrap")
+      recursive_dep = Dependency.new(formula_name)
+      dep_formula = instance_double(Formula)
+
+      allow(f).to receive_messages(deps: [dep], recursive_dependencies: [])
+      allow(dep).to receive(:to_formula).and_return(dep_formula)
+      allow(dep_formula).to receive(:recursive_dependencies) do |&block|
+        block&.call(dep_formula, explicit_bubblewrap)
+        [recursive_dep]
+      end
+
+      fi = described_class.new(f)
 
       expect do
         fi.check_install_sanity
@@ -400,6 +580,7 @@ RSpec.describe FormulaInstaller do
       dependency = Formulary.factory(dep_name)
 
       dependent = formula do
+        T.bind(self, T.class_of(Formula))
         url "foo"
         version "0.5"
         depends_on dependency.name.to_s
@@ -529,13 +710,14 @@ RSpec.describe FormulaInstaller do
   describe "#forbidden_tap_check" do
     before do
       allow(Tap).to receive_messages(allowed_taps: allowed_taps_set, forbidden_taps: forbidden_taps_set)
+      allow(Homebrew::Trust).to receive(:trusted_tap?).and_return(true)
     end
 
     let(:homebrew_forbidden) { Tap.fetch("homebrew/forbidden") }
     let(:allowed_third_party) { Tap.fetch("nothomebrew/allowed") }
     let(:disallowed_third_party) { Tap.fetch("nothomebrew/notallowed") }
-    let(:allowed_taps_set) { Set.new([allowed_third_party]) }
-    let(:forbidden_taps_set) { Set.new([homebrew_forbidden]) }
+    let(:allowed_taps_set) { [allowed_third_party.name] }
+    let(:forbidden_taps_set) { [homebrew_forbidden.name] }
 
     it "raises on forbidden tap on formula" do
       f_tap = homebrew_forbidden
@@ -690,6 +872,107 @@ RSpec.describe FormulaInstaller do
     end
   end
 
+  describe "#prelude_fetch" do
+    it "uses API bottle metadata for API-loaded formula manifests" do
+      formula = formula("deno") do
+        T.bind(self, T.class_of(Formula))
+        url "https://brew.sh/deno-2.7.11.tar.gz"
+      end
+      formula_struct = Homebrew::API::FormulaStruct.new(
+        bottle_checksums:     [
+          {
+            cellar:                  :any_skip_relocation,
+            Utils::Bottles.tag.to_sym => "d7b9f4e8bf83608b71fe958a99f19f2e5e68bb2582965d32e41759c24f1aef97",
+          },
+        ],
+        bottle_present:       true,
+        desc:                 "deno",
+        homepage:             "https://brew.sh",
+        license:              "MIT",
+        ruby_source_checksum: "abc123",
+        stable_present:       true,
+        stable_version:       "2.7.11",
+      )
+      installer = described_class.new(formula, ignore_deps: true)
+      installer.download_queue = instance_double(Homebrew::DownloadQueue)
+
+      allow(formula).to receive_messages(
+        bottle_tag?:               true,
+        core_formula?:             true,
+        loaded_from_internal_api?: true,
+        pour_bottle?:              true,
+      )
+      allow(Homebrew::API::Internal).to receive(:formula_struct).with("deno").and_return(formula_struct)
+      expect(formula).not_to receive(:bottle_for_tag)
+      expect(formula).not_to receive(:bottle)
+      expect(installer.download_queue).to receive(:enqueue).with(an_instance_of(Resource::BottleManifest))
+
+      installer.prelude_fetch
+    end
+
+    it "does not repeat source download prelude work" do
+      f = formula("homebrew-prelude-fetch-once") do
+        T.bind(self, T.class_of(Formula))
+        url "https://brew.sh/prelude-fetch-once-0.1.tar.gz"
+      end
+      allow(f).to receive(:loaded_from_api?).and_return(true)
+      fi = described_class.new(f, ignore_deps: true)
+      fi.download_queue = instance_double(Homebrew::DownloadQueue)
+
+      expect(Homebrew::API::Formula).to receive(:source_download)
+        .with(f, download_queue: fi.download_queue, enqueue: true)
+        .once
+
+      fi.prelude_fetch
+      fi.prelude_fetch
+    end
+
+    it "raises on forbidden formula tap before fetching the source from the API" do
+      homebrew_forbidden = Tap.fetch("homebrew/forbidden")
+      allow(Tap).to receive_messages(allowed_taps: [], forbidden_taps: [homebrew_forbidden.name])
+      f_name = "homebrew-forbidden-fail-fast-tap"
+      f_path = homebrew_forbidden.new_formula_path(f_name)
+      f_path.parent.mkpath
+      f_path.write <<~RUBY
+        class #{Formulary.class_s(f_name)} < Formula
+          url "foo"
+          version "0.1"
+        end
+      RUBY
+      Formulary.cache.delete(f_path)
+
+      f = Formulary.factory("#{homebrew_forbidden}/#{f_name}")
+      allow(f).to receive(:loaded_from_api?).and_return(true)
+      fi = described_class.new(f)
+
+      expect(Homebrew::API::Formula).not_to receive(:source_download)
+
+      expect { fi.prelude_fetch }.to raise_error(CannotInstallFormulaError, /has the tap #{homebrew_forbidden}/)
+    ensure
+      FileUtils.rm_r(f_path.parent.parent)
+    end
+
+    it "raises on forbidden formula before fetching the source from the API" do
+      ENV["HOMEBREW_FORBIDDEN_FORMULAE"] = f_name = "homebrew-forbidden-fail-fast-formula"
+      f_path = CoreTap.instance.new_formula_path(f_name)
+      f_path.write <<~RUBY
+        class #{Formulary.class_s(f_name)} < Formula
+          url "foo"
+          version "0.1"
+        end
+      RUBY
+      Formulary.cache.delete(f_path)
+
+      f = Formulary.factory(f_name)
+      allow(f).to receive(:loaded_from_api?).and_return(true)
+      fi = described_class.new(f)
+
+      expect(Homebrew::API::Formula).not_to receive(:source_download)
+
+      expect { fi.prelude_fetch }.to raise_error(CannotInstallFormulaError, /was forbidden/)
+    end
+  end
+
   specify "install fails with BuildError when a system() call fails" do
     ENV["HOMEBREW_TEST_NO_EXIT_CLEANUP"] = "1"
     ENV["FAILBALL_BUILD_ERROR"] = "1"
@@ -712,8 +995,10 @@ RSpec.describe FormulaInstaller do
 
     it "shows audit problems if HOMEBREW_DEVELOPER is set" do
       ENV["HOMEBREW_DEVELOPER"] = "1"
-      formula_installer.fetch
-      formula_installer.install
+      with_env(HOMEBREW_NO_INSTALL_FROM_API: "1") do
+        formula_installer.fetch
+        formula_installer.install
+      end
       expect(formula_installer).to receive(:audit_installed).and_call_original
       formula_installer.caveats
     end
@@ -832,6 +1117,32 @@ RSpec.describe FormulaInstaller do
       expect do
         installer.build
       end.to raise_error(CannotInstallFormulaError, /source code not found/)
+    end
+
+    it "exposes local formula paths to the sandbox" do
+      formula_path = mktmpdir/"homebrew-local-formula.rb"
+      FileUtils.touch formula_path
+      formula = formula("homebrew-local-formula", path: formula_path) do
+        T.bind(self, T.class_of(Formula))
+        url "foo"
+        version "1.0"
+      end
+      installer = described_class.new(formula)
+      sandbox = instance_double(Sandbox)
+
+      allow(installer).to receive(:build_argv).and_return([])
+      allow(Sandbox).to receive_messages(ensure_sandbox_installed!: nil, available?: true, new: sandbox)
+      allow(sandbox).to receive_messages(record_log: nil, allow_read_if_exists: nil, allow_write_temp_and_cache: nil,
+                                         allow_write_log: nil, allow_cvs: nil, allow_fossil: nil,
+                                         allow_write_xcode: nil, allow_write_cellar: nil, deny_read_home: nil,
+                                         run: nil)
+      allow(formula).to receive_messages(logs: mktmpdir, update_head_version: nil, prefix: mktmpdir,
+                                         network_access_allowed?: true)
+      allow(Keg).to receive(:new).and_return(instance_double(Keg, empty_installation?: false))
+
+      expect(sandbox).to receive(:allow_read_if_exists).with(path: formula_path)
+
+      installer.build
     end
   end
 end

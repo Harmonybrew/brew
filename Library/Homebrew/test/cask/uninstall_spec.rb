@@ -37,6 +37,20 @@ RSpec.describe Cask::Uninstall, :cask do
       end.not_to raise_error
     end
 
+    it "does not uninstall a pinned Cask" do
+      caffeine = Cask::CaskLoader.load(cask_path("local-caffeine"))
+      InstallHelper.stub_cask_installation(caffeine)
+      caffeine.pin
+
+      expect(Cask::Installer).not_to receive(:new)
+      expect do
+        described_class.uninstall_casks(caffeine)
+      end.to output(/local-caffeine is pinned\. You must unpin it to uninstall\./).to_stderr
+
+      expect(caffeine).to be_pinned
+      caffeine.unpin
+    end
+
     it "can uninstall and unlink multiple Casks at once" do
       caffeine = Cask::CaskLoader.load(cask_path("local-caffeine"))
       transmission = Cask::CaskLoader.load(cask_path("local-transmission-zip"))
@@ -50,9 +64,9 @@ RSpec.describe Cask::Uninstall, :cask do
       described_class.uninstall_casks(caffeine, transmission)
 
       expect(caffeine).not_to be_installed
-      expect(caffeine.config.appdir.join("Transmission.app")).not_to exist
+      expect(Pathname(caffeine.config.appdir).join("Transmission.app")).not_to exist
       expect(transmission).not_to be_installed
-      expect(transmission.config.appdir.join("Caffeine.app")).not_to exist
+      expect(Pathname(transmission.config.appdir).join("Caffeine.app")).not_to exist
     end
 
     it "can uninstall Casks when the uninstall script is missing, but only when using `--force`" do
@@ -62,7 +76,7 @@ RSpec.describe Cask::Uninstall, :cask do
 
       expect(cask).to be_installed
 
-      FileUtils.rm_r(cask.config.appdir.join("MyFancyApp.app"))
+      FileUtils.rm_r(Pathname(cask.config.appdir).join("MyFancyApp.app"))
 
       expect { described_class.uninstall_casks(cask) }
         .to raise_error(Cask::CaskError, /uninstall script .* does not exist/)

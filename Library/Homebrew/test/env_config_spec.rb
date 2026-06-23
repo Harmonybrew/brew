@@ -1,4 +1,4 @@
-# typed: false
+# typed: true
 # frozen_string_literal: true
 
 require "diagnostic"
@@ -8,7 +8,7 @@ RSpec.describe Homebrew::EnvConfig do
 
   describe "ENVS" do
     it "sorts alphabetically" do
-      expect(env_config::ENVS.keys).to eql(env_config::ENVS.keys.sort)
+      expect(Homebrew::EnvConfig::ENVS.keys).to eql(Homebrew::EnvConfig::ENVS.keys.sort)
     end
   end
 
@@ -19,6 +19,54 @@ RSpec.describe Homebrew::EnvConfig do
 
     it "generates boolean method names" do
       expect(env_config.env_method_name("HOMEBREW_BAR", boolean: true)).to eql("bar?")
+    end
+  end
+
+  describe ".env_value" do
+    it "deprecates variables using ENVS metadata" do
+      ENV["HOMEBREW_TEST_DEPRECATED"] = "1"
+
+      expect { env_config.env_value(:HOMEBREW_TEST_DEPRECATED, odeprecated: true) }
+        .to raise_error(MethodDeprecatedError, /HOMEBREW_TEST_DEPRECATED.*deprecated/)
+    ensure
+      ENV["HOMEBREW_TEST_DEPRECATED"] = nil
+    end
+
+    it "disables variables using ENVS metadata" do
+      ENV["HOMEBREW_TEST_DISABLED"] = "1"
+
+      expect { env_config.env_value(:HOMEBREW_TEST_DISABLED, odisabled: true) }
+        .to raise_error(MethodDeprecatedError, /HOMEBREW_TEST_DISABLED.*disabled/)
+    ensure
+      ENV["HOMEBREW_TEST_DISABLED"] = nil
+    end
+
+    it "applies variable deprecations to matching commands" do
+      with_env(HOMEBREW_TEST_DEPRECATED: "1", HOMEBREW_COMMAND: "install") do
+        expect { env_config.env_value(:HOMEBREW_TEST_DEPRECATED, odeprecated: true, commands: ["install"]) }
+          .to raise_error(MethodDeprecatedError, /HOMEBREW_TEST_DEPRECATED.*deprecated/)
+      end
+    end
+
+    it "skips variable deprecations for other commands" do
+      with_env(HOMEBREW_TEST_DEPRECATED: "1", HOMEBREW_COMMAND: "info") do
+        expect(env_config.env_value(:HOMEBREW_TEST_DEPRECATED, odeprecated: true, commands: ["install"]))
+          .to eq("1")
+      end
+    end
+
+    it "applies variable deprecations to matching subcommands" do
+      with_env(HOMEBREW_TEST_DEPRECATED: "1", HOMEBREW_SUBCOMMAND: "install") do
+        expect { env_config.env_value(:HOMEBREW_TEST_DEPRECATED, odeprecated: true, subcommands: ["install"]) }
+          .to raise_error(MethodDeprecatedError, /HOMEBREW_TEST_DEPRECATED.*deprecated/)
+      end
+    end
+
+    it "skips variable deprecations for other subcommands" do
+      with_env(HOMEBREW_TEST_DEPRECATED: "1", HOMEBREW_SUBCOMMAND: "dump") do
+        expect(env_config.env_value(:HOMEBREW_TEST_DEPRECATED, odeprecated: true, subcommands: ["install"]))
+          .to eq("1")
+      end
     end
   end
 
@@ -56,6 +104,45 @@ RSpec.describe Homebrew::EnvConfig do
       ENV["HOMEBREW_BAT"] = nil
       expect(env_config.bat?).to be(false)
     end
+
+    it "returns false if set to a falsey value" do
+      ENV["HOMEBREW_BAT"] = "0"
+      expect(env_config.bat?).to be(false)
+    end
+  end
+
+  describe ".ask?" do
+    before do
+      ENV["HOMEBREW_ASK"] = nil
+      ENV["HOMEBREW_NO_ASK"] = nil
+    end
+
+    it "returns true by default" do
+      expect(env_config.ask?).to be(true)
+    end
+
+    it "returns false if HOMEBREW_NO_ASK is set" do
+      ENV["HOMEBREW_NO_ASK"] = "1"
+      expect(env_config.ask?).to be(false)
+    end
+
+    it "deprecates HOMEBREW_ASK" do
+      ENV["HOMEBREW_ASK"] = "1"
+      expect { env_config.ask? }.to raise_error(MethodDeprecatedError, /HOMEBREW_ASK.*deprecated/)
+    end
+  end
+
+  describe ".color?" do
+    before do
+      ENV["HOMEBREW_COLOR"] = nil
+      ENV["HOMEBREW_NO_COLOR"] = nil
+    end
+
+    it "returns false if HOMEBREW_NO_COLOR is set" do
+      ENV["HOMEBREW_COLOR"] = "1"
+      ENV["HOMEBREW_NO_COLOR"] = "1"
+      expect(env_config.color?).to be(false)
+    end
   end
 
   describe ".make_jobs" do
@@ -71,31 +158,82 @@ RSpec.describe Homebrew::EnvConfig do
     end
   end
 
-  describe ".cask_opts_binaries?" do
-    before do
-      ENV["HOMEBREW_CASK_OPTS"] = nil
-      ENV["HOMEBREW_CASK_OPTS_BINARIES"] = nil
+  describe ".bundle_describe?" do
+    it "returns true if unset" do
+      with_env(HOMEBREW_BUNDLE_DESCRIBE: nil, HOMEBREW_BUNDLE_NO_DESCRIBE: nil) do
+        expect(env_config.bundle_describe?).to be(true)
+      end
     end
 
-    it "returns false if HOMEBREW_CASK_OPTS_BINARIES is set to a falsey value" do
-      ENV["HOMEBREW_CASK_OPTS_BINARIES"] = "0"
-      expect(env_config.cask_opts_binaries?).to be(false)
+    it "returns false if HOMEBREW_BUNDLE_NO_DESCRIBE is set" do
+      with_env(HOMEBREW_BUNDLE_DESCRIBE: "1", HOMEBREW_BUNDLE_NO_DESCRIBE: "1") do
+        expect(env_config.bundle_describe?).to be(false)
+      end
+    end
+
+    it "deprecates HOMEBREW_BUNDLE_DESCRIBE" do
+      with_env(HOMEBREW_BUNDLE_DESCRIBE: "1") do
+        expect { env_config.bundle_describe? }
+          .to raise_error(MethodDeprecatedError, /HOMEBREW_BUNDLE_DESCRIBE.*deprecated/)
+      end
     end
   end
 
-  describe ".cask_opts_require_sha?" do
-    before do
-      ENV["HOMEBREW_CASK_OPTS"] = nil
-      ENV["HOMEBREW_CASK_OPTS_REQUIRE_SHA"] = nil
+  describe ".bundle_jobs" do
+    it "returns auto if unset" do
+      with_env(HOMEBREW_BUNDLE_JOBS: nil, HOMEBREW_BUNDLE_NO_JOBS: nil) do
+        expect(env_config.bundle_jobs).to eql("auto")
+      end
     end
 
-    it "returns true if HOMEBREW_CASK_OPTS_REQUIRE_SHA is set" do
-      ENV["HOMEBREW_CASK_OPTS_REQUIRE_SHA"] = "1"
-      expect(env_config.cask_opts_require_sha?).to be(true)
+    it "returns nil if HOMEBREW_BUNDLE_NO_JOBS is set" do
+      with_env(HOMEBREW_BUNDLE_JOBS: "auto", HOMEBREW_BUNDLE_NO_JOBS: "1") do
+        expect(env_config.bundle_jobs).to be_nil
+      end
+    end
+
+    it "warns if HOMEBREW_BUNDLE_JOBS is explicitly set to the default" do
+      with_env(HOMEBREW_BUNDLE_JOBS: "auto", HOMEBREW_BUNDLE_NO_JOBS: nil) do
+        expect { env_config.bundle_jobs }.to output(/HOMEBREW_BUNDLE_JOBS=auto is now the default/).to_stderr
+      end
+    end
+  end
+
+  describe ".bundle_no_secrets?" do
+    it "returns true if unset" do
+      with_env(HOMEBREW_BUNDLE_NO_SECRETS: nil, HOMEBREW_BUNDLE_SECRETS: nil) do
+        expect(env_config.bundle_no_secrets?).to be(true)
+      end
+    end
+
+    it "returns false if HOMEBREW_BUNDLE_SECRETS is set" do
+      with_env(HOMEBREW_BUNDLE_NO_SECRETS: "1", HOMEBREW_BUNDLE_SECRETS: "1") do
+        expect(env_config.bundle_no_secrets?).to be(false)
+      end
+    end
+
+    it "deprecates HOMEBREW_BUNDLE_NO_SECRETS" do
+      with_env(HOMEBREW_BUNDLE_NO_SECRETS: "1", HOMEBREW_BUNDLE_SECRETS: nil) do
+        expect { env_config.bundle_no_secrets? }
+          .to raise_error(MethodDeprecatedError, /HOMEBREW_BUNDLE_NO_SECRETS.*deprecated/)
+      end
+    end
+  end
+
+  describe ".use_internal_api?" do
+    it "deprecates HOMEBREW_USE_INTERNAL_API" do
+      with_env(HOMEBREW_USE_INTERNAL_API: "1") do
+        expect { env_config.use_internal_api? }
+          .to raise_error(MethodDeprecatedError, /HOMEBREW_USE_INTERNAL_API.*deprecated/)
+      end
     end
   end
 
   describe ".forbid_packages_from_paths?" do
+    around do |example|
+      with_env(HOMEBREW_TESTS: ENV.fetch("HOMEBREW_TESTS", nil)) { example.run }
+    end
+
     before do
       ENV["HOMEBREW_FORBID_PACKAGES_FROM_PATHS"] = nil
       ENV["HOMEBREW_DEVELOPER"] = nil
@@ -126,61 +264,134 @@ RSpec.describe Homebrew::EnvConfig do
   end
 
   describe ".upgrade_auto_updates_casks?" do
-    before do
-      ENV["HOMEBREW_DEVELOPER"] = nil
-      ENV["HOMEBREW_UPGRADE_AUTO_UPDATES_CASKS"] = nil
-      ENV["HOMEBREW_NO_UPGRADE_AUTO_UPDATES_CASKS"] = nil
+    around do |example|
+      with_env(
+        HOMEBREW_DEVELOPER:                     nil,
+        HOMEBREW_UPGRADE_AUTO_UPDATES_CASKS:    nil,
+        HOMEBREW_NO_UPGRADE_AUTO_UPDATES_CASKS: nil,
+      ) { example.run }
     end
 
-    it "returns false if the opt-in is not set" do
-      expect(env_config.upgrade_auto_updates_casks?).to be(false)
-    end
-
-    it "returns true if HOMEBREW_UPGRADE_AUTO_UPDATES_CASKS is set" do
-      ENV["HOMEBREW_UPGRADE_AUTO_UPDATES_CASKS"] = "1"
-      expect(env_config.upgrade_auto_updates_casks?).to be(true)
-    end
-
-    it "returns true if HOMEBREW_DEVELOPER is set" do
+    it "returns true by default" do
       ENV["HOMEBREW_DEVELOPER"] = "1"
       expect(env_config.upgrade_auto_updates_casks?).to be(true)
     end
 
-    it "returns false if HOMEBREW_DEVELOPER is set to a falsey value" do
-      ENV["HOMEBREW_DEVELOPER"] = "0"
-      expect(env_config.upgrade_auto_updates_casks?).to be(false)
+    it "returns true if set to a falsey value" do
+      ENV["HOMEBREW_UPGRADE_AUTO_UPDATES_CASKS"] = "0"
+      expect(env_config.upgrade_auto_updates_casks?).to be(true)
     end
 
-    it "returns false if HOMEBREW_DEVELOPER and HOMEBREW_NO_UPGRADE_AUTO_UPDATES_CASKS are set" do
-      ENV["HOMEBREW_DEVELOPER"] = "1"
-      ENV["HOMEBREW_NO_UPGRADE_AUTO_UPDATES_CASKS"] = "1"
-      expect(env_config.upgrade_auto_updates_casks?).to be(false)
-    end
-
-    it "raises if both opt-in and opt-out are set" do
+    it "returns false if HOMEBREW_NO_UPGRADE_AUTO_UPDATES_CASKS is set" do
       ENV["HOMEBREW_UPGRADE_AUTO_UPDATES_CASKS"] = "1"
       ENV["HOMEBREW_NO_UPGRADE_AUTO_UPDATES_CASKS"] = "1"
-
-      expect { env_config.upgrade_auto_updates_casks? }
-        .to raise_error(UsageError, /cannot both be set/i)
+      expect(env_config.upgrade_auto_updates_casks?).to be(false)
     end
   end
 
-  describe ".use_internal_api?" do
-    it "returns true if HOMEBREW_USE_INTERNAL_API is set" do
-      ENV["HOMEBREW_USE_INTERNAL_API"] = "1"
-      expect(env_config.use_internal_api?).to be(true)
+  describe ".sandbox_linux?" do
+    around do |example|
+      with_env(
+        HOMEBREW_DEVELOPER:        nil,
+        HOMEBREW_NO_SANDBOX_LINUX: nil,
+        HOMEBREW_SANDBOX_LINUX:    nil,
+      ) { example.run }
     end
 
-    it "returns false if HOMEBREW_USE_INTERNAL_API is not set" do
-      ENV["HOMEBREW_USE_INTERNAL_API"] = nil
-      expect(env_config.use_internal_api?).to be(false)
+    it "returns true by default" do
+      expect(env_config.sandbox_linux?).to be(true)
     end
 
-    it "returns false if HOMEBREW_NO_INSTALL_FROM_API is set" do
-      ENV["HOMEBREW_USE_INTERNAL_API"] = "1"
-      ENV["HOMEBREW_NO_INSTALL_FROM_API"] = "1"
-      expect(env_config.use_internal_api?).to be(false)
+    it "returns true for developers" do
+      ENV["HOMEBREW_DEVELOPER"] = "1"
+      expect(env_config.sandbox_linux?).to be(true)
+    end
+
+    it "deprecates HOMEBREW_SANDBOX_LINUX" do
+      ENV["HOMEBREW_SANDBOX_LINUX"] = "1"
+      expect { env_config.sandbox_linux? }.to raise_error(MethodDeprecatedError, /HOMEBREW_SANDBOX_LINUX.*deprecated/)
+    end
+  end
+
+  describe ".no_sandbox_cask?" do
+    it "deprecates HOMEBREW_NO_SANDBOX_CASK" do
+      ENV["HOMEBREW_NO_SANDBOX_CASK"] = "1"
+      expect { env_config.no_sandbox_cask? }
+        .to raise_error(MethodDeprecatedError, /HOMEBREW_NO_SANDBOX_CASK.*deprecated/)
+    ensure
+      ENV["HOMEBREW_NO_SANDBOX_CASK"] = nil
+    end
+  end
+
+  describe ".require_tap_trust?" do
+    around do |example|
+      with_env(
+        HOMEBREW_REQUIRE_TAP_TRUST:    nil,
+        HOMEBREW_NO_REQUIRE_TAP_TRUST: nil,
+      ) { example.run }
+    end
+
+    it "returns true by default" do
+      expect(env_config.require_tap_trust?).to be(true)
+    end
+  end
+
+  describe ".verify_attestations?" do
+    around do |example|
+      with_env(
+        HOMEBREW_VERIFY_ATTESTATIONS:    nil,
+        HOMEBREW_NO_VERIFY_ATTESTATIONS: nil,
+      ) { example.run }
+    end
+
+    it "returns false if HOMEBREW_NO_VERIFY_ATTESTATIONS is set" do
+      ENV["HOMEBREW_VERIFY_ATTESTATIONS"] = "1"
+      ENV["HOMEBREW_NO_VERIFY_ATTESTATIONS"] = "1"
+      expect(env_config.verify_attestations?).to be(false)
+    end
+  end
+
+  describe ".eval_all?" do
+    before do
+      ENV["HOMEBREW_EVAL_ALL"] = nil
+      ENV["HOMEBREW_REQUIRE_TAP_TRUST"] = nil
+      ENV["HOMEBREW_NO_REQUIRE_TAP_TRUST"] = nil
+      ENV["HOMEBREW_DEVELOPER"] = nil
+    end
+
+    it "returns false if HOMEBREW_REQUIRE_TAP_TRUST is set" do
+      ENV["HOMEBREW_REQUIRE_TAP_TRUST"] = "1"
+
+      expect(env_config.eval_all?).to be(false)
+    end
+  end
+
+  describe ".no_eval_env_scrubbing?" do
+    it "deprecates HOMEBREW_NO_EVAL_ENV_SCRUBBING" do
+      ENV["HOMEBREW_NO_EVAL_ENV_SCRUBBING"] = "1"
+      expect { env_config.no_eval_env_scrubbing? }
+        .to raise_error(MethodDeprecatedError, /HOMEBREW_NO_EVAL_ENV_SCRUBBING.*deprecated/)
+    ensure
+      ENV["HOMEBREW_NO_EVAL_ENV_SCRUBBING"] = nil
+    end
+  end
+
+  describe ".tap_trust_configured?" do
+    before do
+      ENV["HOMEBREW_REQUIRE_TAP_TRUST"] = nil
+      ENV["HOMEBREW_NO_REQUIRE_TAP_TRUST"] = nil
+    end
+
+    it "returns true by default" do
+      expect(env_config.tap_trust_configured?).to be(true)
+      expect(env_config.require_tap_trust?).to be(true)
+    end
+
+    it "returns true if HOMEBREW_REQUIRE_TAP_TRUST is set" do
+      ENV["HOMEBREW_REQUIRE_TAP_TRUST"] = "1"
+
+      expect(env_config.tap_trust_configured?).to be(true)
+      expect(env_config.require_tap_trust?).to be(true)
     end
   end
 end

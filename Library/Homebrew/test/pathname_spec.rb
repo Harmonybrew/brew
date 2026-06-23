@@ -1,16 +1,26 @@
-# typed: false
+# typed: true
 # frozen_string_literal: true
 
 require "extend/pathname"
 require "install_renamed"
 
 RSpec.describe Pathname do
-  include FileUtils
-
   let(:src) { mktmpdir }
   let(:dst) { mktmpdir }
   let(:file) { src/"foo" }
   let(:dir) { src/"bar" }
+
+  include FileUtils
+
+  describe EagerInitializeExtension do
+    it "defines the lazy memoised ivars on every new Pathname" do
+      pathname = Pathname.new(file.to_s)
+      [:@magic_number, :@file_type, :@zipinfo, :@which_install_info, :@disk_usage, :@file_count].each do |ivar|
+        expect(pathname.instance_variable_defined?(ivar)).to be(true), "expected #{ivar} to be defined"
+        expect(pathname.instance_variable_get(ivar)).to be_nil
+      end
+    end
+  end
 
   describe DiskUsageExtension do
     before do

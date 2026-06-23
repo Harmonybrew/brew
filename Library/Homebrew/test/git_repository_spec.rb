@@ -1,4 +1,4 @@
-# typed: false
+# typed: true
 # frozen_string_literal: true
 
 require "git_repository"
@@ -35,6 +35,15 @@ RSpec.describe GitRepository do
     safe_system Utils::Git.git, "clone", remote_path, clone_path
     clone_path.cd do
       safe_system Utils::Git.git, "remote", "set-head", "origin", "--auto"
+    end
+  end
+
+  it "reads the origin URL when the global Git config is unusable" do
+    global_config = repo_root/"global.gitconfig"
+    global_config.write("[broken\n")
+
+    with_env(GIT_CONFIG_GLOBAL: global_config.to_s) do
+      expect(git_repo.origin_url).to eq(remote_path.to_s)
     end
   end
 

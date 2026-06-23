@@ -1,14 +1,12 @@
-# typed: false
+# typed: true
 # frozen_string_literal: true
 
 require "extend/ENV"
 
 RSpec.describe "ENV" do
+  subject(:env) { {}.extend(EnvActivation).extend(described_class) }
+
   shared_examples EnvActivation do
-    subject(:env) { env_activation.extend(described_class) }
-
-    let(:env_activation) { {}.extend(EnvActivation) }
-
     it "supports switching compilers" do
       subject.clang
       expect(subject["LD"]).to be_nil
@@ -159,10 +157,70 @@ RSpec.describe "ENV" do
         expect(subject).not_to include("SECRET_TOKEN")
       end
 
+      it "preserves excepted sensitive environment variables" do
+        subject["SECRET_TOKEN"] = "password"
+        subject.clear_sensitive_environment!(except: ["SECRET_TOKEN"])
+        expect(subject["SECRET_TOKEN"]).to eq("password")
+      end
+
       it "leaves non-sensitive environment variables alone" do
         subject["FOO"] = "bar"
         subject.clear_sensitive_environment!
         expect(subject["FOO"]).to eq "bar"
+      end
+
+      it "restores the environment after yielding" do
+        subject["SECRET_TOKEN"] = "password"
+        subject["FOO"] = "bar"
+
+        result = subject.clear_sensitive_environment! do
+          subject["FOO"] = "baz"
+          subject["OTHER_TOKEN"] = "secret"
+
+          [subject["SECRET_TOKEN"], subject["FOO"]]
+        end
+
+        expect(result).to eq([nil, "baz"])
+        expect(subject["SECRET_TOKEN"]).to eq("password")
+        expect(subject["FOO"]).to eq("bar")
+        expect(subject).not_to include("OTHER_TOKEN")
+      end
+    end
+
+    describe "#clear_sensitive_environment_for_eval!" do
+      it "defers HOMEBREW_ secrets to a placeholder that expands to the real value" do
+        subject["HOMEBREW_PRIVATE_TOKEN"] = "glpat-secret"
+
+        deferred = subject.clear_sensitive_environment_for_eval! { subject["HOMEBREW_PRIVATE_TOKEN"] }
+
+        expect(deferred).not_to eq("glpat-secret")
+        expect(deferred).not_to be_empty
+        expect(subject.expand_deferred_environment("PRIVATE-TOKEN: #{deferred}")).to eq("PRIVATE-TOKEN: glpat-secret")
+      end
+
+      it "never expands a non-HOMEBREW_ secret back to its real value" do
+        subject["SECRET_TOKEN"] = "password"
+        deferred = subject.clear_sensitive_environment_for_eval! { subject["SECRET_TOKEN"] }
+        expect(subject.expand_deferred_environment("X: #{deferred}")).not_to include("password")
+      end
+
+      it "keeps HOMEBREW_GITHUB_API_TOKEN readable during eval" do
+        subject["HOMEBREW_GITHUB_API_TOKEN"] = "gh-token"
+        expect(subject.clear_sensitive_environment_for_eval! do
+          subject["HOMEBREW_GITHUB_API_TOKEN"]
+        end).to eq("gh-token")
+      end
+
+      it "restores the environment after yielding" do
+        subject["HOMEBREW_PRIVATE_TOKEN"] = "glpat-secret"
+        subject.clear_sensitive_environment_for_eval! { nil }
+        expect(subject["HOMEBREW_PRIVATE_TOKEN"]).to eq("glpat-secret")
+      end
+    end
+
+    describe "#expand_deferred_environment" do
+      it "leaves values without a deferred placeholder unchanged" do
+        expect(subject.expand_deferred_environment("PRIVATE-TOKEN: plain")).to eq("PRIVATE-TOKEN: plain")
       end
     end
   end

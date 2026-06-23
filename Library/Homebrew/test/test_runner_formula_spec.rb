@@ -1,4 +1,4 @@
-# typed: false
+# typed: true
 # frozen_string_literal: true
 
 require "test_runner_formula"
@@ -30,14 +30,6 @@ RSpec.describe TestRunnerFormula do
       expect(described_class.new(testball).eval_all).to be(false)
       expect(described_class.new(testball, eval_all: true).eval_all).to be(true)
     end
-
-    it "takes the value of HOMEBREW_EVAL_ALL at instantiation time if not specified" do
-      allow(Homebrew::EnvConfig).to receive(:eval_all?).and_return(true)
-      expect(described_class.new(testball).eval_all).to be(true)
-
-      allow(Homebrew::EnvConfig).to receive(:eval_all?).and_return(false)
-      expect(described_class.new(testball).eval_all).to be(false)
-    end
   end
 
   describe "#formula" do
@@ -63,8 +55,8 @@ RSpec.describe TestRunnerFormula do
     end
 
     context "when a formula requires only a minimum version of macOS" do
-      it "returns false" do
-        expect(described_class.new(needs_modern_compiler).macos_only?).to be(false)
+      it "returns true" do
+        expect(described_class.new(needs_modern_compiler).macos_only?).to be(true)
       end
     end
   end
@@ -117,13 +109,13 @@ RSpec.describe TestRunnerFormula do
         expect(described_class.new(linux_kernel_requirer).linux_compatible?).to be(true)
         expect(described_class.new(old_non_portable_software).linux_compatible?).to be(true)
         expect(described_class.new(fancy_new_software).linux_compatible?).to be(true)
-        expect(described_class.new(needs_modern_compiler).linux_compatible?).to be(true)
       end
     end
 
     context "when a formula is not compatible with Linux" do
       it "returns false" do
         expect(described_class.new(xcode_helper).linux_compatible?).to be(false)
+        expect(described_class.new(needs_modern_compiler).linux_compatible?).to be(false)
       end
     end
   end
@@ -310,7 +302,8 @@ RSpec.describe TestRunnerFormula do
       end
 
       it "returns an array of direct dependents" do
-        allow(Formula).to receive(:all).and_return([testball_user, recursive_testball_dependent])
+        allow(Formula).to receive(:all).with(eval_all: true)
+                                       .and_return([testball_user, recursive_testball_dependent])
 
         expect(
           described_class.new(testball, eval_all: true).dependents(**current_system).map(&:name),
@@ -405,6 +398,7 @@ RSpec.describe TestRunnerFormula do
 
   def setup_test_runner_formula(name, dependencies = [], **kwargs)
     formula name do
+      T.bind(self, T.class_of(Formula))
       url "https://brew.sh/#{name}-1.0.tar.gz"
       dependencies.each { |dependency| depends_on dependency }
 

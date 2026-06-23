@@ -1,4 +1,4 @@
-# typed: false
+# typed: true
 # frozen_string_literal: true
 
 require "bundle"
@@ -27,13 +27,17 @@ RSpec.describe Homebrew::Bundle::Tap do
 
         bar = instance_double(Tap, name: "bitbucket/bar", custom_remote?: true,
                               remote: "https://bitbucket.org/bitbucket/bar.git")
-        baz = instance_double(Tap, name: "homebrew/baz", custom_remote?: false)
-        foo = instance_double(Tap, name: "homebrew/foo", custom_remote?: false)
+        baz = instance_double(Tap, name: "homebrew/baz", custom_remote?: false, remote: nil)
+        foo = instance_double(Tap, name: "homebrew/foo", custom_remote?: false, remote: nil)
 
         ENV["HOMEBREW_GITHUB_API_TOKEN_BEFORE"] = ENV.fetch("HOMEBREW_GITHUB_API_TOKEN", nil)
         ENV["HOMEBREW_GITHUB_API_TOKEN"] = "some-token"
         private_tap = instance_double(Tap, name: "privatebrew/private", custom_remote?: true,
           remote: "https://#{ENV.fetch("HOMEBREW_GITHUB_API_TOKEN")}@github.com/privatebrew/homebrew-private")
+
+        [bar, baz, foo, private_tap].each do |tap|
+          allow(tap).to receive(:matches_reference?) { |reference| reference == tap.remote }
+        end
 
         allow(Tap).to receive(:select).and_return [bar, baz, foo, private_tap]
       end
@@ -48,13 +52,22 @@ RSpec.describe Homebrew::Bundle::Tap do
       end
 
       it "dumps output" do
-        expected_output = <<~EOS
+        expected_output = <<~RUBY
           tap "bitbucket/bar", "https://bitbucket.org/bitbucket/bar.git"
           tap "homebrew/baz"
           tap "homebrew/foo"
           tap "privatebrew/private", "https://\#{ENV.fetch("HOMEBREW_GITHUB_API_TOKEN")}@github.com/privatebrew/homebrew-private"
-        EOS
+        RUBY
         expect(dumper.dump).to eql(expected_output.chomp)
+      end
+
+      it "dumps trusted taps with trusted true" do
+        allow(Homebrew::Trust).to receive(:trusted_entries).with(:tap)
+                                                           .and_return(["https://bitbucket.org/bitbucket/bar.git"])
+
+        expect(dumper.dump).to include(
+          "tap \"bitbucket/bar\", \"https://bitbucket.org/bitbucket/bar.git\", trusted: true",
+        )
       end
     end
   end
@@ -91,6 +104,30 @@ RSpec.describe Homebrew::Bundle::Tap do
                                                           verbose: false).and_return(true)
         expect(described_class.preinstall!("homebrew/cask")).to be(true)
         expect(described_class.install!("homebrew/cask")).to be(true)
+      end
+
+      it "clears cached tap contents after tapping" do
+        tap = Tap.fetch("bundle-test/rootformula")
+        FileUtils.rm_rf(tap.path)
+        tap.clear_cache
+
+        expect(tap.formula_dir).to eq(tap.path/"Formula")
+
+        expect(Homebrew::Bundle).to receive(:system).with(HOMEBREW_BREW_FILE, "tap", tap.name,
+                                                          verbose: false) do
+          tap.path.mkpath
+          FileUtils.touch tap.path/"foo.rb"
+          true
+        end
+
+        expect(described_class.install!(tap.name)).to be(true)
+        expect(tap.formula_dir).to eq(tap.path)
+        expect(tap.formula_files_by_name).to include("foo" => tap.path/"foo.rb")
+      ensure
+        if tap
+          FileUtils.rm_rf(tap.path)
+          tap.path.parent.rmdir_if_possible
+        end
       end
 
       context "with clone target" do

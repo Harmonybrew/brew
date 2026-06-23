@@ -112,17 +112,28 @@ module Homebrew
         installers.filter_map do |fi|
           fi.determine_bottle_tab_attributes
 
-          all_runtime_deps_installed = fi.bottle_tab_runtime_dependencies.presence&.all? do |dependency, hash|
-            minimum_version = if (version = hash["version"])
-              Version.new(version)
+          if !dry_run && dependents
+            all_runtime_deps_installed = fi.bottle_tab_runtime_dependencies.presence&.all? do |dependency, hash|
+              minimum_version = if (version = hash["version"])
+                Version.new(version)
+              end
+              Dependency.new(dependency).installed?(minimum_version:, minimum_revision: hash["revision"].to_i)
             end
-            Dependency.new(dependency).installed?(minimum_version:, minimum_revision: hash["revision"].to_i)
+
+            if all_runtime_deps_installed
+              # Don't need to install this bottle if all of the runtime
+              # dependencies have the same or newer version already installed.
+              next
+            end
           end
 
-          if !dry_run && dependents && all_runtime_deps_installed
-            # Don't need to install this bottle if all of the runtime
-            # dependencies have the same or newer version already installed.
-            next
+          if dry_run
+            begin
+              fi.check_install_sanity
+            rescue CannotInstallFormulaError => e
+              ofail e.message
+              next
+            end
           end
 
           fi
@@ -131,19 +142,28 @@ module Homebrew
 
       sig {
         params(formula_installers: T::Array[FormulaInstaller], dry_run: T::Boolean, verbose: T::Boolean,
-               fetch: T::Boolean).void
+               fetch: T::Boolean, skip_formula_names: T::Array[String]).returns(T::Array[FormulaInstaller])
       }
-      def upgrade_formulae(formula_installers, dry_run: false, verbose: false, fetch: true)
+      def upgrade_formulae(formula_installers, dry_run: false, verbose: false, fetch: true, skip_formula_names: [])
         valid_formula_installers = if dry_run || !fetch
           formula_installers
         else
           Install.fetch_formulae(formula_installers)
         end
 
-        valid_formula_installers.each do |fi|
-          upgrade_formula(fi, dry_run:, verbose:)
-          Cleanup.install_formula_clean!(fi.formula, dry_run:)
+        upgraded_formula_installers = valid_formula_installers.select do |fi|
+          upgraded = upgrade_formula(fi, dry_run:, verbose:, skip_formula_names:)
+          Cleanup.install_formula_clean!(fi.formula) if upgraded && !dry_run
+          upgraded
         end
+        return upgraded_formula_installers unless dry_run
+
+        formulae_to_clean = Cleanup.install_cleanup_formulae(upgraded_formula_installers.map(&:formula))
+        if formulae_to_clean.present? &&
+           Cleanup.printed_dry_run_output?(Cleanup.dry_run_output(formulae: formulae_to_clean), ohai: true)
+          Cleanup.puts_no_install_cleanup_disable_message_if_not_already!
+        end
+        upgraded_formula_installers
       end
 
       sig { params(formula: Formula).returns(T::Array[Keg]) }
@@ -227,7 +247,7 @@ module Homebrew
                dry_run: T::Boolean, installed_on_request: T::Boolean, force_bottle: T::Boolean,
                build_from_source_formulae: T::Array[String], interactive: T::Boolean, keep_tmp: T::Boolean,
                debug_symbols: T::Boolean, force: T::Boolean, debug: T::Boolean, quiet: T::Boolean,
-               verbose: T::Boolean).void
+               verbose: T::Boolean, skip_formula_names: T::Array[String]).void
       }
       def upgrade_dependents(deps, formulae,
                              flags:,
@@ -241,7 +261,8 @@ module Homebrew
                              force: false,
                              debug: false,
                              quiet: false,
-                             verbose: false)
+                             verbose: false,
+                             skip_formula_names: [])
         return if deps.blank?
 
         upgradeable = deps.upgradeable
@@ -262,7 +283,9 @@ module Homebrew
           EOS
         end
 
-        upgradeable.reject! { |f| FormulaInstaller.installed.include?(f) }
+        upgradeable.reject! do |f|
+          FormulaInstaller.installed.include?(f) || (dry_run && skip_formula_names.include?(f.full_name))
+        end
 
         # Print the upgradable dependents.
         if upgradeable.present?
@@ -280,7 +303,7 @@ module Homebrew
               "#{name} #{f.pkg_version}"
             end
           end
-          puts formulae_upgrades.join(", ")
+          puts formulae_upgrades.join("\n")
         end
 
         return if upgradeable.blank?
@@ -394,12 +417,16 @@ module Homebrew
 
       private
 
-      sig { params(formula_installer: FormulaInstaller, dry_run: T::Boolean, verbose: T::Boolean).void }
-      def upgrade_formula(formula_installer, dry_run: false, verbose: false)
+      sig {
+        params(formula_installer: FormulaInstaller, dry_run: T::Boolean, verbose: T::Boolean,
+               skip_formula_names: T::Array[String]).returns(T::Boolean)
+      }
+      def upgrade_formula(formula_installer, dry_run: false, verbose: false, skip_formula_names: [])
         formula = formula_installer.formula
 
         if dry_run
-          Install.print_dry_run_dependencies(formula, formula_installer.compute_dependencies) do |f|
+          Install.print_dry_run_dependencies(formula, formula_installer.compute_dependencies,
+                                             skip_formula_names:) do |f|
             name = f.full_specified_name
             if f.optlinked?
               "#{name} #{Keg.new(f.opt_prefix).version} -> #{f.pkg_version}"
@@ -407,14 +434,16 @@ module Homebrew
               "#{name} #{f.pkg_version}"
             end
           end
-          return
+          return true
         end
 
         Install.install_formula(formula_installer, upgrade: true)
+        true
       rescue BuildError => e
         e.dump(verbose:)
         puts
         Homebrew.failed = true
+        false
       end
 
       sig { params(installed_formulae: T::Array[Formula]).returns(T::Array[Formula]) }

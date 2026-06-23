@@ -1,9 +1,38 @@
-# typed: false
+# typed: true
 # frozen_string_literal: true
 
 require "cli/named_args"
 
 RSpec.describe Homebrew::CLI::NamedArgs do
+  let(:foo) do
+    formula "foo" do
+      T.bind(self, T.class_of(Formula))
+      url "https://brew.sh"
+      version "1.0"
+    end
+  end
+  let(:bar) do
+    formula "bar" do
+      T.bind(self, T.class_of(Formula))
+      url "https://brew.sh"
+      version "1.0"
+    end
+  end
+  let(:baz) do
+    Cask::CaskLoader::FromContentLoader.new(+<<~RUBY, tap: CoreCaskTap.instance).load(config: nil)
+      cask "baz" do
+        version "1.0"
+      end
+    RUBY
+  end
+  let(:foo_cask) do
+    Cask::CaskLoader::FromContentLoader.new(+<<~RUBY, tap: CoreCaskTap.instance).load(config: nil)
+      cask "foo" do
+        version "1.0"
+      end
+    RUBY
+  end
+
   def setup_unredable_formula(name)
     error = FormulaUnreadableError.new(name, RuntimeError.new("testing"))
     allow(Formulary).to receive(:factory).with(name, any_args).and_raise(error)
@@ -15,36 +44,6 @@ RSpec.describe Homebrew::CLI::NamedArgs do
 
     config = instance_double(Cask::Config)
     allow(Cask::Config).to receive(:from_args).and_return(config)
-  end
-
-  let(:foo) do
-    formula "foo" do
-      url "https://brew.sh"
-      version "1.0"
-    end
-  end
-
-  let(:bar) do
-    formula "bar" do
-      url "https://brew.sh"
-      version "1.0"
-    end
-  end
-
-  let(:baz) do
-    Cask::CaskLoader::FromContentLoader.new(+<<~RUBY, tap: CoreCaskTap.instance).load(config: nil)
-      cask "baz" do
-        version "1.0"
-      end
-    RUBY
-  end
-
-  let(:foo_cask) do
-    Cask::CaskLoader::FromContentLoader.new(+<<~RUBY, tap: CoreCaskTap.instance).load(config: nil)
-      cask "foo" do
-        version "1.0"
-      end
-    RUBY
   end
 
   describe "#to_formulae" do
@@ -94,6 +93,7 @@ RSpec.describe Homebrew::CLI::NamedArgs do
     context "when a non-core formula and a core cask are present" do
       let(:non_core_formula) do
         formula "foo", tap: Tap.fetch("some/tap") do
+          T.bind(self, T.class_of(Formula))
           url "https://brew.sh"
           version "1.0"
         end
@@ -139,7 +139,9 @@ RSpec.describe Homebrew::CLI::NamedArgs do
     end
 
     it "raises an error when neither formula nor cask is present" do
-      expect { described_class.new("foo").to_formulae_and_casks }.to raise_error(FormulaOrCaskUnavailableError)
+      expect do
+        described_class.new("foo").to_formulae_and_casks
+      end.to raise_error(FormulaOrCaskUnavailableError)
     end
 
     it "returns formula when formula is present and cask is unreadable", :needs_macos do
@@ -147,7 +149,9 @@ RSpec.describe Homebrew::CLI::NamedArgs do
       setup_unredable_cask "foo"
 
       expect(described_class.new("foo").to_formulae_and_casks).to eq [foo]
-      expect { described_class.new("foo").to_formulae_and_casks }.to output(/Failed to load cask: foo/).to_stderr
+      expect do
+        described_class.new("foo").to_formulae_and_casks
+      end.to output(/Failed to load cask: foo/).to_stderr
     end
 
     it "returns cask when formula is unreadable and cask is present", :needs_macos do
@@ -155,7 +159,9 @@ RSpec.describe Homebrew::CLI::NamedArgs do
       stub_cask_loader foo_cask
 
       expect(described_class.new("foo").to_formulae_and_casks).to eq [foo_cask]
-      expect { described_class.new("foo").to_formulae_and_casks }.to output(/Failed to load formula: foo/).to_stderr
+      expect do
+        described_class.new("foo").to_formulae_and_casks
+      end.to output(/Failed to load formula: foo/).to_stderr
     end
 
     it "raises an error when formula is absent and cask is unreadable", :needs_macos do
@@ -242,7 +248,9 @@ RSpec.describe Homebrew::CLI::NamedArgs do
       it "raises an error if there is no tap match" do
         stub_formula_loader bar, "other/tap/bar"
 
-        expect { described_class.new("other/tap/bar").to_kegs }.to raise_error(NoSuchKegError, %r{from tap other/tap})
+        expect do
+          described_class.new("other/tap/bar").to_kegs
+        end.to raise_error(NoSuchKegError, %r{from tap other/tap})
       end
     end
   end
@@ -345,7 +353,8 @@ RSpec.describe Homebrew::CLI::NamedArgs do
     it "returns only formulae when `only: :formula` is specified" do
       expect(Formulary).to receive(:path).with("foo").and_return(formula_path)
 
-      expect(described_class.new("foo", "baz").to_paths(only: :formula)).to eq [formula_path, Formulary.path("baz")]
+      expect(described_class.new("foo",
+                                 "baz").to_paths(only: :formula)).to eq [formula_path, Formulary.path("baz")]
     end
 
     it "returns only casks when `only: :cask` is specified" do

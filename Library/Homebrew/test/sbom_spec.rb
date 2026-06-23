@@ -1,4 +1,4 @@
-# typed: false
+# typed: true
 # frozen_string_literal: true
 
 require "sbom"
@@ -9,7 +9,12 @@ RSpec.describe SBOM do
 
     before { ENV.delete("HOMEBREW_ENFORCE_SBOM") }
 
-    let(:f) { formula { url "foo-1.0" } }
+    let(:f) do
+      formula do
+        T.bind(self, T.class_of(Formula))
+        url "foo-1.0"
+      end
+    end
     let(:tab) { Tab.new }
 
     it "returns true if valid" do
@@ -23,6 +28,7 @@ RSpec.describe SBOM do
     context "with a maximal SBOM" do
       let(:f) do
         formula do
+          T.bind(self, T.class_of(Formula))
           homepage "https://brew.sh"
 
           url "https://brew.sh/test-0.1.tbz"
@@ -30,6 +36,7 @@ RSpec.describe SBOM do
 
           patch do
             url "patch_macos"
+            sha256 TEST_SHA256
           end
 
           bottle do
@@ -46,6 +53,7 @@ RSpec.describe SBOM do
       end
       let(:tab) do
         beanstalkd = formula "beanstalkd" do
+          T.bind(self, T.class_of(Formula))
           url "one-1.1"
 
           bottle do
@@ -54,6 +62,7 @@ RSpec.describe SBOM do
         end
 
         zlib = formula "zlib" do
+          T.bind(self, T.class_of(Formula))
           url "two-1.1"
 
           bottle do
@@ -86,6 +95,28 @@ RSpec.describe SBOM do
 
       it "returns true if valid when bottling" do
         expect(sbom.schema_validation_errors(bottling: true)).to be_empty
+      end
+
+      it "only emits relationships with defined SPDX IDs" do
+        spdx = sbom.send(:to_spdx_sbom, bottling: false)
+        spdx_ids = Set.new(["SPDXRef-DOCUMENT"] + spdx[:packages].map { |package| package[:SPDXID] } +
+                           spdx[:files].map { |file| file[:SPDXID] })
+
+        expect(spdx[:relationships].flat_map do |relation|
+          [relation[:spdxElementId], relation[:relatedSpdxElement]]
+        end).to all(satisfy { |spdx_id| spdx_ids.include?(spdx_id) })
+      end
+
+      it "emits external patches as packages" do
+        spdx = sbom.send(:to_spdx_sbom, bottling: false)
+
+        expect(spdx[:packages]).to include(
+          hash_including(
+            SPDXID:           "SPDXRef-Patch-formula_name-0",
+            downloadLocation: "patch_macos",
+            checksums:        [{ algorithm: "SHA256", checksumValue: TEST_SHA256 }],
+          ),
+        )
       end
     end
 

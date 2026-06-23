@@ -17,7 +17,6 @@ RSpec.describe Homebrew::Livecheck::Options do
       string:  "a + b = c",
     }
   end
-
   let(:args) do
     {
       cookies:       cookies,
@@ -35,7 +34,6 @@ RSpec.describe Homebrew::Livecheck::Options do
     }
   end
   let(:merged_hash) { args.merge(other_args) }
-
   let(:base_options) { options.new(**args) }
   let(:other_options) { options.new(**other_args) }
   let(:merged_options) { options.new(**merged_hash) }

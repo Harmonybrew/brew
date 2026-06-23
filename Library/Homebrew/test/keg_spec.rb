@@ -1,10 +1,15 @@
-# typed: false
+# typed: true
 # frozen_string_literal: true
 
 require "keg"
 require "stringio"
 
 RSpec.describe Keg do
+  let(:dst) { HOMEBREW_PREFIX/"bin"/"helloworld" }
+  let(:nonexistent) { Pathname.new("/some/nonexistent/path") }
+  let!(:keg) { setup_test_keg("foo", "1.0") }
+  let(:kegs) { [] }
+
   include FileUtils
 
   def setup_test_keg(name, version)
@@ -15,15 +20,10 @@ RSpec.describe Keg do
       touch path/"bin"/file
     end
 
-    keg = described_class.new(path)
+    keg = Keg.new(path)
     kegs << keg
     keg
   end
-
-  let(:dst) { HOMEBREW_PREFIX/"bin"/"helloworld" }
-  let(:nonexistent) { Pathname.new("/some/nonexistent/path") }
-  let!(:keg) { setup_test_keg("foo", "1.0") }
-  let(:kegs) { [] }
 
   before do
     (HOMEBREW_PREFIX/"bin").mkpath
@@ -163,6 +163,20 @@ RSpec.describe Keg do
     specify "cmake directory is created" do
       link = HOMEBREW_PREFIX/"lib"/"cmake"
       (keg/"lib"/"cmake").mkpath
+      keg.link
+      expect(link.lstat).to be_a_directory
+    end
+
+    specify "lib/cps directory is created" do
+      link = HOMEBREW_PREFIX/"lib"/"cps"
+      (keg/"lib"/"cps").mkpath
+      keg.link
+      expect(link.lstat).to be_a_directory
+    end
+
+    specify "share/cps directory is created" do
+      link = HOMEBREW_PREFIX/"share"/"cps"
+      (keg/"share"/"cps").mkpath
       keg.link
       expect(link.lstat).to be_a_directory
     end

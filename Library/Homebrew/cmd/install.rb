@@ -13,6 +13,7 @@ require "development_tools"
 require "install"
 require "cleanup"
 require "upgrade"
+require "trust"
 
 module Homebrew
   module Cmd
@@ -45,10 +46,18 @@ module Homebrew
                description: "Print the verification and post-install steps."
         switch "-n", "--dry-run",
                description: "Show what would be installed, but do not actually install anything."
+        switch "--no-ask", "--yes", "-y",
+               description: "Do not ask for confirmation before downloading and installing. Ask mode is the default.",
+               env:         :no_ask
         switch "--ask",
-               description: "Ask for confirmation before downloading and installing formulae. " \
-                            "Print download and install sizes of bottles and dependencies.",
-               env:         :ask
+               description: "Ask for confirmation before downloading and installing. " \
+                            "Print the same plan as `--dry-run` before prompting. Only prompts if the plan " \
+                            "includes dependencies or dependants; if the requested formulae or casks are the " \
+                            "only things to install, it only prints the plan. The confirmation prompt is " \
+                            "skipped without a TTY. This is the default unless `$HOMEBREW_NO_ASK` is set.",
+               env:         :ask,
+               replacement: "the default behaviour",
+               odeprecated: true
         [
           [:switch, "--formula", "--formulae", {
             description: "Treat all named arguments as formulae.",
@@ -147,10 +156,6 @@ module Homebrew
             description: "Require all casks to have a checksum.",
             env:         :cask_opts_require_sha,
           }],
-          [:switch, "--[no-]quarantine", {
-            env:       :cask_opts_quarantine,
-            odisabled: true,
-          }],
           [:switch, "--adopt", {
             description: "Adopt existing artifacts in the destination that are identical to those being installed. " \
                          "Cannot be combined with `--force`.",
@@ -170,6 +175,7 @@ module Homebrew
         cask_options
 
         conflicts "--ignore-dependencies", "--only-dependencies"
+        conflicts "--ask", "--no-ask"
         conflicts "--build-from-source", "--build-bottle", "--force-bottle"
         conflicts "--adopt", "--force"
 
@@ -195,6 +201,7 @@ module Homebrew
 
           tap&.ensure_installed!
         end
+        Homebrew::Trust.trust_fully_qualified_items!(args.named, type: args.only_formula_or_cask)
 
         if args.ignore_dependencies?
           opoo <<~EOS
@@ -209,29 +216,15 @@ module Homebrew
           args.named.to_formulae_and_casks(warn: false).partition { it.is_a?(Formula) },
           [T::Array[Formula], T::Array[Cask::Cask]],
         )
+        ask = !args.no_ask?
 
         installed_casks = T.let([], T::Array[Cask::Cask])
         new_casks = T.let([], T::Array[Cask::Cask])
         upgrade_casks = T.let([], T::Array[Cask::Cask])
         fetch_casks = T.let([], T::Array[Cask::Cask])
         if casks.any?
-          Install.ask_casks casks if args.ask?
           if args.dry_run?
-            if (casks_to_install = casks.reject(&:installed?).presence)
-              ohai "Would install #{::Utils.pluralize("cask", casks_to_install.count, include_count: true)}:"
-              puts casks_to_install.map(&:full_name).join(" ")
-            end
-            casks.each do |cask|
-              dep_names = CaskDependent.new(cask)
-                                       .runtime_dependencies
-                                       .reject(&:installed?)
-                                       .map(&:name)
-              next if dep_names.blank?
-
-              ohai "Would install #{::Utils.pluralize("dependency", dep_names.count, include_count: true)} " \
-                   "for #{cask.full_name}:"
-              puts dep_names.join(" ")
-            end
+            Install.print_dry_run_casks(casks, skip_cask_deps: args.skip_cask_deps?, include_installed: false)
             return
           end
 
@@ -245,9 +238,12 @@ module Homebrew
             upgrade_casks = Cask::Upgrade.outdated_casks(casks, args:, force: true, quiet: true)
             new_casks | upgrade_casks
           end
+          Install.ask_casks fetch_casks, skip_cask_deps: args.skip_cask_deps? if ask
         end
 
-        formulae = Homebrew::Attestation.sort_formulae_for_install(formulae) if Homebrew::Attestation.enabled?
+        if Homebrew::EnvConfig.verify_attestations?
+          formulae = Homebrew::Attestation.sort_formulae_for_install(formulae)
+        end
 
         # if the user's flags will prevent bottle only-installations when no
         # developer tools are available, we need to stop them early on
@@ -308,28 +304,58 @@ module Homebrew
           skip_link:                  args.skip_link?,
         )
 
-        dependants = Upgrade.dependants(
-          installed_formulae,
-          flags:                      args.flags_only,
-          ask:                        args.ask?,
-          installed_on_request:       !args.as_dependency?,
-          force_bottle:               args.force_bottle?,
-          build_from_source_formulae: args.build_from_source_formulae,
-          interactive:                args.interactive?,
-          keep_tmp:                   args.keep_tmp?,
-          debug_symbols:              args.debug_symbols?,
-          force:                      args.force?,
-          debug:                      args.debug?,
-          quiet:                      args.quiet?,
-          verbose:                    args.verbose?,
-          dry_run:                    args.dry_run?,
-        )
+        shared_download_queue = T.let(nil, T.nilable(Homebrew::DownloadQueue))
+        if !ask && !args.dry_run? && formulae_installer.any?
+          shared_download_queue = Homebrew::DownloadQueue.new(pour: true)
+          formulae_installer = Install.prelude_fetch_formulae(formulae_installer,
+                                                              download_queue: shared_download_queue)
+        end
 
-        # Main block: if asking the user is enabled, show dependency and size information.
-        Install.ask_formulae(formulae_installer, dependants, args: args) if args.ask?
+        dependants = begin
+          Upgrade.dependants(
+            installed_formulae,
+            flags:                      args.flags_only,
+            ask:                        ask,
+            installed_on_request:       !args.as_dependency?,
+            force_bottle:               args.force_bottle?,
+            build_from_source_formulae: args.build_from_source_formulae,
+            interactive:                args.interactive?,
+            keep_tmp:                   args.keep_tmp?,
+            debug_symbols:              args.debug_symbols?,
+            force:                      args.force?,
+            debug:                      args.debug?,
+            quiet:                      args.quiet?,
+            verbose:                    args.verbose?,
+            dry_run:                    args.dry_run?,
+          )
+        # Ensure the early download queue is shut down on interrupts.
+        rescue Exception # rubocop:disable Lint/RescueException
+          shared_download_queue&.shutdown
+          raise
+        end
+
+        # Main block: if asking the user is enabled, show dry-run information.
+        if ask
+          Install.ask_formulae(
+            formulae_installer,
+            dependants,
+            flags:                      args.flags_only,
+            force_bottle:               args.force_bottle?,
+            build_from_source_formulae: args.build_from_source_formulae,
+            interactive:                args.interactive?,
+            keep_tmp:                   args.keep_tmp?,
+            debug_symbols:              args.debug_symbols?,
+            force:                      args.force?,
+            debug:                      args.debug?,
+            quiet:                      args.quiet?,
+            verbose:                    args.verbose?,
+          )
+        end
 
         if !args.dry_run? && (formulae_installer.any? || fetch_casks.any?)
-          download_queue = Homebrew::DownloadQueue.new(pour: true)
+          download_queue = T.let(shared_download_queue || Homebrew::DownloadQueue.new(pour: true),
+                                 Homebrew::DownloadQueue)
+          shared_download_queue = nil
           begin
             Cask::Upgrade.show_upgrade_summary(
               upgrade_casks.map { |cask| "#{cask.full_name} #{cask.installed_version} -> #{cask.version}" },
@@ -351,14 +377,13 @@ module Homebrew
                   force:          args.force?,
                   skip_cask_deps: args.skip_cask_deps?,
                   require_sha:    args.require_sha?,
-                  quarantine:     args.quarantine?,
                   zap:            args.zap?,
                   download_queue:,
                   defer_fetch:    true,
                 )
               end
 
-              Install.enqueue_cask_installers(fetch_cask_installers)
+              Install.enqueue_cask_installers(fetch_cask_installers, download_queue:)
             end
 
             download_queue.fetch
@@ -366,6 +391,7 @@ module Homebrew
             download_queue.shutdown
           end
         end
+        shared_download_queue&.shutdown
 
         exit 1 if Homebrew.failed?
 
@@ -397,7 +423,6 @@ module Homebrew
                 binaries:       args.binaries?,
                 defer_fetch:    fetch_casks.include?(cask),
                 force:          args.force?,
-                quarantine:     args.quarantine?,
                 quiet:          args.quiet?,
                 require_sha:    args.require_sha?,
                 skip_cask_deps: args.skip_cask_deps?,
@@ -415,7 +440,6 @@ module Homebrew
                 force:                args.force?,
                 dry_run:              args.dry_run?,
                 binaries:             args.binaries?,
-                quarantine:           args.quarantine?,
                 require_sha:          args.require_sha?,
                 skip_cask_deps:       args.skip_cask_deps?,
                 verbose:              args.verbose?,

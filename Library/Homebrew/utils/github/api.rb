@@ -46,9 +46,6 @@ module GitHub
     class Error < RuntimeError
       include Utils::Output::Mixin
 
-      sig { returns(T.nilable(String)) }
-      attr_reader :github_message
-
       sig { params(message: T.nilable(String), github_message: String).void }
       def initialize(message = nil, github_message = T.unsafe(nil))
         @github_message = T.let(github_message, T.nilable(String))
@@ -322,7 +319,7 @@ module GitHub
         args += ["--dump-header", T.must(headers_tmpfile.path)]
 
         require "utils/curl"
-        result = Utils::Curl.curl_output("--location", url.to_s, *args, secrets: [token])
+        result = Utils::Curl.curl_output("--location", url.to_s, *args, secrets: token ? [token] : [])
         output, _, http_code = result.stdout.rpartition("\n")
         output, _, http_code = output.rpartition("\n") if http_code == "000"
         headers = headers_tmpfile.read
@@ -360,8 +357,8 @@ module GitHub
         per_page:                Integer,
         scopes:                  T::Array[String],
         _block:                  T.proc
-                                 .params(result: T.untyped, page: Integer)
-                                 .returns(T.untyped),
+                                  .params(result: T.untyped, page: Integer)
+                                  .returns(T.untyped),
       ).void
     }
     def self.paginate_rest(url, additional_query_params: T.unsafe(nil), per_page: 100, scopes: [].freeze, &_block)
