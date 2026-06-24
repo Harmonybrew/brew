@@ -11,7 +11,13 @@ source "${HOMEBREW_LIBRARY}/Homebrew/utils/cmd.sh"
 source "${HOMEBREW_LIBRARY}/Homebrew/utils/lock.sh"
 
 VENDOR_DIR="${HOMEBREW_LIBRARY}/Homebrew/vendor"
-HOMEBREW_VENDOR_DEFAULT_DOMAIN="https://harmonybrew.atomgit.com/bottles"
+
+if [[ -n "${HOMEBREW_BOTTLE_DOMAIN}" ]]
+then
+  HOMEBREW_VENDOR_DEFAULT_DOMAIN="${HOMEBREW_BOTTLE_DOMAIN}"
+else
+  HOMEBREW_VENDOR_DEFAULT_DOMAIN="https://harmonybrew.atomgit.com/bottles"
+fi
 
 brew-rs-vendor-up-to-date() {
   local brew_rs_source_dir="${HOMEBREW_LIBRARY}/Homebrew/rust/brew-rs"
