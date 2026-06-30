@@ -60,17 +60,33 @@ RSpec.describe Sandbox, :needs_linux do
     let(:bubblewrap) { bubblewrap_dir/"bwrap" }
     let(:fallback_bubblewrap_dir) { mktmpdir }
     let(:fallback_bubblewrap) { fallback_bubblewrap_dir/"bwrap" }
+    let(:bubblewrap_test_args) do
+      [
+        bubblewrap.to_s,
+        "--unshare-user",
+        "--unshare-ipc",
+        "--unshare-pid",
+        "--unshare-uts",
+        "--unshare-cgroup-try",
+        "--ro-bind", "/", "/",
+        "--proc", "/proc",
+        "--dev", "/dev",
+        "true",
+        { err: :out }
+      ]
+    end
 
     before do
+      allow(Homebrew::EnvConfig).to receive(:sandbox_linux?).and_return(true)
       FileUtils.touch bubblewrap
       FileUtils.chmod "+x", bubblewrap
       sandbox_class.test_executable_candidate_paths = PATH.new(bubblewrap_dir)
     end
 
     it "returns false when Linux sandboxing is disabled" do
-      with_env(HOMEBREW_NO_SANDBOX_LINUX: "1") do
-        expect(sandbox_class.available?).to be(false)
-      end
+      allow(Homebrew::EnvConfig).to receive(:sandbox_linux?).and_return(false)
+
+      expect(sandbox_class.available?).to be(false)
     end
 
     it "returns false when bubblewrap is unavailable" do
@@ -154,6 +170,27 @@ RSpec.describe Sandbox, :needs_linux do
       expect(sandbox_class.state).to eq(:unavailable)
       expect(sandbox_class.failure_reason).to include("cannot create a rootless sandbox")
     end
+
+    it "does not treat generic bubblewrap sandbox probe failures as nested" do
+      FileUtils.touch fallback_bubblewrap
+      FileUtils.chmod "+x", fallback_bubblewrap
+      sandbox_class.test_executable_candidate_paths = PATH.new(bubblewrap_dir, fallback_bubblewrap_dir)
+
+      expect(Utils).to receive(:popen_read)
+        .with(*bubblewrap_test_args)
+        .and_return("bwrap: No permissions to create a new namespace\n")
+
+      expect(sandbox_class.nested_sandbox?).to be(false)
+    end
+
+    it "treats a bubblewrap namespace nesting failure as nested" do
+      expect(Utils).to receive(:popen_read)
+        .with(*bubblewrap_test_args)
+        .and_return("bwrap: Creating new namespace failed: " \
+                    "nesting depth or /proc/sys/user/max_*_namespaces exceeded (ENOSPC)\n")
+
+      expect(sandbox_class.nested_sandbox?).to be(true)
+    end
   end
 
   describe "::configuration_commands" do
@@ -177,7 +214,7 @@ RSpec.describe Sandbox, :needs_linux do
       expect(sandbox_class).not_to receive(:ensure_sandbox_installed!)
       expect(sandbox_class).to receive(:ohai).with("Configuring Bubblewrap...").ordered
       expect(sandbox_class).to receive(:system)
-        .with("sudo", HOMEBREW_BREW_FILE, "setup-sandbox").and_return(true).ordered
+        .with("sudo", HOMEBREW_BREW_FILE.to_s, "setup-sandbox").and_return(true).ordered
 
       sandbox_class.configure!
     end
@@ -200,7 +237,7 @@ RSpec.describe Sandbox, :needs_linux do
         .with(install_from_tests: true)
       expect(sandbox_class).to receive(:ohai).with("Configuring Bubblewrap...").ordered
       expect(sandbox_class).to receive(:system)
-        .with(HOMEBREW_BREW_FILE, "setup-sandbox").and_return(true).ordered
+        .with(HOMEBREW_BREW_FILE.to_s, "setup-sandbox").and_return(true).ordered
 
       sandbox_class.configure!
     end
@@ -210,7 +247,7 @@ RSpec.describe Sandbox, :needs_linux do
       allow(Process).to receive(:euid).and_return(0)
       allow(sandbox_class).to receive(:ohai)
       expect(sandbox_class).to receive(:system)
-        .with(HOMEBREW_BREW_FILE, "setup-sandbox").and_return(false)
+        .with(HOMEBREW_BREW_FILE.to_s, "setup-sandbox").and_return(false)
 
       expect { sandbox_class.configure! }.to raise_error(ErrorDuringExecution)
     end

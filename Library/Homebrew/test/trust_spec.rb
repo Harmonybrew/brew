@@ -40,6 +40,24 @@ RSpec.describe Homebrew::Trust, :trust_store do
     FileUtils.rm_rf HOMEBREW_TAP_DIRECTORY/"thirdparty"
   end
 
+  it "trusts a custom-remote tap passed as a Tap object" do
+    tap = Tap.fetch("thirdparty", "custom")
+    tap.path.mkpath
+    system "git", "-C", tap.path.to_s, "init"
+    system "git", "-C", tap.path.to_s, "remote", "add", "origin", "https://gitlab.com/other/repo"
+
+    described_class.trust!(:tap, tap)
+    expect(described_class.trusted_tap?(tap)).to be(true)
+  ensure
+    described_class.clear!(:tap)
+    FileUtils.rm_rf HOMEBREW_TAP_DIRECTORY/"thirdparty"
+  end
+
+  it "rejects a Tap object for a non-tap trust type" do
+    tap = Tap.fetch("thirdparty", "custom")
+    expect { described_class.trust!(:formula, tap) }.to raise_error(ArgumentError)
+  end
+
   it "canonicalises a GitHub default-remote URL to the tap name" do
     result = described_class.target("https://github.com/thirdparty/homebrew-foo", type: :tap)
     expect(result).to eq([:tap, "thirdparty/foo"])
@@ -127,6 +145,29 @@ RSpec.describe Homebrew::Trust, :trust_store do
   ensure
     described_class.clear!(:formula)
     FileUtils.rm_rf HOMEBREW_TAP_DIRECTORY/"thirdparty"
+  end
+
+  it "keys an item by a declared custom remote before the tap is installed" do
+    result = described_class.target("thirdparty/custom/bar", type:       :formula,
+                                                             tap_remote: "https://gitlab.com/other/repo")
+    expect(result).to eq([:formula, "https://gitlab.com/other/repo/bar"])
+  end
+
+  it "keys an item by its tap name when the declared remote is its default remote" do
+    result = described_class.target("thirdparty/custom/bar", type:       :formula,
+                                                             tap_remote: "https://github.com/thirdparty/homebrew-custom")
+    expect(result).to eq([:formula, "thirdparty/custom/bar"])
+  end
+
+  it "keeps a declared remote custom relative to its tap name even when it resembles another default" do
+    result = described_class.target("thirdparty/custom/bar", type:       :formula,
+                                                             tap_remote: "https://github.com/other/homebrew-project")
+    expect(result).to eq([:formula, "https://github.com/other/homebrew-project/bar"])
+  end
+
+  it "keys a whole tap by a declared custom remote before the tap is installed" do
+    result = described_class.target("thirdparty/custom", type: :tap, tap_remote: "https://gitlab.com/other/repo")
+    expect(result).to eq([:tap, "https://gitlab.com/other/repo"])
   end
 
   it "trusts formulae from trusted taps" do
@@ -246,6 +287,94 @@ RSpec.describe Homebrew::Trust, :trust_store do
     described_class.clear!(:tap)
   end
 
+  it "creates the trust store directory with user-only permissions" do
+    trust_file = described_class.trust_file
+    FileUtils.rm_rf trust_file.dirname
+    old_umask = T.let(nil, T.nilable(Integer))
+    old_umask = File.umask(0002)
+
+    described_class.trust!(:tap, "thirdparty/foo")
+
+    expect(trust_file.dirname.stat.mode & 0777).to eq(0700)
+  ensure
+    File.umask(old_umask) if old_umask
+    described_class.clear!(:tap)
+  end
+
+  it "rejects a trust store in a group-writable directory" do
+    trust_file = T.let(nil, T.nilable(Pathname))
+    trust_file = described_class.trust_file
+    trust_file.dirname.chmod(0770)
+
+    expect { described_class.trust!(:tap, "thirdparty/foo") }
+      .to raise_error(Homebrew::InsecureTrustStoreError, /Refusing to write insecure trust store/)
+  ensure
+    if trust_file
+      trust_file.dirname.chmod(0700) if trust_file.dirname.exist?
+      FileUtils.rm_f trust_file
+    end
+  end
+
+  it "rejects a group-writable trust store" do
+    trust_file = T.let(nil, T.nilable(Pathname))
+    trust_file = described_class.trust_file
+    trust_file.write(JSON.generate({ trustedtaps: ["thirdparty/foo"] }))
+    trust_file.chmod(0660)
+
+    expect { described_class.trust!(:tap, "thirdparty/bar") }
+      .to raise_error(Homebrew::InsecureTrustStoreError, /Refusing to write insecure trust store/)
+  ensure
+    trust_file.chmod(0600) if trust_file&.exist?
+    FileUtils.rm_f trust_file if trust_file
+  end
+
+  it "writes a symlinked trust store through to its target" do
+    trust_file = described_class.trust_file
+    target_dir = T.let(nil, T.nilable(Pathname))
+    target_dir = Pathname(TEST_TMPDIR)/"trust-target"
+    target_dir.mkpath
+    target_file = target_dir/"trust.json"
+    target_file.write(JSON.generate({ trustedtaps: ["thirdparty/foo"] }))
+    FileUtils.ln_s target_file, trust_file
+
+    described_class.trust!(:tap, "thirdparty/bar")
+
+    expect(trust_file).to be_a_symlink
+    expect(JSON.parse(target_file.read).fetch("trustedtaps")).to eq(["thirdparty/bar", "thirdparty/foo"])
+  ensure
+    described_class.clear!(:tap)
+    FileUtils.rm_rf target_dir if target_dir
+  end
+
+  it "rejects a symlinked trust store in a group-writable directory" do
+    trust_file = described_class.trust_file
+    target_dir = T.let(nil, T.nilable(Pathname))
+    target_dir = Pathname(TEST_TMPDIR)/"trust-target"
+    target_dir.mkpath
+    target_dir.chmod(0770)
+    FileUtils.ln_s target_dir/"trust.json", trust_file
+
+    expect { described_class.trust!(:tap, "thirdparty/foo") }
+      .to raise_error(Homebrew::InsecureTrustStoreError, /Refusing to write insecure trust store/)
+  ensure
+    target_dir.chmod(0700) if target_dir&.exist?
+    FileUtils.rm_rf target_dir if target_dir
+  end
+
+  it "rejects a symlinked trust store pointing to another symlink" do
+    trust_file = described_class.trust_file
+    target_dir = T.let(nil, T.nilable(Pathname))
+    target_dir = Pathname(TEST_TMPDIR)/"trust-target"
+    target_dir.mkpath
+    FileUtils.ln_s target_dir/"real-trust.json", target_dir/"trust.json"
+    FileUtils.ln_s target_dir/"trust.json", trust_file
+
+    expect { described_class.trust!(:tap, "thirdparty/foo") }
+      .to raise_error(Homebrew::InsecureTrustStoreError, /Refusing to write insecure trust store/)
+  ensure
+    FileUtils.rm_rf target_dir if target_dir
+  end
+
   it "requires third-party taps by default" do
     described_class.clear!(:tap)
     tap = Tap.fetch("thirdparty", "foo")
@@ -354,6 +483,24 @@ RSpec.describe Homebrew::Trust, :trust_store do
     end
   ensure
     described_class.clear!(:tap)
+    FileUtils.rm_rf HOMEBREW_TAP_DIRECTORY/"thirdparty"
+  end
+
+  it "does not warn about a partially trusted tap when other files are untrusted" do
+    tap = Tap.fetch("thirdparty", "foo")
+    trusted_path = tap.formula_dir/"trusted.rb"
+    untrusted_path = tap.formula_dir/"untrusted.rb"
+    trusted_path.dirname.mkpath
+    FileUtils.touch [trusted_path, untrusted_path]
+    described_class.trust!(:formula, "thirdparty/foo/trusted")
+
+    with_env(HOMEBREW_REQUIRE_TAP_TRUST: "1") do
+      expect { expect(described_class.trusted_formula_files([trusted_path, untrusted_path])).to eq([trusted_path]) }
+        .not_to output.to_stderr
+    end
+  ensure
+    described_class.clear!(:tap)
+    described_class.clear!(:formula)
     FileUtils.rm_rf HOMEBREW_TAP_DIRECTORY/"thirdparty"
   end
 

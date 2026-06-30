@@ -1002,6 +1002,9 @@ List only pinned packages, or only the specified (pinned) packages if \fIformula
 \fB\-\-installed\-on\-request\fP
 List the formulae installed on request\.
 .TP
+\fB\-\-no\-installed\-on\-request\fP
+List the formulae not installed on request (i\.e\. installed as dependencies)\.
+.TP
 \fB\-\-poured\-from\-bottle\fP
 List the formulae installed from a bottle\.
 .TP
@@ -1847,6 +1850,17 @@ Specify the \fISHA\-256\fP checksum of the new download\.
 .TP
 \fB\-\-fork\-org\fP
 Use the specified GitHub organization for forking\.
+.SS "\fBbump\-compatibility\-version\fP \fR[\fIoptions\fP] \fIformula\fP \fR[\.\.\.]"
+Create a commit to increment the compatibility_version of \fIformula\fP\&\. If no compatibility_version is present, \[u201c]compatibility_version 1\[u201d] will be added\.
+.TP
+\fB\-n\fP, \fB\-\-dry\-run\fP
+Print what would be done rather than doing it\.
+.TP
+\fB\-\-write\-only\fP
+Make the expected file modifications without taking any Git actions\.
+.TP
+\fB\-\-message\fP
+Append \fImessage\fP to the default commit message\.
 .SS "\fBbump\-formula\-pr\fP \fR[\fIoptions\fP] \fR[\fIformula\fP]"
 Create a pull request to update \fIformula\fP with a new URL or a new tag\.
 .P
@@ -2234,9 +2248,6 @@ Generate the template files for a new tap\.
 .TP
 \fB\-\-no\-git\fP
 Don\[u2019]t initialize a Git repository for the tap\.
-.TP
-\fB\-\-pull\-label\fP
-Label name for pull requests ready to be pulled (default: \fBpr\-pull\fP)\.
 .TP
 \fB\-\-branch\fP
 Initialize Git repository and setup GitHub Actions workflows with the specified branch name (default: \fBmain\fP)\.
@@ -2717,6 +2728,9 @@ Run \fBbrew update\fP once every \fB$HOMEBREW_AUTO_UPDATE_SECS\fP seconds before
 .P
 \fIDefault:\fP \fB86400\fP (24 hours), \fB3600\fP (1 hour) if a developer command has been run or \fB300\fP (5 minutes) if \fB$HOMEBREW_NO_INSTALL_FROM_API\fP is set\.
 .RE
+.TP
+\fBHOMEBREW_AVOID_NESTED_SANDBOXING\fP
+If set, skip Homebrew\[u2019]s sandbox when it is itself running inside another sandbox, for an unprivileged user outside the default prefix\. This trades Homebrew\[u2019]s build\-time network and filesystem denial for trust in the outer sandbox\. Homebrew errors out if the prefix or group makes skipping unsupported\.
 .TP
 \fBHOMEBREW_BAT\fP
 If set, use \fBbat\fP for the \fBbrew cat\fP command\.
