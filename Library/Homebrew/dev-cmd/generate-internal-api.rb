@@ -27,7 +27,9 @@ module Homebrew
       sig { override.void }
       def run
         core_tap = CoreTap.instance
+        cask_tap = CoreCaskTap.instance
         raise TapUnavailableError, core_tap.name unless core_tap.installed?
+        raise TapUnavailableError, cask_tap.name unless cask_tap.installed?
 
         unless args.dry_run?
           FileUtils.rm_rf "api/internal"
@@ -46,8 +48,10 @@ module Homebrew
         Homebrew.with_no_api_env do
           Formulary.enable_factory_cache!
           Formula.generating_hash!
+          Cask::Cask.generating_hash!
 
           all_formulae = {}
+          all_casks = {}
           latest_macos = MacOSVersion.new(HOMEBREW_MACOS_NEWEST_SUPPORTED).to_sym
           Homebrew::SimulateSystem.with(os: latest_macos, arch: :arm) do
             core_tap.formula_names.each do |name|
@@ -60,14 +64,27 @@ module Homebrew
               raise
             end
 
+            cask_tap.cask_files.each do |path|
+              cask = Cask::CaskLoader.load(path)
+              name = cask.token
+              all_casks[name] = cask.to_hash_with_variations
+            rescue
+              onoe "Error while generating data for cask '#{path.stem}'."
+              raise
+            end
           end
 
           OnSystem::VALID_OS_ARCH_TAGS.each do |bottle_tag|
-            next unless bottle_tag.to_s == "arm64_ohos"
             formulae = all_formulae.to_h do |name, hash|
               hash = Homebrew::API::Formula::FormulaStructGenerator.generate_formula_struct_hash(hash, bottle_tag:)
                                                                    .serialize(bottle_tag:)
               [name, hash]
+            end
+
+            casks = all_casks.to_h do |token, hash|
+              hash = Homebrew::API::Cask::CaskStructGenerator.generate_cask_struct_hash(hash, bottle_tag:)
+                                                             .serialize
+              [token, hash]
             end
 
             json_contents = {
@@ -77,10 +94,14 @@ module Homebrew
                 generated_at:     Time.now.to_i,
               },
               formulae:,
+              casks:,
               formula_aliases:        core_tap.alias_table,
               formula_renames:        core_tap.formula_renames,
+              cask_renames:           cask_tap.cask_renames,
               formula_tap_git_head:   core_tap.git_head,
+              cask_tap_git_head:      cask_tap.git_head,
               formula_tap_migrations: core_tap.tap_migrations,
+              cask_tap_migrations:    cask_tap.tap_migrations,
             }
 
             File.write("api/internal/packages.#{bottle_tag}.json", JSON.generate(json_contents)) unless args.dry_run?

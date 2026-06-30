@@ -88,4 +88,16 @@ class CoreCaskTap < AbstractCoreTap
       T.nilable(T::Hash[String, T.untyped]),
     )
   end
+
+  sig { override.returns(T::Boolean) }
+  def installed?
+    return true if OS.ohos?
+    super
+  end
+
+  sig { override.returns(T.nilable(String)) }
+  def git_head
+    return if OS.ohos?
+    super
+  end
 end
