@@ -336,44 +336,6 @@ check-array-membership() {
   fi
 }
 
-rust-frontend-enabled() {
-  if [[ -z "${HOMEBREW_DEVELOPER:-}" ]]
-  then
-    return 1
-  elif [[ -z "${HOMEBREW_EXPERIMENTAL_RUST_FRONTEND:-}" ]]
-  then
-    return 1
-  fi
-
-  if [[ -n "${HOMEBREW_NO_INSTALL_FROM_API:-}" ]]
-  then
-    return 1
-  fi
-
-  case "${HOMEBREW_COMMAND}" in
-    autoremove | cleanup | fetch | search | info | list | outdated | postinstall | install | reinstall | update-report | upgrade | uninstall | rs-*) ;;
-    *) return 1 ;;
-  esac
-
-  if [[ -n "${HOMEBREW_MACOS}" ]]
-  then
-    if [[ "${HOMEBREW_PROCESSOR}" != "arm64" ]]
-    then
-      return 1
-    fi
-  elif [[ -n "${HOMEBREW_LINUX}" ]]
-  then
-    if [[ "${HOMEBREW_PROCESSOR}" != "arm64" && "${HOMEBREW_PROCESSOR}" != "x86_64" ]]
-    then
-      return 1
-    fi
-  else
-    return 1
-  fi
-
-  return 0
-}
-
 # These variables are set from various Homebrew scripts.
 # shellcheck disable=SC2154
 auto-update() {
@@ -411,6 +373,21 @@ auto-update() {
           break
         fi
       done
+    fi
+
+    # When auto-updating before a zero-argument `brew upgrade` or `brew outdated`,
+    # that command lists the outdated packages itself so skip doing so here too.
+    # Two-way sync: `dump` in `Library/Homebrew/cmd/update_report/reporter_hub.rb`.
+    if [[ "${HOMEBREW_COMMAND}" == "upgrade" || "${HOMEBREW_COMMAND}" == "outdated" ]]
+    then
+      HOMEBREW_AUTO_UPDATE_SKIP_OUTDATED="1"
+      for arg in "${@:2}"
+      do
+        [[ "${arg}" == -* ]] && continue
+        HOMEBREW_AUTO_UPDATE_SKIP_OUTDATED=""
+        break
+      done
+      [[ -n "${HOMEBREW_AUTO_UPDATE_SKIP_OUTDATED}" ]] && export HOMEBREW_AUTO_UPDATE_SKIP_OUTDATED
     fi
 
     if [[ -z "${HOMEBREW_AUTO_UPDATE_SECS}" ]]
@@ -463,6 +440,7 @@ auto-update() {
     done
     if [[ -z "${needs_auto_update}" ]]
     then
+      unset HOMEBREW_AUTO_UPDATE_SKIP_OUTDATED
       return
     fi
 
@@ -470,6 +448,7 @@ auto-update() {
 
     unset HOMEBREW_AUTO_UPDATING
     unset HOMEBREW_AUTO_UPDATE_TAP
+    unset HOMEBREW_AUTO_UPDATE_SKIP_OUTDATED
 
     if [[ $# -gt 0 ]]
     then
@@ -1196,34 +1175,6 @@ fi
 
 # Remove internal variables
 unset HOMEBREW_INTERNAL_ALLOW_PACKAGES_FROM_PATHS
-
-if rust-frontend-enabled
-then
-  HOMEBREW_RUST_BREW_FILE="${HOMEBREW_LIBRARY}/Homebrew/vendor/brew-rs/brew-rs"
-  source "${HOMEBREW_LIBRARY}/Homebrew/cmd/vendor-install.sh"
-  if ! brew-rs-vendor-up-to-date
-  then
-    cargo_path="$(PATH="${HOMEBREW_PATH:-${PATH}}" command -v cargo)"
-    if [[ ! -x "${cargo_path}" ]]
-    then
-      opoo "HOMEBREW_EXPERIMENTAL_RUST_FRONTEND is set but cargo from the rust formula was not found; falling back to the Ruby frontend."
-    else
-      homebrew-vendor-install brew-rs || exit $?
-      # Close the vendor-install lock FD opened by the sourced helper.
-      exec 200>&-
-    fi
-  fi
-
-  if [[ -x "${HOMEBREW_RUST_BREW_FILE}" ]]
-  then
-    [[ "${HOMEBREW_ARG_COUNT}" -gt 0 ]] && set -- "${HOMEBREW_COMMAND}" "$@"
-
-    auto-update "$@"
-
-    opoo "using the experimental brew-rs Rust frontend."
-    exec "${HOMEBREW_RUST_BREW_FILE}" "$@"
-  fi
-fi
 
 if [[ -n "${HOMEBREW_BASH_COMMAND}" ]]
 then

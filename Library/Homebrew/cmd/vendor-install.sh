@@ -12,31 +12,6 @@ source "${HOMEBREW_LIBRARY}/Homebrew/utils/lock.sh"
 
 VENDOR_DIR="${HOMEBREW_LIBRARY}/Homebrew/vendor"
 
-if [[ -n "${HOMEBREW_BOTTLE_DOMAIN}" ]]
-then
-  HOMEBREW_VENDOR_DEFAULT_DOMAIN="${HOMEBREW_BOTTLE_DOMAIN}"
-else
-  HOMEBREW_VENDOR_DEFAULT_DOMAIN="https://harmonybrew.atomgit.com/bottles"
-fi
-
-brew-rs-vendor-up-to-date() {
-  local brew_rs_source_dir="${HOMEBREW_LIBRARY}/Homebrew/rust/brew-rs"
-  local vendor_root="${VENDOR_DIR}/brew-rs"
-  local vendor_binary="${vendor_root}/bin/brew-rs"
-  local cargo_lock_path="${brew_rs_source_dir}/Cargo.lock"
-
-  if [[ -x "${vendor_root}/brew-rs" &&
-        -x "${vendor_binary}" &&
-     "${brew_rs_source_dir}/Cargo.toml" -ot "${vendor_binary}" &&
-     (! -f "${cargo_lock_path}" || "${cargo_lock_path}" -ot "${vendor_binary}") &&
-        -z "$(find "${brew_rs_source_dir}/src" -type f -newer "${vendor_binary}" -print -quit)" ]]
-  then
-    return 0
-  fi
-
-  return 1
-}
-
 set_ruby_variables() {
   # Handle the case where /usr/local/bin/brew is run under arm64.
   # It's a x86_64 installation there (we refuse to install arm64 binaries) so
@@ -78,17 +53,15 @@ set_ruby_variables() {
       ruby_URLs+=("${HOMEBREW_ARTIFACT_DOMAIN}/v2/homebrew/core/portable-ruby/blobs/sha256:${ruby_SHA}")
       if [[ -n "${HOMEBREW_ARTIFACT_DOMAIN_NO_FALLBACK}" ]]
       then
-        ruby_URL="${ruby_URLs[0]}"
+        ruby_URL="${ruby_URLs[1]}"
         return
       fi
     fi
-    if [[ -n "${HOMEBREW_VENDOR_DOMAIN}" ]]
+    if [[ -n "${HOMEBREW_BOTTLE_DOMAIN}" ]]
     then
-      ruby_URLs+=("${HOMEBREW_VENDOR_DOMAIN}/bottles-portable-ruby/${ruby_FILENAME}")
+      ruby_URLs+=("${HOMEBREW_BOTTLE_DOMAIN}/${ruby_FILENAME}")
     fi
-    ruby_URLs+=(
-      "${HOMEBREW_VENDOR_DEFAULT_DOMAIN}/${ruby_FILENAME}"
-    )
+    ruby_URLs+=("https://harmonybrew.atomgit.com/bottles/${ruby_FILENAME}")
     ruby_URL="${ruby_URLs[1]}"
   fi
 }
@@ -110,9 +83,11 @@ set_git_variables() {
   if [[ -n "${git_TAG}" && -n "${git_SHA}" ]]
   then
     git_FILENAME="portable-git-${HOMEBREW_PORTABLE_GIT_VERSION}.${git_TAG}.bottle.tar.gz"
-    git_URLs+=(
-      "${HOMEBREW_VENDOR_DEFAULT_DOMAIN}/${git_FILENAME}"
-    )
+    if [[ -n "${HOMEBREW_BOTTLE_DOMAIN}" ]]
+    then
+      git_URLs+=("${HOMEBREW_BOTTLE_DOMAIN}/${git_FILENAME}")
+    fi
+    git_URLs+=("https://harmonybrew.atomgit.com/bottles/${git_FILENAME}")
     git_URL="${git_URLs[1]}"
   fi
 }
@@ -341,10 +316,6 @@ homebrew-vendor-install() {
   local option
   local url_var
   local sha_var
-  local cargo_lock_path
-  local cargo_path
-  local vendor_binary
-  local vendor_root
 
   unset VENDOR_PHYSICAL_PROCESSOR
   unset VENDOR_PROCESSOR
@@ -387,35 +358,6 @@ homebrew-vendor-install() {
 
   [[ -z "${VENDOR_NAME}" ]] && odie "This command requires a vendor target!"
   homebrew-command-enable-debug
-
-  if [[ "${VENDOR_NAME}" == "brew-rs" ]]
-  then
-    [[ -n "${HOMEBREW_DEVELOPER:-}" && -n "${HOMEBREW_EXPERIMENTAL_RUST_FRONTEND:-}" ]] ||
-      odie "brew-rs vendor-install requires HOMEBREW_DEVELOPER=1 and HOMEBREW_EXPERIMENTAL_RUST_FRONTEND=1."
-
-    cargo_path="$(PATH="${HOMEBREW_PATH:-${PATH}}" command -v cargo)"
-    [[ -x "${cargo_path}" ]] || odie "brew-rs vendor-install requires 'cargo' from the 'rust' formula."
-
-    brew_rs_source_dir="${HOMEBREW_LIBRARY}/Homebrew/rust/brew-rs"
-    vendor_root="${VENDOR_DIR}/brew-rs"
-    if brew-rs-vendor-up-to-date
-    then
-      return 0
-    fi
-
-    lock "vendor-install ${VENDOR_NAME}"
-
-    if brew-rs-vendor-up-to-date
-    then
-      return 0
-    fi
-
-    [[ -n "${HOMEBREW_QUIET}" ]] || ohai "Building brew-rs" >&2
-    PATH="${HOMEBREW_PATH:-${PATH}}" "${cargo_path}" install --path "${brew_rs_source_dir}" --locked --force --root "${vendor_root}" \
-      2> >(grep -Fv "be sure to add" >&2) || odie "Failed to build brew-rs!"
-    ln -sfn "bin/brew-rs" "${vendor_root}/brew-rs"
-    return 0
-  fi
 
   if [[ -z "${VENDOR_PHYSICAL_PROCESSOR}" ]]
   then

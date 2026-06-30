@@ -33,6 +33,16 @@ class ExternalPatch
     true
   end
 
+  sig { returns(T::Array[String]) }
+  def resolves
+    (resource.resolves + Patch.extract_cves(url.to_s, *resource.patch_files.map(&:to_s))).uniq
+  end
+
+  sig { returns(T.nilable(Symbol)) }
+  def type
+    resource.type
+  end
+
   sig { params(owner: T.nilable(Resource::Owner)).void }
   def owner=(owner)
     resource.owner = owner
@@ -61,6 +71,9 @@ class ExternalPatch
         patch_files.each do |patch_file|
           ohai "Applying #{patch_file}"
           patch_file = patch_dir/patch_file
+          Patch.ensure_targets_within!(
+            patch_file.read.gsub("@@HOMEBREW_PREFIX@@", HOMEBREW_PREFIX), strip:, base: dir
+          )
           Utils.safe_popen_write("patch", "-g", "0", "-f", "-#{strip}") do |p|
             File.foreach(patch_file) do |line|
               data = line.gsub("@@HOMEBREW_PREFIX@@", HOMEBREW_PREFIX)
