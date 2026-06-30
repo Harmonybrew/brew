@@ -61,7 +61,9 @@ set_ruby_variables() {
     then
       ruby_URLs+=("${HOMEBREW_BOTTLE_DOMAIN}/${ruby_FILENAME}")
     fi
-    ruby_URLs+=("https://harmonybrew.atomgit.com/bottles/${ruby_FILENAME}")
+    ruby_URLs+=(
+      "https://harmonybrew.atomgit.com/bottles/${ruby_FILENAME}"
+    )
     ruby_URL="${ruby_URLs[1]}"
   fi
 }
@@ -87,7 +89,9 @@ set_git_variables() {
     then
       git_URLs+=("${HOMEBREW_BOTTLE_DOMAIN}/${git_FILENAME}")
     fi
-    git_URLs+=("https://harmonybrew.atomgit.com/bottles/${git_FILENAME}")
+    git_URLs+=(
+      "https://harmonybrew.atomgit.com/bottles/${git_FILENAME}"
+    )
     git_URL="${git_URLs[1]}"
   fi
 }
