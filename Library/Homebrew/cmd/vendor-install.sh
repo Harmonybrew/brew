@@ -399,7 +399,7 @@ homebrew-vendor-install() {
   # The array name must be "${VENDOR_NAME}_URLs"! Otherwise substitution errors will occur!
   # shellcheck disable=SC2086
   vendor_url_vars="${url_var}s"
-  VENDOR_URLs=( "${(P)vendor_url_vars}" )
+  VENDOR_URLs=( "${(@P)vendor_url_vars}" )
 
   CACHED_LOCATION="${HOMEBREW_CACHE}/${VENDOR_FILENAME}"
 
