@@ -97,13 +97,13 @@ module Homebrew
         cache["cask_structs"] = {}
         cache["formula_aliases"] = json_contents["formula_aliases"]
         cache["formula_renames"] = json_contents["formula_renames"]
-        cache["cask_renames"] = {}
+        cache["cask_renames"] = json_contents["cask_renames"]
         cache["formula_tap_git_head"] = json_contents["formula_tap_git_head"]
-        cache["cask_tap_git_head"] = {}
+        cache["cask_tap_git_head"] = json_contents["cask_tap_git_head"]
         cache["formula_tap_migrations"] = json_contents["formula_tap_migrations"]
-        cache["cask_tap_migrations"] = {}
+        cache["cask_tap_migrations"] = json_contents["cask_tap_migrations"]
         cache["formula_hashes"] = json_contents["formulae"]
-        cache["cask_hashes"] = {}
+        cache["cask_hashes"] = json_contents["casks"]
 
         updated
       end
