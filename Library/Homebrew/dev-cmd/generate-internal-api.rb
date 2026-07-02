@@ -75,6 +75,7 @@ module Homebrew
           end
 
           OnSystem::VALID_OS_ARCH_TAGS.each do |bottle_tag|
+            next unless bottle_tag.to_s == "arm64_ohos"
             formulae = all_formulae.to_h do |name, hash|
               hash = Homebrew::API::Formula::FormulaStructGenerator.generate_formula_struct_hash(hash, bottle_tag:)
                                                                    .serialize(bottle_tag:)
