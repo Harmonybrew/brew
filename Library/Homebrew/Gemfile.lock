@@ -1,5 +1,5 @@
 GEM
-  remote: https://mirrors.huaweicloud.com/repository/rubygems/
+  remote: https://mirrors.aliyun.com/rubygems/
   specs:
     addressable (2.9.0)
       public_suffix (>= 2.0.2, < 8.0)
