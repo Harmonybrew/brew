@@ -293,7 +293,7 @@ PATH="/usr/bin:/bin:/usr/sbin:/sbin"
 
 if [[ -n "${HOMEBREW_EXTRA_PATH:-}" ]]
 then
-  PATH="${PATH}:${HOMEBREW_EXTRA_PATH}"
+  PATH="${HOMEBREW_EXTRA_PATH}:${PATH}"
 fi
 
 FILTERED_ENV=()
