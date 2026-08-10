@@ -77,6 +77,13 @@ module Homebrew
 
       sig { override.void }
       def run
+        if (OS.kernel_name == "HarmonyOS" || File.exist?("/usr/bin/param") || Process.euid > 20_000_000) &&
+           (args.build_from_source? || args.build_bottle?)
+          odie "`brew fetch --build-from-source` and `brew fetch --build-bottle` " \
+               "are disabled on HarmonyOS PC. Please use 'ci-runner' instead. See the doc: " \
+               "https://atomgit.com/Harmonybrew/docs/blob/main/zh-CN/contributor/contribute-formula.md"
+        end
+
         Formulary.enable_factory_cache!
 
         if enqueue_api_formula_bottles? || enqueue_api_cask_downloads?

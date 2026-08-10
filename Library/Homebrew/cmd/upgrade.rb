@@ -164,6 +164,13 @@ module Homebrew
 
       sig { override.void }
       def run
+        if (OS.kernel_name == "HarmonyOS" || File.exist?("/usr/bin/param") || Process.euid > 20_000_000) &&
+           args.build_from_source?
+          odie "`brew upgrade --build-from-source` is disabled on HarmonyOS PC. " \
+               "Please use 'ci-runner' instead. See the doc: " \
+               "https://atomgit.com/Harmonybrew/docs/blob/main/zh-CN/contributor/contribute-formula.md"
+        end
+
         if args.build_from_source? && args.named.empty?
           raise ArgumentError, "`--build-from-source` requires at least one formula"
         end

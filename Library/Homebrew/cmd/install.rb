@@ -184,6 +184,13 @@ module Homebrew
 
       sig { override.void }
       def run
+        if (OS.kernel_name == "HarmonyOS" || File.exist?("/usr/bin/param") || Process.euid > 20_000_000) &&
+           (args.build_from_source? || args.build_bottle?)
+          odie "`brew install --build-from-source` and `brew install --build-bottle` " \
+               "are disabled on HarmonyOS PC. Please use 'ci-runner' instead. See the doc: " \
+               "https://atomgit.com/Harmonybrew/docs/blob/main/zh-CN/contributor/contribute-formula.md"
+        end
+
         if args.env.present?
           # Can't use `replacement: false` because `install_args` are used by
           # `build.rb`. Instead, `hide_from_man_page` and don't do anything with
