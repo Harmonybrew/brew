@@ -312,6 +312,7 @@ class Cmd
     args.concat(archflags)
     args << "-std=#{@arg0}" if /c[89]9/.match?(@arg0)
     args << "-g" if debug_symbols?
+    args << "-fno-emulated-tls"
     args
   end
 
