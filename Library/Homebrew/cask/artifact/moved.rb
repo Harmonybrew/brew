@@ -56,6 +56,11 @@ module Cask
         end
       end
 
+      sig { overridable.params(target: Pathname, source: Pathname).returns(T::Array[T.any(String, Pathname)]) }
+      def backup_copy_args(target, source)
+        ["-pR", target, source]
+      end
+
       private
 
       sig {
@@ -152,7 +157,7 @@ module Cask
             command.run!("/bin/cp", args: ["-pR", *source.children, target],
                                     sudo: true)
           end
-          Quarantine.copy_xattrs(source, target, command:)
+          Quarantine.copy_xattrs(source, target, command:) if Quarantine.available?
           FileUtils.rm_r(source)
         elsif target.dirname.writable?
           FileUtils.move(source, target)
@@ -210,7 +215,7 @@ module Cask
           raise CaskError, "It seems the #{self.class.english_name} source '#{target}' is not there."
         end
 
-        ohai "Backing #{self.class.english_name} '#{target.basename}' up to '#{source}'"
+        ohai "Backing up #{self.class.english_name} '#{target.basename}' to '#{source}'"
         source.dirname.mkpath
 
         # We need to preserve extended attributes between copies.
@@ -258,11 +263,6 @@ module Cask
       sig { params(target: Pathname).returns(T::Boolean) }
       def undeletable?(target)
         !target.parent.writable?
-      end
-
-      sig { overridable.params(target: Pathname, source: Pathname).returns(T::Array[T.any(String, Pathname)]) }
-      def backup_copy_args(target, source)
-        ["-pR", target, source]
       end
     end
   end

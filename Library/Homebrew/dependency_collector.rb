@@ -21,10 +21,7 @@ class DependencyCollector
   extend T::Generic
   extend Cachable
 
-  # Sorbet type members are mutable by design and cannot be frozen.
-  # rubocop:disable Style/MutableConstant
   Cache = type_template { { fixed: T::Hash[T.untyped, T.untyped] } }
-  # rubocop:enable Style/MutableConstant
 
   sig { returns(Dependencies) }
   attr_reader :deps
@@ -102,8 +99,15 @@ class DependencyCollector
   sig { params(related_formula_names: T::Set[String]).returns(T.nilable(Dependency)) }
   def glibc_dep_if_needed(related_formula_names); end
 
-  sig { params(related_formula_names: T::Set[String]).returns(T.nilable(Dependency)) }
-  def bubblewrap_dep_if_needed(related_formula_names); end
+  # Names implicitly added to any formula's deps right now, reusing the same checks
+  # `Formula#add_global_deps_to_spec` uses to inject them onto a real formula.
+  sig { returns(T::Set[String]) }
+  def implicit_dependency_names
+    [
+      gcc_dep_if_needed(Set.new),
+      glibc_dep_if_needed(Set.new),
+    ].compact.to_set(&:name)
+  end
 
   sig { params(tags: T::Array[T.any(String, Symbol)]).returns(T.nilable(Dependency)) }
   def git_dep_if_needed(tags)

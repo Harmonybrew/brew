@@ -7,7 +7,7 @@ require "livecheck/livecheck_version"
 require "livecheck/skip_conditions"
 require "livecheck/strategy"
 require "formula_versions"
-require "addressable"
+require "uri"
 require "utils/git"
 require "utils/output"
 
@@ -21,7 +21,7 @@ module Homebrew
     NO_CURRENT_VERSION_MSG = "Unable to identify current version"
     NO_VERSIONS_MSG = "Unable to get versions"
 
-    UNSTABLE_VERSION_KEYWORDS = T.let(%w[
+    UNSTABLE_VERSION_KEYWORDS = %w[
       alpha
       beta
       bpo
@@ -30,17 +30,17 @@ module Homebrew
       prerelease
       preview
       rc
-    ].freeze, T::Array[String])
+    ].freeze
     private_constant :UNSTABLE_VERSION_KEYWORDS
 
     sig { params(strategy_class: T::Class[Strategic]).returns(String) }
-    private_class_method def self.livecheck_strategy_names(strategy_class)
+    def self.livecheck_strategy_names(strategy_class)
       @livecheck_strategy_names ||= T.let({}, T.nilable(T::Hash[T::Class[Strategic], String]))
       @livecheck_strategy_names[strategy_class] ||= Utils.demodulize(strategy_class.name)
     end
 
     sig { params(strategy_class: T::Class[Strategic]).returns(T::Array[Symbol]) }
-    private_class_method def self.livecheck_find_versions_parameters(strategy_class)
+    def self.livecheck_find_versions_parameters(strategy_class)
       @livecheck_find_versions_parameters ||= T.let({}, T.nilable(T::Hash[T::Class[Strategic], T::Array[Symbol]]))
       @livecheck_find_versions_parameters[strategy_class] ||=
         (T::Utils.signature_for_method(strategy_class.method(:find_versions))&.parameters ||
@@ -418,7 +418,8 @@ module Homebrew
       if progress
         progress.finish
         Tty.with($stderr) do |stderr|
-          stderr.print "#{Tty.up}#{Tty.erase_line}" * 2
+          erase = "#{Tty.up}#{Tty.erase_line}" * 2
+          stderr.print "#{Tty.begin_synchronized_update}#{erase}#{Tty.end_synchronized_update}" unless erase.empty?
         end
       end
 
@@ -534,7 +535,7 @@ module Homebrew
       when :url
         package_or_resource.url&.to_s if package_or_resource.is_a?(Cask::Cask) || package_or_resource.is_a?(Resource)
       when :head, :stable
-        package_or_resource.send(livecheck_url)&.url if package_or_resource.is_a?(Formula)
+        package_or_resource.public_send(livecheck_url)&.url if package_or_resource.is_a?(Formula)
       when :homepage
         package_or_resource.homepage unless package_or_resource.is_a?(Resource)
       end
@@ -573,31 +574,40 @@ module Homebrew
 
     # livecheck should fetch a URL using brewed curl if the formula/cask
     # contains a `stable`/`url` or `head` URL `using: :homebrew_curl` that
-    # shares the same root domain.
+    # shares the same host or uses it as a parent domain.
     sig { params(formula_or_cask: T.any(Formula, Cask::Cask), url: String).returns(T::Boolean) }
     def self.use_homebrew_curl?(formula_or_cask, url)
-      url_root_domain = Addressable::URI.parse(url)&.domain
-      return false if url_root_domain.blank?
+      host = url_host(url)
+      return false unless host
 
-      # Collect root domains of URLs with `using: :homebrew_curl`
-      homebrew_curl_root_domains = []
-      case formula_or_cask
+      homebrew_curl_hosts = case formula_or_cask
       when Formula
-        [:stable, :head].each do |spec_name|
-          next unless (spec = formula_or_cask.send(spec_name))
+        [formula_or_cask.stable, formula_or_cask.head].filter_map do |spec|
+          next unless spec
           next if spec.using != :homebrew_curl
+          next unless (spec_url = spec.url)
 
-          domain = Addressable::URI.parse(spec.url)&.domain
-          homebrew_curl_root_domains << domain if domain.present?
+          url_host(spec_url)
         end
       when Cask::Cask
-        return false if formula_or_cask.url&.using != :homebrew_curl
+        cask_url = formula_or_cask.url
+        return false if cask_url&.using != :homebrew_curl
 
-        domain = Addressable::URI.parse(formula_or_cask.url.to_s)&.domain
-        homebrew_curl_root_domains << domain if domain.present?
+        [url_host(cask_url.to_s)].compact
       end
 
-      homebrew_curl_root_domains.include?(url_root_domain)
+      homebrew_curl_hosts.any? do |homebrew_curl_host|
+        host == homebrew_curl_host ||
+          host.end_with?(".#{homebrew_curl_host}") ||
+          homebrew_curl_host.end_with?(".#{host}")
+      end
+    end
+
+    sig { params(url: String).returns(T.nilable(String)) }
+    private_class_method def self.url_host(url)
+      URI.parse(url).host&.downcase
+    rescue URI::InvalidURIError
+      nil
     end
 
     # Identifies the latest version of the formula/cask and returns a Hash containing
@@ -794,10 +804,12 @@ module Homebrew
         }
 
         if livecheck_throttle || livecheck_throttle_days
-          if livecheck_throttle
-            throttled_match_version_map = match_version_map.select do |_match, version|
+          throttled_match_version_map = if livecheck_throttle
+            match_version_map.select do |_match, version|
               throttle_allows_bump?(formula_or_cask, version, throttle_rate: livecheck_throttle)
             end
+          else
+            {}
           end
 
           if livecheck_throttle_days &&
@@ -1132,7 +1144,7 @@ module Homebrew
     end
 
     sig { params(package_or_resource: T.any(Formula, Cask::Cask)).returns(T.nilable(Integer)) }
-    private_class_method def self.formula_or_cask_last_updated_timestamp(package_or_resource)
+    def self.formula_or_cask_last_updated_timestamp(package_or_resource)
       tap = package_or_resource.tap
       return if tap.nil?
       return unless tap.git?
@@ -1222,19 +1234,35 @@ module Homebrew
         "symbolic-ref",
         "refs/remotes/origin/HEAD",
         "--short",
-      ).chomp.delete_prefix("origin/").presence || "main"
+        chdir: tap.path,
+        err:   :close,
+      ).chomp.presence
+
+      # A detached checkout, as used for pull request CI, has no local branch,
+      # so fall back to the remote-tracking ref and finally the current commit.
+      refs = [
+        default_branch,
+        default_branch&.delete_prefix("origin/"),
+        "origin/HEAD",
+        "origin/main",
+        "main",
+        "HEAD",
+      ].compact.uniq
 
       relative_sourcefile = sourcefile.relative_path_from(tap.path).to_s
-      timestamp = Utils.popen_read(
-        Utils::Git.git,
-        "log",
-        default_branch,
-        "-1",
-        "--format=%ct",
-        "--",
-        relative_sourcefile,
-        chdir: tap.path,
-      ).chomp.presence
+      timestamp = refs.lazy.filter_map do |ref|
+        Utils.popen_read(
+          Utils::Git.git,
+          "log",
+          ref,
+          "-1",
+          "--format=%ct",
+          "--",
+          relative_sourcefile,
+          chdir: tap.path,
+          err:   :close,
+        ).chomp.presence
+      end.first
       return if timestamp.nil?
 
       Integer(timestamp, exception: false)
@@ -1260,7 +1288,7 @@ module Homebrew
     end
 
     sig { params(package_or_resource: T.any(Formula, Cask::Cask), days: Integer).returns(T::Boolean) }
-    private_class_method def self.throttle_interval_elapsed?(package_or_resource, days)
+    def self.throttle_interval_elapsed?(package_or_resource, days)
       return false if days <= 0
 
       last_updated_timestamp = formula_or_cask_last_updated_timestamp(package_or_resource)

@@ -144,19 +144,6 @@ module Homebrew
         formula.any_version_installed?
       end
 
-      # Returns `true` if the plist file exists.
-      sig { returns(T::Boolean) }
-      def plist?
-        return false unless installed?
-        return true if service_file.file?
-        return false unless formula.opt_prefix.exist?
-        return true if Keg.for(formula.opt_prefix).plist_installed?
-
-        false
-      rescue NotAKegError
-        false
-      end
-
       sig { void }
       def reset_cache!
         @status_output_success_type = nil
@@ -191,6 +178,7 @@ module Homebrew
       def owner
         if System.launchctl? && dest.exist?
           # read the username from the plist file
+          require "plist"
           plist = begin
             Plist.parse_xml(dest.read, marshal: false)
           rescue
@@ -274,6 +262,21 @@ module Homebrew
         hash
       end
 
+      # Generate the service file content (plist or systemd unit),
+      # including any per-service user environment variable overrides,
+      # or read the package-provided service file if the formula's
+      # service block does not define a command.
+      sig { returns(String) }
+      def service_contents
+        if !service? || !load_service.command?
+          service_file.read
+        elsif System.launchctl?
+          load_service.to_plist
+        else
+          load_service.to_systemd_unit
+        end
+      end
+
       private
 
       # The purpose of this function is to lazy load the Homebrew::Service class
@@ -289,18 +292,7 @@ module Homebrew
       sig { returns(StatusOutputSuccessType) }
       def status_output_success_type
         @status_output_success_type ||= if System.launchctl?
-          cmd = [System.launchctl.to_s, "print", "#{System.domain_target}/#{service_name}"]
-          output = Utils.popen_read(*cmd).chomp
-          if $CHILD_STATUS.present? && $CHILD_STATUS.success? && output.present?
-            success = true
-            type = :launchctl_print
-          else
-            cmd = [System.launchctl.to_s, "list", service_name]
-            output = Utils.popen_read(*cmd).chomp
-            success = T.cast($CHILD_STATUS.present? && $CHILD_STATUS.success? && output.present?, T::Boolean)
-            type = :launchctl_list
-          end
-          odebug cmd.join(" "), output
+          output, success, type = System.launchctl_find_service(service_name)
           StatusOutputSuccessType.new(output, success, type)
         else # System.systemctl?
           cmd = ["status", service_name]

@@ -432,7 +432,7 @@ RSpec.describe Tap do
 
   describe "#prefix_to_versioned_formulae_names" do
     it "groups versioned full formulae with their matching full formula" do
-      homebrew_foo_tap.instance_variable_set(:@prefix_to_versioned_formulae_names, nil)
+      homebrew_foo_tap.clear_cache
       allow(homebrew_foo_tap).to receive(:formula_names).and_return(["foo@2.0", "foo-full", "foo@2.0-full"])
 
       expect(homebrew_foo_tap.prefix_to_versioned_formulae_names)
@@ -460,10 +460,10 @@ RSpec.describe Tap do
       expect(homebrew_foo_tap.remote).to be_nil
     end
 
-    it "returns nil if Git is not available" do
+    it "reads the remote from .git/config even when Git is unavailable" do
       setup_git_repo
       allow(Utils::Git).to receive(:available?).and_return(false)
-      expect(homebrew_foo_tap.remote).to be_nil
+      expect(homebrew_foo_tap.remote).to eq("https://github.com/Homebrew/homebrew-foo")
     end
   end
 
@@ -500,10 +500,10 @@ RSpec.describe Tap do
       expect(homebrew_foo_tap.remote_repository).to be_nil
     end
 
-    it "returns nil if Git is not available" do
+    it "reads the remote repository from .git/config even when Git is unavailable" do
       setup_git_repo
       allow(Utils::Git).to receive(:available?).and_return(false)
-      expect(homebrew_foo_tap.remote_repository).to be_nil
+      expect(homebrew_foo_tap.remote_repository).to eq("Homebrew/homebrew-foo")
     end
   end
 
@@ -699,6 +699,21 @@ RSpec.describe Tap do
     end
   end
 
+  describe "#fix_remote_configuration" do
+    it "terminates options before the requested remote" do
+      tap = described_class.fetch("dashy", "foo")
+      tap.path.mkpath
+      allow(tap).to receive(:remote)
+      allow(tap).to receive(:safe_system)
+      expect(tap).to receive(:safe_system)
+        .with("git", "remote", "set-url", "origin", "--end-of-options", "-u:evil")
+
+      tap.fix_remote_configuration(requested_remote: "-u:evil")
+    ensure
+      FileUtils.rm_rf HOMEBREW_TAP_DIRECTORY/"dashy"
+    end
+  end
+
   specify "Git variant" do
     touch path/"README"
     setup_git_repo
@@ -716,9 +731,28 @@ RSpec.describe Tap do
       require "system_command"
 
       expect(SystemCommand).to receive(:run!)
-        .with("git", args: %w[fetch], chdir: path, env: { "GIT_TERMINAL_PROMPT" => "0" }, print_stderr: true)
+        .with("git", args: ["-c", "core.hooksPath=#{File::NULL}", "fetch"], chdir: path,
+              env: { "GIT_TERMINAL_PROMPT" => "0" }, print_stderr: true)
 
-      homebrew_foo_tap.send(:git_command!, %w[fetch], chdir: path)
+      homebrew_foo_tap.git_command!(%w[fetch], chdir: path)
+    end
+
+    it "does not run Git hooks" do
+      setup_tap_files
+      setup_git_repo
+
+      hook_ran_path = HOMEBREW_CACHE/"hook-ran"
+      hooks_path = HOMEBREW_CACHE/"hooks"
+      hooks_path.mkpath
+      (hooks_path/"post-checkout").write("#!/bin/sh\ntouch #{hook_ran_path}\n")
+      (hooks_path/"post-checkout").chmod(0755)
+      gitconfig_path = HOMEBREW_CACHE/"gitconfig"
+      gitconfig_path.write("[core]\n\thooksPath = #{hooks_path}\n")
+      ENV["GIT_CONFIG_GLOBAL"] = gitconfig_path.to_s
+
+      clone_path = HOMEBREW_CACHE/"hooks-test-clone"
+      homebrew_foo_tap.git_command!(["clone", path.to_s, clone_path.to_s])
+      expect(hook_ran_path).not_to exist
     end
 
     it "raises an error when the Tap is already tapped" do
@@ -762,6 +796,61 @@ RSpec.describe Tap do
       end.to raise_error(TapCoreRemoteMismatchError)
     end
 
+    it "creates an official tap worktree from the fetched remote HEAD" do
+      tap = CoreCaskTap.instance
+      source_repository = HOMEBREW_PREFIX.parent/"source-repository"
+      source_tap = source_repository/"Library/Taps/#{tap.full_name.downcase}"
+      remote = HOMEBREW_PREFIX.parent/"tap-remote"
+      publisher = HOMEBREW_PREFIX.parent/"tap-publisher"
+
+      allow(Commands).to receive(:rebuild_commands_completion_list)
+      allow(CacheStoreDatabase).to receive(:use).and_call_original
+      allow(CacheStoreDatabase).to receive(:use).with(:descriptions)
+      allow(CacheStoreDatabase).to receive(:use).with(:cask_descriptions)
+      allow(tap).to receive_messages(command_files: [], formula_files: [], cask_files: [],
+                                     formula_names: [], cask_tokens: [], link_completions_and_manpages: nil)
+
+      FileUtils.rm_rf tap.path
+      remote.mkpath
+      system "git", "-C", remote, "init", "--bare"
+      system "git", "-C", remote, "symbolic-ref", "HEAD", "refs/heads/main"
+      system "git", "clone", remote, publisher
+      (publisher/"README.md").write "source\n"
+      system "git", "-C", publisher, "add", "README.md"
+      system "git", "-C", publisher, "commit", "-m", "source"
+      system "git", "-C", publisher, "push", "origin", "main"
+      source_tap.parent.mkpath
+      system "git", "clone", remote, source_tap
+      (publisher/"README.md").write "remote\n"
+      system "git", "-C", publisher, "commit", "-am", "remote"
+      system "git", "-C", publisher, "push"
+      system "git", "-C", source_tap, "fetch", "origin"
+      (source_tap/"README.md").write "local\n"
+
+      FileUtils.mkdir_p (HOMEBREW_REPOSITORY/".git").dirname
+      (HOMEBREW_REPOSITORY/".git")
+        .write "gitdir: #{source_repository}/.git/worktrees/#{HOMEBREW_REPOSITORY.basename}\n"
+      remote_head = Utils.popen_read("git", "-C", publisher, "rev-parse", "HEAD").chomp
+      source_head = Utils.popen_read("git", "-C", source_tap, "rev-parse", "HEAD").chomp
+      source_branch = Utils.popen_read("git", "-C", source_tap, "branch", "--show-current").chomp
+      source_status = Utils.popen_read("git", "-C", source_tap, "status", "--short")
+
+      tap.install quiet: true
+
+      expect([
+        Utils.popen_read("git", "-C", tap.path, "rev-parse", "HEAD").chomp,
+        Utils.popen_read("git", "-C", source_tap, "rev-parse", "HEAD").chomp,
+        Utils.popen_read("git", "-C", source_tap, "branch", "--show-current").chomp,
+        Utils.popen_read("git", "-C", source_tap, "status", "--short"),
+        (source_tap/"README.md").read,
+      ]).to eq([remote_head, source_head, source_branch, source_status, "local\n"])
+    ensure
+      FileUtils.rm_rf source_repository
+      FileUtils.rm_rf remote
+      FileUtils.rm_rf publisher
+      FileUtils.rm_rf CoreCaskTap.instance.path
+    end
+
     it "creates core and cask taps as worktrees when the brew source repository has them" do
       source_repository = HOMEBREW_PREFIX.parent/"source-repository"
       worktree_git_dir = HOMEBREW_REPOSITORY/".git"
@@ -788,7 +877,8 @@ RSpec.describe Tap do
         allow(tap).to receive_messages(command_files: [], formula_files: [], cask_files: [],
                                        formula_names: [], cask_tokens: [], link_completions_and_manpages: nil)
         expect(tap).to receive(:safe_system)
-          .with("git", "-C", source_tap, "worktree", "add", "--detach", tap.path, "HEAD")
+          .with("git", "-c", "core.hooksPath=#{File::NULL}", "-C", source_tap,
+                "worktree", "add", "--detach", tap.path, "HEAD")
           .and_wrap_original do
             tap.path.mkpath
             (tap.path/".git").write "gitdir: #{source_tap}/.git/worktrees/#{tap.full_repository.downcase}\n"
@@ -830,10 +920,17 @@ RSpec.describe Tap do
       allow(Utils).to receive(:popen_read)
         .with("git", "-C", HOMEBREW_REPOSITORY, "worktree", "list", "--porcelain")
         .and_return("worktree #{source_worktree}\n")
+      allow(Utils::Git).to receive(:ensure_installed!)
+      expect(SystemCommand).to receive(:run)
+        .with("git", args: ["-c", "core.hooksPath=#{File::NULL}", "-C", source_tap,
+                            "fetch", "origin", "HEAD"],
+                     env: { "GIT_TERMINAL_PROMPT" => "0" }, print_stderr: false)
+        .and_call_original
       allow(tap).to receive_messages(command_files: [], formula_files: [], cask_files: [],
                                      formula_names: [], cask_tokens: [], link_completions_and_manpages: nil)
       expect(tap).to receive(:safe_system)
-        .with("git", "-C", source_tap, "worktree", "add", "--detach", tap.path, "HEAD")
+        .with("git", "-c", "core.hooksPath=#{File::NULL}", "-C", source_tap,
+              "worktree", "add", "--detach", tap.path, "HEAD")
         .and_wrap_original do
           tap.path.mkpath
           (tap.path/".git").write "gitdir: #{source_tap}/.git/worktrees/#{tap.full_repository.downcase}\n"
@@ -867,8 +964,8 @@ RSpec.describe Tap do
       allow(tap).to receive_messages(command_files: [], formula_files: [], cask_files: [],
                                      formula_names: [], cask_tokens: [], link_completions_and_manpages: nil)
       expect(tap).to receive(:git_command!)
-        .with(["clone", requested_remote, tap.path.to_s, "--origin=origin", "--template=",
-               "--config", "core.fsmonitor=false"])
+        .with(["clone", "--origin=origin", "--template=", "--config", "core.fsmonitor=false",
+               "--end-of-options", requested_remote, tap.path.to_s])
         .and_wrap_original do
           tap.path.mkpath
           (tap.path/".git").mkpath

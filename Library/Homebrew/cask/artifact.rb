@@ -7,9 +7,11 @@ require "cask/artifact/artifact" # generic 'artifact' stanza
 require "cask/artifact/audio_unit_plugin"
 require "cask/artifact/binary"
 require "cask/artifact/colorpicker"
+require "cask/artifact/command_wrapper"
 require "cask/artifact/dictionary"
 require "cask/artifact/install_steps"
 require "cask/artifact/font"
+require "cask/artifact/generated_script"
 require "cask/artifact/input_method"
 require "cask/artifact/installer"
 require "cask/artifact/internet_plugin"
@@ -33,31 +35,3 @@ require "cask/artifact/stage_only"
 require "cask/artifact/suite"
 require "cask/artifact/uninstall"
 require "cask/artifact/zap"
-
-module Cask
-  # Module containing all cask artifact classes.
-  module Artifact
-    MACOS_ONLY_ARTIFACTS = [
-      ::Cask::Artifact::App,
-      ::Cask::Artifact::AudioUnitPlugin,
-      ::Cask::Artifact::Colorpicker,
-      ::Cask::Artifact::Dictionary,
-      ::Cask::Artifact::InputMethod,
-      ::Cask::Artifact::InternetPlugin,
-      ::Cask::Artifact::KeyboardLayout,
-      ::Cask::Artifact::Mdimporter,
-      ::Cask::Artifact::Pkg,
-      ::Cask::Artifact::Prefpane,
-      ::Cask::Artifact::Qlplugin,
-      ::Cask::Artifact::ScreenSaver,
-      ::Cask::Artifact::Service,
-      ::Cask::Artifact::Suite,
-      ::Cask::Artifact::VstPlugin,
-      ::Cask::Artifact::Vst3Plugin,
-    ].freeze
-
-    LINUX_ONLY_ARTIFACTS = [
-      ::Cask::Artifact::AppImage,
-    ].freeze
-  end
-end

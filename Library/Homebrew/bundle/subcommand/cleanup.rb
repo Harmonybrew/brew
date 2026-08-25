@@ -23,13 +23,16 @@ module Homebrew
 
             This workflow is useful for maintainers or testers who regularly install lots of formulae.
 
-            Unless `--force` is passed, this returns a 1 exit code if anything would be removed.
+            When cleanup is performed, Homebrew's global trust store is reset to the trust values declared by the `Brewfile`, removing trust entries not declared there.
+
+            Unless `--force` is passed, this prompts before removing anything and returns a 1 exit code if the prompt is declined or cannot be shown.
           EOS
           named_args :none
           switch "--install",
                  description: "Run `install` before cleaning up dependencies."
           switch "-f", "--force",
-                 description: "Actually perform cleanup operations."
+                 description: "Actually perform cleanup operations and reset Homebrew's global trust store " \
+                              "to the `Brewfile` values."
           switch "--all",
                  description: "Clean up all supported dependencies."
           switch "--formula", "--formulae", "--brews",
@@ -210,14 +213,18 @@ module Homebrew
               would_uninstall = true
             end
 
-            would_cleanup = Cleanup.printed_dry_run_output?(Cleanup.dry_run_output)
+            would_cleanup = Cleanup.printed_dry_run_output?(Cleanup.dry_run_output(quiet: true))
+            would_change = would_uninstall || would_cleanup
 
-            puts "Run `brew bundle cleanup --force` to make these changes." if would_uninstall || would_cleanup
-            if ask && (would_uninstall || would_cleanup) && Homebrew::Ask.confirm?(action: "cleanup")
+            # `Ask.confirm?` only prints a prompt on a TTY; when it does, don't
+            # also tell the user to rerun with `--force`.
+            if ask && would_change && Homebrew::Ask.confirm?(action: "cleanup")
               cleanup(global:, file:, force: true, zap:, dsl: @dsl, formulae: cleanup_formulae, casks: cleanup_casks,
                       taps: cleanup_taps, extension_types:)
               return
             end
+
+            puts "Run `brew bundle cleanup --force` to make these changes." if would_change
             exit 1 if would_uninstall
           end
         end
@@ -372,7 +379,7 @@ module Homebrew
 
         sig { params(cmd: T.any(Pathname, String), args: T.anything).returns(String) }
         def self.system_output_no_stderr(cmd, *args)
-          IO.popen([cmd, *args], err: :close).read
+          Utils.safe_popen_read(cmd, *args, err: File::NULL)
         end
       end
     end

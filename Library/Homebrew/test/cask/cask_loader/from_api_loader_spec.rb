@@ -17,8 +17,8 @@ RSpec.describe Cask::CaskLoader::FromAPILoader, :cask do
 
     before do
       allow(Homebrew::API).to receive_messages(cask_tokens: casks_from_api_hash.keys, cask_renames: {})
-      allow(Homebrew::API::Cask)
-        .to receive_messages(all_casks: casks_from_api_hash, all_renames: {})
+      allow(Homebrew::API).to receive(:cask_token?) { |token| casks_from_api_hash.key?(token) }
+      allow(Homebrew::API::Cask).to receive(:all_casks).and_return(casks_from_api_hash)
 
       # The call to `Cask::CaskLoader.load` above sets the Tap cache prematurely.
       Tap.clear_cache
@@ -54,6 +54,8 @@ RSpec.describe Cask::CaskLoader::FromAPILoader, :cask do
                              cask_renames:        {},
                              cask_tap_migrations: {},
                              cask_tap_git_head:   internal_tap_git_head)
+      allow(Homebrew::API::Internal).to receive(:cask_name?) { |token| casks_from_internal_api_hash.key?(token) }
+      allow(Homebrew::API::Internal).to receive(:cask_hash) { |token| casks_from_internal_api_hash[token] }
 
       # The call to `Cask::CaskLoader.load` above sets the Tap cache prematurely.
       Tap.clear_cache
@@ -179,7 +181,67 @@ RSpec.describe Cask::CaskLoader::FromAPILoader, :cask do
   end
 
   describe "#load" do
-    shared_examples "loads from API" do |cask_token, caskfile_only:|
+    it "handles greedy outdated checks for installed metadata without a URL" do
+      token = "url-less-installed-cask"
+      caskroom = mktmpdir
+      allow(Cask::Caskroom).to receive(:path).and_return(caskroom)
+      allow(Homebrew::API).to receive(:cask_token?).with(token).and_return(true)
+      allow(Homebrew::API::Cask).to receive(:cask_json).with(token).and_return({ "artifacts" => [] })
+      path = caskroom/token/".metadata/latest/20260713000000.000/Casks/#{token}.json"
+      cask = described_class.new(token, from_json: {}, path:, from_installed_caskfile: true).load(config: nil)
+      allow(cask).to receive(:installed_version).and_return("latest")
+      cask.download_sha_path.dirname.mkpath
+      cask.download_sha_path.write("old-download-sha")
+
+      expect(cask.outdated?(greedy: true)).to be(true)
+    end
+
+    it "uses current API artifacts for installed metadata without receipt artifacts" do
+      token = "receipt-less-installed-cask"
+      caskroom = mktmpdir
+      allow(Cask::Caskroom).to receive(:path).and_return(caskroom)
+      allow(Homebrew::API).to receive(:cask_token?).with(token).and_return(true)
+      allow(Homebrew::API::Cask).to receive(:cask_json).with(token).and_return({
+        "artifacts" => [
+          { "app" => ["Receipt-less.app"] },
+          { "uninstall" => [{ "quit" => "com.example.receipt-less" }] },
+          { "zap" => [{ "trash" => "~/Library/Preferences/com.example.receipt-less.plist" }] },
+        ],
+      })
+      path = caskroom/token/".metadata/1.0/20260713000000.000/Casks/#{token}.json"
+
+      cask = described_class.new(token, from_json: {}, path:, from_installed_caskfile: true).load(config: nil)
+
+      expect(cask.artifacts_list(uninstall_only: true)).to eq([
+        { uninstall: [{ quit: "com.example.receipt-less" }] },
+        { app: ["Receipt-less.app"] },
+        { zap: [{ trash: "~/Library/Preferences/com.example.receipt-less.plist" }] },
+      ])
+    end
+
+    it "does not read a malformed receipt when installed metadata is self-contained" do
+      token = "self-contained-installed-cask"
+      caskroom = mktmpdir
+      allow(Cask::Caskroom).to receive(:path).and_return(caskroom)
+      receipt = caskroom/token/".metadata/INSTALL_RECEIPT.json"
+      receipt.dirname.mkpath
+      receipt.write("{")
+      path = caskroom/token/".metadata/1.0/20260713000000.000/Casks/#{token}.json"
+
+      cask = described_class.new(
+        token,
+        from_json:               {
+          "version"   => "1.0",
+          "artifacts" => [{ "app" => ["Self-contained.app"] }],
+        },
+        path:,
+        from_installed_caskfile: true,
+      ).load(config: nil)
+
+      expect(cask.artifacts_list(uninstall_only: true)).to eq([{ app: ["Self-contained.app"] }])
+    end
+
+    shared_examples "loads from API" do |cask_token|
       include_context "with API setup", cask_token
       include_context "with internal API setup", cask_token
       let(:cask_from_api) { api_loader.load(config: nil) }
@@ -190,7 +252,6 @@ RSpec.describe Cask::CaskLoader::FromAPILoader, :cask do
         expect(cask_from_api.token).to eq(api_token)
         expect(cask_from_api.loaded_from_api?).to be(true)
         expect(cask_from_api.loaded_from_internal_api?).to be(false)
-        expect(cask_from_api.caskfile_only?).to be(caskfile_only)
         expect(cask_from_api.sourcefile_path).to eq(Homebrew::API::Cask.cached_json_file_path)
       end
 
@@ -199,41 +260,40 @@ RSpec.describe Cask::CaskLoader::FromAPILoader, :cask do
         expect(cask_from_internal_api.token).to eq(internal_api_token)
         expect(cask_from_internal_api.loaded_from_api?).to be(true)
         expect(cask_from_internal_api.loaded_from_internal_api?).to be(true)
-        expect(cask_from_internal_api.caskfile_only?).to be(caskfile_only)
         expect(cask_from_internal_api.sourcefile_path).to eq(Homebrew::API::Internal.cached_packages_json_file_path)
       end
     end
 
     context "with a binary stanza" do
-      include_examples "loads from API", "with-binary", caskfile_only: false
+      include_examples "loads from API", "with-binary"
     end
 
     context "with cask dependencies" do
-      include_examples "loads from API", "with-depends-on-cask-multiple", caskfile_only: false
+      include_examples "loads from API", "with-depends-on-cask-multiple"
     end
 
     context "with formula dependencies" do
-      include_examples "loads from API", "with-depends-on-formula-multiple", caskfile_only: false
+      include_examples "loads from API", "with-depends-on-formula-multiple"
     end
 
     context "with macos dependencies" do
-      include_examples "loads from API", "with-depends-on-macos-array", caskfile_only: false
+      include_examples "loads from API", "with-depends-on-macos-array"
     end
 
     context "with an installer stanza" do
-      include_examples "loads from API", "with-installer-script", caskfile_only: false
+      include_examples "loads from API", "with-installer-script"
     end
 
     context "with uninstall stanzas" do
-      include_examples "loads from API", "with-uninstall-multi", caskfile_only: false
+      include_examples "loads from API", "with-uninstall-multi"
     end
 
     context "with a zap stanza" do
-      include_examples "loads from API", "with-zap", caskfile_only: false
+      include_examples "loads from API", "with-zap"
     end
 
     context "with install step stanzas" do
-      include_examples "loads from API", "with-install-steps", caskfile_only: false
+      include_examples "loads from API", "with-install-steps"
 
       context "when running install steps loaded from internal JSON API" do
         include_context "with internal API setup", "with-install-steps"
@@ -256,23 +316,37 @@ RSpec.describe Cask::CaskLoader::FromAPILoader, :cask do
     end
 
     context "with a preflight stanza" do
-      include_examples "loads from API", "with-preflight", caskfile_only: true
+      include_examples "loads from API", "with-preflight"
     end
 
     context "with an uninstall-preflight stanza" do
-      include_examples "loads from API", "with-uninstall-preflight", caskfile_only: true
+      include_examples "loads from API", "with-uninstall-preflight"
     end
 
     context "with a postflight stanza" do
-      include_examples "loads from API", "with-postflight", caskfile_only: true
+      include_examples "loads from API", "with-postflight"
     end
 
     context "with an uninstall-postflight stanza" do
-      include_examples "loads from API", "with-uninstall-postflight", caskfile_only: true
+      include_examples "loads from API", "with-uninstall-postflight"
     end
 
     context "with a language stanza" do
-      include_examples "loads from API", "with-languages", caskfile_only: true
+      include_examples "loads from API", "with-languages"
+
+      it "loads the selected language variation from both APIs" do
+        config = Cask::Config.new(explicit: { languages: ["zh"] })
+        casks = [api_loader.load(config:), internal_api_loader.load(config:)]
+
+        expect(casks.map do |cask|
+          [cask.language, cask.url.to_s, cask.sha256.to_s, cask.artifacts.first.to_args]
+        end).to all(eq([
+          "zh-CN",
+          "file://#{TEST_FIXTURE_DIR}/cask/container.tar.gz",
+          "fab685fabf73d5a9382581ce8698fce9408f5feaa49fa10d9bc6c510493300f5",
+          ["Container.app"],
+        ]))
+      end
     end
   end
 end

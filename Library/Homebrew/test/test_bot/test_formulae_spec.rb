@@ -9,6 +9,43 @@ RSpec.describe Homebrew::TestBot::TestFormulae do
     described_class.new(tap: nil, git: nil, dry_run: false, fail_fast: false, verbose: false)
   end
 
+  describe "#artifact_cache_valid?" do
+    it "rejects a bottle when a local patch has changed" do
+      Dir.mktmpdir do |tmpdir|
+        repository = Pathname(tmpdir)
+        formula_path = repository/"foo.rb"
+        patch_path = repository/"patches/foo.diff"
+        patch_path.dirname.mkpath
+        formula_path.write "formula\n"
+        patch_path.write "old patch\n"
+        system "git", "-C", repository.to_s, "init", "--quiet"
+        system "git", "-C", repository.to_s, "add", "."
+        system "git", "-C", repository.to_s, "commit", "--quiet", "-m", "initial"
+        revision = Utils.safe_popen_read("git", "-C", repository, "rev-parse", "HEAD").chomp
+        patch_path.write "new patch\n"
+
+        f = formula("foo", path: formula_path) do
+          T.bind(self, T.class_of(Formula))
+          url "foo-1.0"
+          patch do
+            file "patches/foo.diff"
+          end
+        end
+        test_formulae = Class.new(described_class) do
+          T.bind(self, T.class_of(Homebrew::TestBot::TestFormulae))
+          public :artifact_cache_valid?
+        end.new(
+          tap: instance_double(Tap, path: repository), git: "git", dry_run: true, fail_fast: false, verbose: false,
+        )
+        allow(test_formulae).to receive(:local_bottle_hash).and_return(
+          "foo" => { "formula" => { "tap_git_revision" => revision } },
+        )
+
+        expect(test_formulae.artifact_cache_valid?(f)).to be(false)
+      end
+    end
+  end
+
   describe "#download_artifacts_from_previous_run!" do
     it "does not raise KeyError when accessing downloaded_artifacts for a new SHA" do
       # Regression test: @downloaded_artifacts uses a hash with a default block, so we must use
@@ -45,14 +82,13 @@ RSpec.describe Homebrew::TestBot::TestFormulae do
       Dir.mktmpdir do |tmpdir|
         Dir.chdir(tmpdir) do
           with_env("GITHUB_REPOSITORY" => "owner/repo") do
-            test_formulae.send(:download_artifacts_from_previous_run!, "bottles*", dry_run: false)
+            test_formulae.download_artifacts_from_previous_run!("bottles*", dry_run: false)
           end
         end
       end
 
       # Proves we passed the @downloaded_artifacts[sha] access for a new SHA without KeyError.
-      downloaded = test_formulae.instance_variable_get(:@downloaded_artifacts)
-      expect(downloaded[new_sha]).to include("bottles")
+      expect(test_formulae.downloaded_artifacts[new_sha]).to include("bottles")
     end
   end
 end

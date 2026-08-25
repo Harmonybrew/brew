@@ -3,6 +3,7 @@
 
 require "utils/output"
 require "install"
+require "cask/installer"
 
 module Cask
   class Reinstall
@@ -11,9 +12,10 @@ module Cask
     sig {
       params(
         casks: ::Cask::Cask, verbose: T::Boolean, force: T::Boolean, skip_cask_deps: T::Boolean, binaries: T::Boolean,
-        require_sha: T::Boolean, quarantine: T::Boolean, zap: T::Boolean, skip_prefetch: T::Boolean,
-        download_queue: T.nilable(Homebrew::DownloadQueue)
-      ).void
+        require_sha: T::Boolean, zap: T::Boolean, skip_prefetch: T::Boolean,
+        download_queue: T.nilable(Homebrew::DownloadQueue),
+        cask_installers: T.nilable(T::Array[Installer])
+      ).returns(T::Array[Cask])
     }
     def self.reinstall_casks(
       *casks,
@@ -22,14 +24,11 @@ module Cask
       skip_cask_deps: false,
       binaries: false,
       require_sha: false,
-      quarantine: false,
       zap: false,
       skip_prefetch: false,
-      download_queue: nil
+      download_queue: nil,
+      cask_installers: nil
     )
-      require "cask/installer"
-
-      quarantine = true if quarantine.nil?
       created_download_queue = T.let(false, T::Boolean)
       if download_queue.nil?
         if skip_prefetch
@@ -40,50 +39,47 @@ module Cask
         end
       end
 
-      cask_installers = T.let([], T::Array[Installer])
+      cask_installers = T.let(cask_installers || [], T::Array[Installer])
       begin
-        cask_installers = casks.map do |cask|
-          Installer.new(
-            cask,
-            binaries:,
-            verbose:,
-            force:,
-            skip_cask_deps:,
-            require_sha:,
-            reinstall:      true,
-            quarantine:,
-            zap:,
-            download_queue:,
-            defer_fetch:    true,
-          )
+        if cask_installers.empty?
+          cask_installers = casks.map do |cask|
+            Installer.new(
+              cask,
+              binaries:,
+              verbose:,
+              force:,
+              skip_cask_deps:,
+              require_sha:,
+              reinstall:      true,
+              zap:,
+              download_queue:,
+              defer_fetch:    true,
+            )
+          end
         end
 
         unless skip_prefetch
-          Homebrew::Install.enqueue_cask_installers(cask_installers, download_queue:)
-          oh1 "Fetching downloads for: #{casks.map { |cask| Formatter.identifier(cask.full_name) }.to_sentence}",
-              truncate: false
-          download_queue.fetch
+          cask_installers = Homebrew::Install.enqueue_cask_installers(cask_installers)
+          download_queue.fetch(heading: Homebrew::Install.combined_fetch_downloads_heading(
+            cask_names: cask_installers.map { |installer| installer.cask.full_name },
+          ))
+          Homebrew::Install.fetch_cask_dependencies(cask_installers, download_queue:)
         end
       ensure
         download_queue.shutdown if created_download_queue
       end
 
-      exit 1 if Homebrew.failed?
-
-      caught_exceptions = []
-
+      # Reinstall everything that did download and report each failure as it
+      # happens, rather than aborting the whole run; the failures still exit
+      # nonzero at the end.
+      reinstalled_casks = T.let([], T::Array[Cask])
       cask_installers.each do |installer|
         installer.install
+        reinstalled_casks << installer.cask
       rescue => e
-        caught_exceptions << e
-        next
+        ofail "#{installer.cask.full_name}: #{e}"
       end
-
-      return if caught_exceptions.empty?
-
-      raise MultipleCaskErrors, caught_exceptions if caught_exceptions.count > 1
-
-      raise caught_exceptions.fetch(0)
+      reinstalled_casks
     end
   end
 end

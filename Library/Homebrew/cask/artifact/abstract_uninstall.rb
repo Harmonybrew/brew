@@ -3,6 +3,7 @@
 
 require "timeout"
 
+require "services/system"
 require "utils/user"
 require "cask/artifact/abstract_artifact"
 require "cask/pkg"
@@ -76,6 +77,102 @@ module Cask
         @bundle_ids_to_reopen ||= T.let([], T.nilable(T::Array[String]))
       end
 
+      # :quit/:signal must come before :kext so the kext will not be in use by a running process
+      sig {
+        params(
+          bundle_ids: String,
+          command:    T.nilable(T.class_of(SystemCommand)),
+          upgrade:    T::Boolean,
+          _kwargs:    T.anything,
+        ).void
+      }
+      def uninstall_quit(*bundle_ids, command: nil, upgrade: false, **_kwargs)
+        bundle_ids = bundle_ids.flat_map { |bundle_id| expand_bundle_id(bundle_id) }
+
+        bundle_ids.each do |bundle_id|
+          next unless running?(bundle_id)
+
+          unless T.must(User.current).gui?
+            opoo "Not logged into a GUI; skipping quitting application ID '#{bundle_id}'."
+            next
+          end
+
+          ohai "Quitting application '#{bundle_id}'..."
+
+          quit_succeeded = T.let(false, T::Boolean)
+          begin
+            Timeout.timeout(10) do
+              Kernel.loop do
+                next unless quit(bundle_id).success?
+
+                next if running?(bundle_id)
+
+                puts "Application '#{bundle_id}' quit successfully."
+                quit_succeeded = true
+                break
+              end
+            end
+          rescue Timeout::Error
+            opoo "Application '#{bundle_id}' did not quit. #{automation_access_instructions}"
+          end
+
+          bundle_ids_to_reopen << bundle_id if upgrade && quit_succeeded
+        end
+      end
+
+      # This returns T::Enumerable[[Pathname, T::Array[Pathname]]] when called without a block,
+      # but sorbet doesn't support overloads.
+      sig {
+        params(
+          action: Symbol,
+          paths:  T::Array[T.any(Pathname, String)],
+          _block: T.nilable(T.proc.params(path: T.any(Pathname, String), resolved_paths: T::Array[Pathname]).void),
+        ).returns(T.untyped)
+      }
+      def each_resolved_path(action, paths, &_block)
+        return enum_for(:each_resolved_path, action, paths) unless block_given?
+
+        paths.each do |path|
+          resolved_path = Pathname.new(path.to_s.sub(%r{^~(?=(/|$))}, Dir.home))
+
+          if resolved_path.relative?
+            opoo "Skipping #{Formatter.identifier(action)} for relative path '#{path}'."
+            next
+          end
+
+          if resolved_path.each_filename.to_a.intersect?([".", ".."])
+            opoo "Skipping #{Formatter.identifier(action)} for path with relative segments '#{path}'."
+            next
+          end
+
+          begin
+            resolved_paths = Pathname.glob(resolved_path).reject do |target|
+              next false unless undeletable?(target)
+
+              opoo "Skipping #{Formatter.identifier(action)} for undeletable path '#{target}'."
+              true
+            end
+            yield path, resolved_paths
+          rescue Errno::EPERM
+            raise if ::Cask::Utils.full_disk_access_enabled?
+
+            odie "Unable to remove some files. Please enable Full Disk Access for your terminal under " \
+                 "#{::Cask::Utils.privacy_security_preference_pane("Full Disk Access")}."
+          end
+        end
+      end
+
+      sig { params(search: String).returns(T::Array[String]) }
+      def find_launchctl_with_wildcard(search)
+        regex = wildcard_pattern(search)
+        system_command!("/bin/launchctl", args: ["list"])
+          .stdout.lines.drop(1) # skip stdout column headers
+          .filter_map do |line|
+            pid, _state, id = line.chomp.split(/\s+/)
+            id if pid.to_i.nonzero? && T.must(id).match?(regex)
+          end
+      end
+
       private
 
       sig { params(options: DirectivesType).void }
@@ -128,14 +225,8 @@ module Cask
         all_services.each do |service|
           ohai "Removing launchctl service #{service}"
           booleans.each do |sudo|
-            plist_status = command.run(
-              "/bin/launchctl",
-              args:         ["list", service],
-              sudo:,
-              sudo_as_root: sudo,
-              print_stderr: false,
-            ).stdout
-            if plist_status.start_with?("{")
+            _, found, = Homebrew::Services::System.launchctl_find_service(service, sudo:)
+            if found
               result = command.run(
                 "/bin/launchctl",
                 args:         ["remove", service],
@@ -189,17 +280,6 @@ module Cask
           end
       end
 
-      sig { params(search: String).returns(T::Array[String]) }
-      def find_launchctl_with_wildcard(search)
-        regex = Regexp.escape(search).gsub("\\*", ".*")
-        system_command!("/bin/launchctl", args: ["list"])
-          .stdout.lines.drop(1) # skip stdout column headers
-          .filter_map do |line|
-            pid, _state, id = line.chomp.split(/\s+/)
-            id if pid.to_i.nonzero? && T.must(id).match?(regex)
-          end
-      end
-
       sig { returns(String) }
       def automation_access_instructions
         <<~EOS
@@ -207,47 +287,6 @@ module Cask
             #{::Cask::Utils.privacy_security_preference_pane("Automation")}
           if you haven't already.
         EOS
-      end
-
-      # :quit/:signal must come before :kext so the kext will not be in use by a running process
-      sig {
-        params(
-          bundle_ids: String,
-          command:    T.nilable(T.class_of(SystemCommand)),
-          upgrade:    T::Boolean,
-          _kwargs:    T.anything,
-        ).void
-      }
-      def uninstall_quit(*bundle_ids, command: nil, upgrade: false, **_kwargs)
-        bundle_ids.each do |bundle_id|
-          next unless running?(bundle_id)
-
-          unless T.must(User.current).gui?
-            opoo "Not logged into a GUI; skipping quitting application ID '#{bundle_id}'."
-            next
-          end
-
-          ohai "Quitting application '#{bundle_id}'..."
-
-          quit_succeeded = T.let(false, T::Boolean)
-          begin
-            Timeout.timeout(10) do
-              Kernel.loop do
-                next unless quit(bundle_id).success?
-
-                next if running?(bundle_id)
-
-                puts "Application '#{bundle_id}' quit successfully."
-                quit_succeeded = true
-                break
-              end
-            end
-          rescue Timeout::Error
-            opoo "Application '#{bundle_id}' did not quit. #{automation_access_instructions}"
-          end
-
-          bundle_ids_to_reopen << bundle_id if upgrade && quit_succeeded
-        end
       end
 
       sig { params(bundle_id: String).returns(T::Boolean) }
@@ -271,6 +310,61 @@ module Cask
 
         system_command("osascript", args:         ["-l", "JavaScript", "-e", script, bundle_id],
                                     print_stderr: true).status.success? || false
+      end
+
+      RUNNING_BUNDLE_IDS_SCRIPT = <<~JAVASCRIPT
+        'use strict';
+
+        ObjC.import('AppKit')
+
+        function run() {
+          var apps = $.NSWorkspace.sharedWorkspace.runningApplications
+          var bundleIds = []
+
+          for (var i = 0; i < apps.count; i++) {
+            var bundleId = apps.objectAtIndex(i).bundleIdentifier
+            if (!bundleId.isNil()) {
+              bundleIds.push(ObjC.unwrap(bundleId))
+            }
+          }
+
+          return bundleIds.join("\\n")
+        }
+      JAVASCRIPT
+      private_constant :RUNNING_BUNDLE_IDS_SCRIPT
+
+      # Expands a `*` wildcard to the bundle IDs of matching running applications.
+      sig { params(bundle_id: String).returns(T::Array[String]) }
+      def expand_bundle_id(bundle_id)
+        return [bundle_id] unless bundle_id.include?("*")
+
+        # Listing running applications needs a GUI session, so warn once for the
+        # pattern rather than enumerating and matching nothing.
+        unless T.must(User.current).gui?
+          opoo "Not logged into a GUI; skipping applications matching '#{bundle_id}'."
+          return []
+        end
+
+        # Anchored so that e.g. `com.example*` cannot match `org.other.com.example`,
+        # and case-insensitive because `Application()` resolves bundle IDs that way.
+        running_bundle_ids.grep(/\A#{wildcard_pattern(bundle_id)}\z/i)
+      end
+
+      # Translates a `*` wildcard into a regular expression fragment, leaving the
+      # rest of the ID literal. Anchoring and case are left to the caller.
+      sig { params(search: String).returns(String) }
+      def wildcard_pattern(search)
+        Regexp.escape(search).gsub("\\*", ".*")
+      end
+
+      sig { returns(T::Array[String]) }
+      def running_bundle_ids
+        @running_bundle_ids ||= T.let(
+          system_command("osascript", args:         ["-l", "JavaScript", "-e", RUNNING_BUNDLE_IDS_SCRIPT],
+                                      print_stderr: true)
+            .stdout.split("\n").map(&:strip).reject(&:empty?),
+          T.nilable(T::Array[String]),
+        )
       end
 
       sig { params(bundle_id: String).returns(SystemCommand::Result) }
@@ -305,9 +399,14 @@ module Cask
         params(signals: [String, String], command: T.nilable(T.class_of(SystemCommand)), _kwargs: T.anything).void
       }
       def uninstall_signal(*signals, command: nil, **_kwargs)
-        signals.each do |pair|
+        signals = signals.flat_map do |pair|
           raise CaskInvalidError.new(cask, "Each #{stanza} :signal must consist of 2 elements.") if pair.size != 2
 
+          signal, bundle_id = pair
+          expand_bundle_id(bundle_id).map { |expanded_id| [signal, expanded_id] }
+        end
+
+        signals.each do |pair|
           signal, bundle_id = pair
           ohai "Signalling '#{signal}' to application ID '#{bundle_id}'"
           pids = running_processes(bundle_id).map(&:first)
@@ -448,48 +547,6 @@ module Cask
           ::Cask::Pkg.all_matching(regex, command).each do |pkg|
             puts pkg.package_id
             pkg.uninstall
-          end
-        end
-      end
-
-      # This returns T::Enumerable[[Pathname, T::Array[Pathname]]] when called without a block,
-      # but sorbet doesn't support overloads.
-      sig {
-        params(
-          action: Symbol,
-          paths:  T::Array[T.any(Pathname, String)],
-          _block: T.nilable(T.proc.params(path: T.any(Pathname, String), resolved_paths: T::Array[Pathname]).void),
-        ).returns(T.untyped)
-      }
-      def each_resolved_path(action, paths, &_block)
-        return enum_for(:each_resolved_path, action, paths) unless block_given?
-
-        paths.each do |path|
-          resolved_path = Pathname.new(path.to_s.sub(%r{^~(?=(/|$))}, Dir.home))
-
-          if resolved_path.relative?
-            opoo "Skipping #{Formatter.identifier(action)} for relative path '#{path}'."
-            next
-          end
-
-          if resolved_path.each_filename.any? { |part| [".", ".."].include?(part) }
-            opoo "Skipping #{Formatter.identifier(action)} for path with relative segments '#{path}'."
-            next
-          end
-
-          begin
-            resolved_paths = Pathname.glob(resolved_path).reject do |target|
-              next false unless undeletable?(target)
-
-              opoo "Skipping #{Formatter.identifier(action)} for undeletable path '#{target}'."
-              true
-            end
-            yield path, resolved_paths
-          rescue Errno::EPERM
-            raise if ::Cask::Utils.full_disk_access_enabled?
-
-            odie "Unable to remove some files. Please enable Full Disk Access for your terminal under " \
-                 "#{::Cask::Utils.privacy_security_preference_pane("Full Disk Access")}."
           end
         end
       end

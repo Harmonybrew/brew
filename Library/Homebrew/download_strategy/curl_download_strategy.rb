@@ -39,13 +39,26 @@ class CurlDownloadStrategy < AbstractFileDownloadStrategy
 
     download_lock = DownloadLock.new(temporary_path)
     begin
-      download_lock.lock
+      download_lock.lock_or_wait(quiet: quiet?, timeout: Utils::Timer.remaining(end_time))
 
       urls = [url, *mirrors]
 
       if (domain = Homebrew::EnvConfig.artifact_domain)
+        domain = domain.chomp("/")
+        # If the artifact domain already contains the Docker Registry API's
+        # `/v2/` path (e.g. an OCI registry proxying ghcr.io under a repository
+        # prefix: https://mirror.example.com/v2/ghcr-io), skip the `v2/` from
+        # the original URL rather than producing a duplicate `/v2/`.
+        # Keep this in sync with the portable-ruby URL handling in
+        # Library/Homebrew/cmd/vendor-install.sh.
+        domain_contains_v2 = %r{\Ahttps?://[^/]+/v2(?:/|\z)}.match?(domain)
+
         artifact_urls = urls.map do |u|
-          u.sub(%r{^https?://#{GitHubPackages::URL_DOMAIN}/}o, "#{domain.chomp("/")}/")
+          if domain_contains_v2
+            u.sub(%r{^https?://#{GitHubPackages::URL_DOMAIN}/v2/}o, "#{domain}/")
+          else
+            u.sub(%r{^https?://#{GitHubPackages::URL_DOMAIN}/}o, "#{domain}/")
+          end
         end
 
         urls = if Homebrew::EnvConfig.artifact_domain_no_fallback?
@@ -109,7 +122,8 @@ class CurlDownloadStrategy < AbstractFileDownloadStrategy
           begin
             _fetch(url:, resolved_url: T.must(resolved_url), timeout: Utils::Timer.remaining!(end_time))
           rescue ErrorDuringExecution => e
-            raise CurlDownloadStrategyError.new(url, e.stderr.strip)
+            clean_stderr = strip_progress_bar(Tty.collapse_carriage_returns(e.stderr)).strip
+            raise CurlDownloadStrategyError.new(url, clean_stderr)
           end
           cached_location.dirname.mkpath
           temporary_path.rename(cached_location.to_s)
@@ -144,6 +158,32 @@ class CurlDownloadStrategy < AbstractFileDownloadStrategy
   def resolved_time_file_size(timeout: nil)
     _, _, time, file_size, = resolve_url_basename_time_file_size(url, timeout:)
     [time, T.must(file_size)]
+  end
+
+  sig { void }
+  def allow_deferred_environment_expansion!
+    @expand_deferred_environment = true
+  end
+
+  # Curl options to be always passed to curl,
+  # with raw head calls (`curl --head`) or with actual `fetch`.
+  sig { returns(T::Array[String]) }
+  def _curl_args
+    args = []
+
+    args += ["-b", meta.fetch(:cookies).map { |k, v| "#{k}=#{v}" }.join(";")] if meta.key?(:cookies)
+
+    args += ["-e", meta.fetch(:referer)] if meta.key?(:referer)
+
+    args += ["--user", meta.fetch(:user)] if meta.key?(:user)
+
+    if meta.fetch(:headers, []).any? { |header| header.include?(EnvSensitive::DEFERRED_PLACEHOLDER_PREFIX) }
+      args += ["--max-redirs", "0"]
+    end
+
+    args += expand_deferred_environment_args(meta.fetch(:headers, [])).flat_map { |h| ["--header", h.strip] }
+
+    args
   end
 
   private
@@ -262,11 +302,6 @@ class CurlDownloadStrategy < AbstractFileDownloadStrategy
     curl_download resolved_url, to:, try_partial: @try_partial, timeout:
   end
 
-  sig { void }
-  def allow_deferred_environment_expansion!
-    @expand_deferred_environment = true
-  end
-
   sig { params(args: T::Array[String]).returns(T::Array[String]) }
   def expand_deferred_environment_args(args)
     return args unless @expand_deferred_environment
@@ -274,23 +309,6 @@ class CurlDownloadStrategy < AbstractFileDownloadStrategy
     with_context(deferred_environment_expansion: true) do
       args.map { |arg| ENV.expand_deferred_environment(arg) }
     end
-  end
-
-  # Curl options to be always passed to curl,
-  # with raw head calls (`curl --head`) or with actual `fetch`.
-  sig { returns(T::Array[String]) }
-  def _curl_args
-    args = []
-
-    args += ["-b", meta.fetch(:cookies).map { |k, v| "#{k}=#{v}" }.join(";")] if meta.key?(:cookies)
-
-    args += ["-e", meta.fetch(:referer)] if meta.key?(:referer)
-
-    args += ["--user", meta.fetch(:user)] if meta.key?(:user)
-
-    args += expand_deferred_environment_args(meta.fetch(:headers, [])).flat_map { |h| ["--header", h.strip] }
-
-    args
   end
 
   sig { returns(T::Hash[Symbol, T.any(String, Symbol)]) }

@@ -4,27 +4,19 @@
 if ENV["HOMEBREW_TESTS_COVERAGE"]
   require "simplecov"
   require "simplecov-cobertura"
+  SimpleCov.start
 
   formatters = [
     SimpleCov::Formatter::HTMLFormatter,
     SimpleCov::Formatter::CoberturaFormatter,
   ]
   SimpleCov.formatters = SimpleCov::Formatter::MultiFormatter.new(formatters)
-
-  # Needed for outputting coverage reporting only once for parallel_tests.
-  # Otherwise, "Coverage report generated" will get spammed for each process.
-  if ENV["TEST_ENV_NUMBER"]
-    SimpleCov.at_exit do
-      result = SimpleCov.result
-      # `SimpleCov.result` calls `ParallelTests.wait_for_other_processes_to_finish`
-      # internally for you on the last process.
-      result.format! if ParallelTests.last_process?
-    end
-  end
 end
 
 require_relative "../standalone"
 require_relative "../warnings"
+
+Warnings.ignore(/CGI library is removed from Ruby 4\.0\./) { require "cgi" }
 
 require "test-prof"
 
@@ -48,12 +40,14 @@ require_relative "../global"
 require "debug" if ENV["HOMEBREW_DEBUG"]
 
 require "test/support/quiet_progress_formatter"
+require "test/support/helper/api_hashable"
 require "test/support/helper/cask"
 require "test/support/helper/files"
 require "test/support/helper/fixtures"
 require "test/support/helper/formula"
 require "test/support/helper/mktmpdir"
 require "test/support/helper/subcommand"
+require "test/support/helper/test_each"
 
 require "test/support/helper/spec/shared_context/homebrew_cask" if OS.mac?
 require "test/support/helper/spec/shared_context/integration_test"
@@ -151,6 +145,8 @@ RSpec.configure do |config|
   config.include(Test::Helper::MkTmpDir)
   config.include(Test::Helper::Subcommand)
 
+  config.extend(Test::Helper::TestEach)
+
   # Enable aggregate failures by default
   config.define_derived_metadata do |metadata|
     metadata[:aggregate_failures] = true unless metadata.key?(:aggregate_failures)
@@ -170,6 +166,10 @@ RSpec.configure do |config|
 
   config.before(:each, :needs_java) do
     skip "Java is not installed." unless which("java")
+  end
+
+  config.before(:each, :needs_jq) do
+    skip "jq is not installed." unless which("jq")
   end
 
   config.before(:each, :needs_python) do
@@ -200,6 +200,10 @@ RSpec.configure do |config|
     allow(Utils::Curl).to receive(:curl_executable).and_raise(<<~ERROR)
       Unexpected call to Utils::Curl.curl_executable without setting :needs_network or :needs_utils_curl.
     ERROR
+  end
+
+  config.before do
+    allow(Utils).to receive(:sleep)
   end
 
   config.before(:each, :no_api) do
@@ -281,9 +285,9 @@ RSpec.configure do |config|
 
     Tap.installed.each(&:clear_cache)
     Cachable::Registry.clear_all_caches
-    FormulaInstaller.clear_attempted
-    FormulaInstaller.clear_installed
-    FormulaInstaller.clear_fetched
+    FormulaInstaller.attempted.clear
+    FormulaInstaller.installed.clear
+    FormulaInstaller.fetched.clear
     Utils::Curl.clear_path_cache
 
     TEST_DIRECTORIES.each(&:mkpath)
@@ -299,24 +303,44 @@ RSpec.configure do |config|
     @__stdin = $stdin.clone
 
     # Link original API cache files to test cache directory.
-    Pathname("#{ENV.fetch("HOMEBREW_CACHE")}/api").glob("*.json").each do |path|
-      FileUtils.ln_s path, HOMEBREW_CACHE/"api/#{path.basename}"
-    end
-    Pathname("#{ENV.fetch("HOMEBREW_CACHE")}/api").glob("*.txt").each do |path|
-      FileUtils.cp path, HOMEBREW_CACHE/"api/#{path.basename}"
-    end
-    Pathname("#{ENV.fetch("HOMEBREW_CACHE")}/api/internal").glob("*.{json,txt}").each do |path|
-      target = HOMEBREW_CACHE/"api/internal/#{path.basename}"
-      target.dirname.mkpath
-      (path.extname == ".txt") ? FileUtils.cp(path, target) : FileUtils.ln(path, target)
-      next unless path.basename.to_s.start_with?("packages.")
+    source_api_cache = Pathname("#{ENV.fetch("HOMEBREW_CACHE")}/api")
 
+    source_api_cache.glob("*.json").each do |path|
+      target = HOMEBREW_CACHE/"api/#{path.basename}"
+      FileUtils.ln_s path, target unless target.exist?
+    end
+    source_api_cache.glob("*.txt").each do |path|
+      target = HOMEBREW_CACHE/"api/#{path.basename}"
+      FileUtils.cp path, target unless target.exist?
+    end
+
+    source_api_internal_cache = source_api_cache/"internal"
+    target_api_internal_cache = HOMEBREW_CACHE/"api/internal"
+    target_api_internal_cache.mkpath
+
+    # The real cache can hold package API files for multiple OS tags. Fan out
+    # from one source so generated test-cache aliases do not collide.
+    package_paths = source_api_internal_cache.glob("packages.*.jws.json")
+    package_path = package_paths.find do |path|
+      path.basename.to_s == "packages.#{Homebrew::SimulateSystem.current_tag}.jws.json"
+    end || package_paths.first
+
+    source_api_internal_cache.glob("*.{json,txt}").each do |path|
+      next if path.basename.to_s.start_with?("packages.")
+
+      target = target_api_internal_cache/path.basename
+      next if target.exist?
+
+      (path.extname == ".txt") ? FileUtils.cp(path, target) : FileUtils.ln(path, target)
+    end
+
+    if package_path
       [:generic, :linux, :macos, *MacOSVersion::SYMBOLS.keys].product([:arm, :intel]).each do |system, arch|
         tag = Utils::Bottles::Tag.new(system:, arch:)
         next unless tag.valid_combination?
 
-        target = HOMEBREW_CACHE/"api/internal/packages.#{tag}.jws.json"
-        FileUtils.ln path, target unless target.exist?
+        target = target_api_internal_cache/"packages.#{tag}.jws.json"
+        FileUtils.ln package_path, target unless target.exist?
       end
     end
 
@@ -344,6 +368,10 @@ RSpec.configure do |config|
       ENV.replace(@__env)
       Homebrew::SimulateSystem.clear
       Context.current = Context::ContextStruct.new
+      # Shut down and drop any memoized download queue so an example that
+      # stubbed `DownloadQueue.new` cannot leak a double into later examples
+      # or the `at_exit` shutdown hook.
+      Homebrew.reset_default_download_queue if Homebrew.respond_to?(:reset_default_download_queue)
 
       $stdout.reopen(@__stdout)
       $stderr.reopen(@__stderr)

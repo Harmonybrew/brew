@@ -9,14 +9,14 @@ require "os/mac/xcode"
 module Homebrew
   module DevCmd
     class Unbottled < AbstractCommand
-      PORTABLE_FORMULAE = T.let(%w[
+      PORTABLE_FORMULAE = %w[
         portable-libffi
         portable-libxcrypt
         portable-libyaml
         portable-openssl
         portable-ruby
         portable-zlib
-      ].freeze, T::Array[String])
+      ].freeze
 
       cmd_args do
         description <<~EOS
@@ -238,7 +238,7 @@ module Homebrew
 
           requirements = f.recursive_requirements
           if @bottle_tag.linux?
-            if requirements.any? { |r| r.is_a?(MacOSRequirement) && !r.version }
+            if requirements.any?(MacOSRequirement)
               puts "#{Tty.bold}#{Tty.red}#{name}#{Tty.reset}: requires macOS" if any_named_args
               next
             elsif requirements.any? { |r| r.is_a?(ArchRequirement) && r.arch != @bottle_tag.arch }

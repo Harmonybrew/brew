@@ -120,11 +120,11 @@ module Formatter
     if prefix.nil? && color.nil?
       string.to_s
     elsif prefix.nil?
-      "#{Tty.send(T.must(color))}#{string}#{Tty.reset}"
+      "#{Tty.public_send(T.must(color))}#{string}#{Tty.reset}"
     elsif color.nil?
       "#{prefix} #{string}"
     else
-      "#{Tty.send(color)}#{prefix}#{Tty.reset} #{string}"
+      "#{Tty.public_send(color)}#{prefix}#{Tty.reset} #{string}"
     end
   end
   private_class_method :prefix
@@ -207,9 +207,7 @@ module Formatter
 
   sig { params(number: Integer).returns(String) }
   def self.number_readable(number)
-    numstr = number.to_i.to_s
-    (numstr.size - 3).step(1, -3) { |i| numstr.insert(i.to_i, ",") }
-    numstr
+    number.to_i.to_s.gsub(/(\d)(?=(\d{3})+\z)/, "\\1,")
   end
 
   sig { params(input: String, secrets: T::Array[String]).returns(String) }

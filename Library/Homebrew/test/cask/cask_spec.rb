@@ -266,7 +266,7 @@ RSpec.describe Cask::Cask, :cask do
       let(:cask) { described_class.new("basic-cask") }
 
       shared_examples "versioned casks" do |tap_version, expectations|
-        expectations.each do |installed_version, expected_output|
+        test_each(expectations) do |(installed_version, expected_output)|
           context "when version #{installed_version.inspect} is installed and the tap version is #{tap_version}" do
             it {
               allow(cask).to receive_messages(installed_version:,
@@ -458,7 +458,7 @@ RSpec.describe Cask::Cask, :cask do
       let(:cask) { described_class.new("basic-cask") }
 
       shared_examples ":latest cask" do |greedy, outdated_sha, tap_version, expectations|
-        expectations.each do |installed_version, expected_output|
+        test_each(expectations) do |(installed_version, expected_output)|
           context "when versions #{installed_version} are installed and the " \
                   "tap version is #{tap_version}, #{"not " unless greedy}greedy " \
                   "and sha is #{"not " unless outdated_sha}outdated" do
@@ -682,7 +682,6 @@ RSpec.describe Cask::Cask, :cask do
 
     context "when loaded from json file" do
       it "returns expected hash" do
-        expect(Homebrew::API::Cask).not_to receive(:source_download)
         hash = Cask::CaskLoader::FromAPILoader.new(
           "everything", from_json: JSON.parse(expected_json)
         ).load(config: nil).to_h
@@ -701,9 +700,22 @@ RSpec.describe Cask::Cask, :cask do
       expect(cask.refresh_for_tag(tag) { cask.url.to_s }).to include("caffeine-intel-darwin")
     end
 
-    it "returns nil for a tag the cask does not support" do
+    it "yields for a Linux architecture whose checksum is missing" do
       tag = Utils::Bottles::Tag.new(system: :linux, arch: :arm)
-      expect(cask.refresh_for_tag(tag) { cask.url }).to be_nil
+      expect(cask.refresh_for_tag(tag) { cask.url.to_s }).to include("caffeine-arm-linux")
+    end
+
+    it "returns nil for a tag the cask cannot be refreshed for" do
+      invalid_on_linux_cask = described_class.new("on-linux-invalid") do
+        on_macos do
+          version "1.2.3"
+        end
+        sha256 :no_check
+        url "https://brew.sh/foo-#{version.major_minor}.zip"
+      end
+
+      tag = Utils::Bottles::Tag.new(system: :linux, arch: :arm)
+      expect(invalid_on_linux_cask.refresh_for_tag(tag) { invalid_on_linux_cask.url }).to be_nil
     end
   end
 
@@ -744,6 +756,16 @@ RSpec.describe Cask::Cask, :cask do
             "url": "file://#{TEST_FIXTURE_DIR}/cask/caffeine/darwin/1.0.0/intel.zip",
             "version": "1.0.0",
             "sha256": "1866dfa833b123bb8fe7fa7185ebf24d28d300d0643d75798bc23730af734216"
+          },
+          "x86_64_linux": {
+            "url": "file://#{TEST_FIXTURE_DIR}/cask/caffeine/darwin//intel.zip",
+            "version": null,
+            "sha256": null
+          },
+          "arm64_linux": {
+            "url": "file://#{TEST_FIXTURE_DIR}/cask/caffeine/darwin-arm64//arm.zip",
+            "version": null,
+            "sha256": null
           }
         }
       JSON
@@ -782,6 +804,13 @@ RSpec.describe Cask::Cask, :cask do
           "catalina": {
             "url": "file://#{TEST_FIXTURE_DIR}/cask/caffeine-intel.zip",
             "sha256": "8c62a2b791cf5f0da6066a0a4b6e85f62949cd60975da062df44adf887f4370b"
+          },
+          "x86_64_linux": {
+            "url": "file://#{TEST_FIXTURE_DIR}/cask/caffeine-intel.zip",
+            "sha256": null
+          },
+          "arm64_linux": {
+            "sha256": null
           }
         }
       JSON
@@ -842,6 +871,40 @@ RSpec.describe Cask::Cask, :cask do
       MacOS.full_version = original_macos_version
     end
 
+    it "returns language variations with a deterministic default" do
+      hash = JSON.parse(JSON.generate(Cask::CaskLoader.load("with-languages").to_hash_with_variations))
+
+      expect(hash.slice("url", "sha256", "language_variations")).to eq({
+        "url"                 => "file://#{TEST_FIXTURE_DIR}/cask/caffeine.zip",
+        "sha256"              => "67cdb8a02803ef37fdbf7e0be205863172e41a561ca446cd84f0d7ab35a99d94",
+        "language_variations" => [
+          {
+            "languages" => ["zh"],
+            "default"   => false,
+            "value"     => "zh-CN",
+            "url"       => "file://#{TEST_FIXTURE_DIR}/cask/container.tar.gz",
+            "sha256"    => "fab685fabf73d5a9382581ce8698fce9408f5feaa49fa10d9bc6c510493300f5",
+            "artifacts" => [{
+              "app"    => ["Container.app"],
+              "target" => "#{TEST_TMPDIR}/cask-appdir/Container.app",
+            }],
+          },
+          { "languages" => ["en-US"], "default" => true, "value" => "en-US" },
+        ],
+      })
+    end
+
+    it "preserves the cask configuration while generating language variations" do
+      appdir = Pathname(TEST_TMPDIR)/"configured-appdir"
+      config = Cask::Config.from_json({ default: { appdir:, languages: ["en-US"] } }.to_json)
+      hash = Cask::CaskLoader.load("with-languages", config:).to_hash_with_variations
+
+      expect([
+        hash.dig("artifacts", 0, :target),
+        hash.dig("language_variations", 0, "artifacts", 0, :target),
+      ]).to eq([appdir/"Caffeine.app", appdir/"Container.app"].map(&:to_s))
+    end
+
     it "returns the correct variations hash for a cask with multiple versions" do
       c = Cask::CaskLoader.load("multiple-versions")
       h = c.to_hash_with_variations
@@ -866,12 +929,14 @@ RSpec.describe Cask::Cask, :cask do
       expect(JSON.pretty_generate(h["variations"])).to eq expected_sha256_variations_os.strip
     end
 
-    it "omits tags a cask intentionally doesn't define in on_system blocks" do
+    it "emits variations without checksums for Linux architectures a cask omits" do
       c = Cask::CaskLoader.load("on-linux-asymmetric")
-      h = c.to_hash_with_variations
+      h = JSON.parse(JSON.generate(c.to_hash_with_variations))
 
-      expect(h["variations"]).to include(:x86_64_linux)
-      expect(h["variations"]).not_to include(:arm64_linux)
+      expect(h["variations"]["arm64_linux"]).to include(
+        "depends_on" => { "arch" => [{ "type" => "intel", "bits" => 64 }] },
+        "sha256"     => nil,
+      )
     end
 
     it "emits Linux variations for a cask with Linux checksums but no `os` stanza" do
@@ -879,6 +944,252 @@ RSpec.describe Cask::Cask, :cask do
       h = c.to_hash_with_variations
 
       expect(h["variations"]).to include(:x86_64_linux, :arm64_linux)
+    end
+
+    it "emits Linux variations with checksums for a Linux-only cask" do
+      c = Cask::CaskLoader.load("sha256-linux-only")
+      h = c.to_hash_with_variations
+
+      expect(h["variations"].slice(:x86_64_linux, :arm64_linux).transform_values { |v| v["sha256"].to_s }).to eq(
+        x86_64_linux: "244d413861cecb3707cfbcc5c4346d5367daa827da5ea08fb3f3bc2b6276d239",
+        arm64_linux:  "9a1c0967baa46828930ccbbc88668d1b0db07e6edf778800ed4da073c00054f8",
+      )
+    end
+
+    it "emits Linux variations for a cask with `on_linux` content but no `os` stanza" do
+      c = Cask::CaskLoader.load("on-linux-blocks")
+      h = JSON.parse(JSON.generate(c.to_hash_with_variations))
+
+      app_image_artifacts = [{
+        "app_image" => ["Caffeine.AppImage"],
+        "target"    => "#{TEST_TMPDIR}/cask-appimagedir/Caffeine.AppImage",
+      }]
+      expect(h["variations"].slice("x86_64_linux", "arm64_linux").transform_values do |v|
+        v.slice("sha256", "artifacts")
+      end).to eq(
+        "x86_64_linux" => {
+          "sha256"    => "244d413861cecb3707cfbcc5c4346d5367daa827da5ea08fb3f3bc2b6276d239",
+          "artifacts" => app_image_artifacts,
+        },
+        "arm64_linux"  => {
+          "sha256"    => "9a1c0967baa46828930ccbbc88668d1b0db07e6edf778800ed4da073c00054f8",
+          "artifacts" => app_image_artifacts,
+        },
+      )
+    end
+
+    context "when recording supported platforms" do
+      let(:platform_tags) do
+        [
+          Utils::Bottles::Tag.new(system: :sonoma, arch: :intel),
+          Utils::Bottles::Tag.new(system: :sonoma, arch: :arm),
+          Utils::Bottles::Tag.new(system: :monterey, arch: :intel),
+          Utils::Bottles::Tag.new(system: :monterey, arch: :arm),
+          Utils::Bottles::Tag.new(system: :catalina, arch: :intel),
+          Utils::Bottles::Tag.new(system: :linux, arch: :intel),
+          Utils::Bottles::Tag.new(system: :linux, arch: :arm),
+        ]
+      end
+      let(:macos_platforms) { [:sonoma, :arm64_sonoma, :monterey, :arm64_monterey, :catalina] }
+
+      before do
+        stub_const("OnSystem::VALID_OS_ARCH_TAGS", platform_tags)
+      end
+
+      it "records platforms allowed by scoped macOS requirements" do
+        c = Cask::CaskLoader.load("with-depends-on-macos-in-on-macos")
+
+        expect(c.to_hash_with_variations["supported_platforms"]).to eq(
+          [:sonoma, :arm64_sonoma, :monterey, :arm64_monterey, :x86_64_linux, :arm64_linux],
+        )
+      end
+
+      it "excludes platforms without complete download data" do
+        c = Cask::CaskLoader.load("multiple-versions")
+
+        expect(c.to_hash_with_variations["supported_platforms"]).to eq(macos_platforms)
+      end
+
+      it "excludes platforms rejected by architecture requirements" do
+        c = described_class.new("architecture-restricted") do
+          version :latest
+          arch arm: "arm64", intel: "x86_64"
+          sha256 :no_check
+          url "https://brew.sh/#{arch}.zip"
+          on_linux do
+            depends_on arch: :x86_64
+          end
+          binary "foo"
+        end
+
+        expect(c.to_hash_with_variations["supported_platforms"]).to eq(
+          [*macos_platforms, :x86_64_linux],
+        )
+      end
+
+      it "does not infer macOS support from artifact types" do
+        c = described_class.new("macos-artifact") do
+          version :latest
+          arch arm: "arm64", intel: "x86_64"
+          sha256 :no_check
+          url "https://brew.sh/#{arch}.zip"
+          app "Foo.app"
+        end
+
+        expect(c.to_hash_with_variations["supported_platforms"]).to eq(platform_tags.map(&:to_sym))
+      end
+
+      it "does not infer macOS support from manual installers" do
+        c = described_class.new("manual-installer") do
+          version :latest
+          arch arm: "arm64", intel: "x86_64"
+          sha256 :no_check
+          url "https://brew.sh/#{arch}.zip"
+          installer manual: "Foo.app"
+        end
+
+        expect(c.to_hash_with_variations["supported_platforms"]).to eq(platform_tags.map(&:to_sym))
+      end
+
+      it "does not infer Linux support from artifact types" do
+        c = described_class.new("linux-artifact") do
+          version :latest
+          arch arm: "arm64", intel: "x86_64"
+          sha256 :no_check
+          url "https://brew.sh/#{arch}.zip"
+          app_image "Foo.AppImage"
+        end
+
+        expect(c.to_hash_with_variations["supported_platforms"]).to eq(platform_tags.map(&:to_sym))
+      end
+
+      it "excludes Linux for casks with a bare macOS dependency" do
+        c = described_class.new("macos-only") do
+          version :latest
+          sha256 :no_check
+          url "https://brew.sh/foo.zip"
+          depends_on :macos
+          app "Foo.app"
+        end
+
+        expect(c.to_hash_with_variations["supported_platforms"]).to eq(macos_platforms)
+      end
+
+      it "excludes macOS for casks with a bare Linux dependency" do
+        c = described_class.new("linux-only") do
+          version :latest
+          sha256 :no_check
+          url "https://brew.sh/foo.zip"
+          depends_on :linux
+          app_image "Foo.AppImage"
+        end
+
+        expect(c.to_hash_with_variations["supported_platforms"]).to eq([:x86_64_linux, :arm64_linux])
+      end
+
+      it "includes stage-only casks" do
+        c = described_class.new("stage-only") do
+          version :latest
+          arch arm: "arm64", intel: "x86_64"
+          sha256 :no_check
+          url "https://brew.sh/#{arch}.zip"
+          stage_only true
+        end
+
+        expect(c.to_hash_with_variations["supported_platforms"]).to eq(platform_tags.map(&:to_sym))
+      end
+
+      it "records no supported platforms for a cask without an installable artifact" do
+        c = described_class.new("zap-only") do
+          version :latest
+          arch arm: "arm64", intel: "x86_64"
+          sha256 :no_check
+          url "https://brew.sh/#{arch}.zip"
+          zap trash: "~/Library/Caches/brew-test"
+        end
+
+        expect(c.to_hash_with_variations["supported_platforms"]).to eq([])
+      end
+
+      it "records every platform when a cask has no platform variations" do
+        c = described_class.new("no-platform-variations") do
+          version :latest
+          sha256 :no_check
+          url "https://brew.sh/foo.zip"
+          binary "foo"
+        end
+
+        expect(c.to_hash_with_variations["supported_platforms"]).to eq(platform_tags.map(&:to_sym))
+      end
+
+      it "records top-level platform requirements without variations" do
+        c = described_class.new("top-level-platform-requirements") do
+          version :latest
+          sha256 :no_check
+          url "https://brew.sh/foo.zip"
+          depends_on macos: :monterey
+          depends_on arch: :x86_64
+          binary "foo"
+        end
+
+        expect(c.to_hash_with_variations["supported_platforms"]).to eq([:sonoma, :monterey])
+      end
+
+      it "serializes architecture-varying and universal casks with the same macOS requirement" do
+        tags = OnSystem::ALL_OS_ARCH_COMBINATIONS.filter_map do |os, arch|
+          tag = Utils::Bottles::Tag.new(system: os, arch:)
+          tag if tag.valid_combination?
+        end
+        stub_const("OnSystem::VALID_OS_ARCH_TAGS", tags)
+
+        architecture_varying = described_class.new("architecture-varying") do
+          arch arm: "ARM64", intel: "64"
+          version "1.2.3"
+          sha256 arm:   "a" * 64,
+                 intel: "b" * 64
+          url "https://brew.sh/#{arch}.zip"
+          depends_on macos: :big_sur
+          app "Foo.app"
+        end
+        universal = described_class.new("universal") do
+          version :latest
+          sha256 :no_check
+          url "https://brew.sh/foo.zip"
+          depends_on macos: :big_sur
+          app "Foo.app"
+        end
+
+        architecture_varying.to_hash_with_variations
+        supported_platforms = Timeout.timeout(5) do
+          universal.to_hash_with_variations["supported_platforms"]
+        end
+
+        expected_platforms = tags.filter_map do |tag|
+          tag.to_sym if tag.macos? && tag.system != :catalina
+        end
+        expect(supported_platforms).to eq(expected_platforms)
+      end
+
+      it "isolates macOS requirement comparisons between casks" do
+        supported_platforms = [:monterey, :sonoma].map do |minimum_macos|
+          c = described_class.new("requires-#{minimum_macos}") do
+            version :latest
+            sha256 :no_check
+            url "https://brew.sh/foo.zip"
+            depends_on macos: minimum_macos
+            binary "foo"
+          end
+
+          c.to_hash_with_variations["supported_platforms"]
+        end
+
+        expect(supported_platforms).to eq(
+          [
+            [:sonoma, :arm64_sonoma, :monterey, :arm64_monterey],
+            [:sonoma, :arm64_sonoma],
+          ],
+        )
+      end
     end
 
     # NOTE: The calls to `Cask.generating_hash!` and `Cask.generated_hash!`
@@ -903,7 +1214,6 @@ RSpec.describe Cask::Cask, :cask do
       end
 
       it "returns expected hash with variations" do
-        expect(Homebrew::API::Cask).not_to receive(:source_download)
         cask = Cask::CaskLoader::FromAPILoader.new("everything-with-variations", from_json: JSON.parse(expected_json))
                                               .load(config: nil)
 

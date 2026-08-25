@@ -232,6 +232,74 @@ RSpec.describe Homebrew::DevCmd::GenerateCaskCiMatrix do
 
   it_behaves_like "parseable arguments"
 
+  it "generates current and stable tap syntax jobs" do
+    ENV["GITHUB_REPOSITORY"] = "Homebrew/homebrew-cask"
+    ENV.delete("GITHUB_OUTPUT")
+    command = described_class.new(["--syntax-only"])
+    allow(command).to receive(:random_runner).and_return({ name: "macos-26" })
+    stdout = StringIO.new
+    allow(command).to receive(:puts) { |output| stdout.puts(output) }
+
+    command.run
+
+    expect(JSON.parse(stdout.string)).to eq(
+      [
+        {
+          "name"   => "tap_syntax (macos-26)",
+          "tap"    => "homebrew/cask",
+          "runner" => "macos-26",
+          "stable" => false,
+        },
+        {
+          "name"       => "tap_syntax (stable) (macos-26)",
+          "tap"        => "homebrew/cask",
+          "runner"     => "macos-26",
+          "stable"     => true,
+          "skip_audit" => true,
+        },
+      ],
+    )
+  end
+
+  it "rejects a matrix exceeding GitHub's job limit" do
+    ENV["GITHUB_REPOSITORY"] = "Homebrew/homebrew-cask"
+    ENV.delete("GITHUB_OUTPUT")
+    command = described_class.new(["--cask", "test"])
+    allow(command).to receive_messages(random_runner:   { name: "macos-26" },
+                                       generate_matrix: Array.new(
+                                         described_class::MAX_JOBS - 1, {}
+                                       ))
+
+    expect { command.run }
+      .to output("Error: Maximum job matrix size exceeded: 257/256\n").to_stderr
+      .and raise_error(SystemExit)
+  end
+
+  it "generates a cask matrix in a clean process", :cask, :integration_test, :no_api do
+    CoreCaskTap.instance.path.cd do
+      system "git", "init", "--quiet"
+      system "git", "-c", "user.name=Homebrew Tests", "-c", "user.email=tests@brew.sh",
+             "commit", "--quiet", "--allow-empty", "-m", "initial"
+      system "git", "branch", "origin"
+
+      # Run without the Sorbet runtime so this exercises the same `require` graph as
+      # a real `brew generate-cask-ci-matrix`, which loads fewer files.
+      brew_env = {
+        "CI"                        => "1",
+        "GITHUB_OUTPUT"             => nil,
+        "GITHUB_REPOSITORY"         => "Homebrew/homebrew-cask",
+        "HOMEBREW_SORBET_RECURSIVE" => nil,
+        "HOMEBREW_SORBET_RUNTIME"   => nil,
+      }
+
+      expect do
+        expect do
+          brew "generate-cask-ci-matrix", "--cask", "local-caffeine", brew_env
+        end.to be_a_success
+      end.to output(/"token": "local-caffeine"/).to_stdout
+    end
+  end
+
   describe "::filter_runners" do
     let(:arm_linux_runner) { OS::LINUX_CI_ARM_RUNNER }
     # We simulate a macOS version older than the newest, as the method will use
@@ -377,7 +445,7 @@ RSpec.describe Homebrew::DevCmd::GenerateCaskCiMatrix do
         runners.keys.find { |runner| runner.fetch(:symbol) == :linux } || runners.keys.first
       end
 
-      runners, multi_os = generate_matrix.send(:runners, cask: c)
+      runners, multi_os = generate_matrix.runners(cask: c)
 
       expect(runners.map { |runner| [(runner.fetch(:symbol) == :linux) ? :linux : :macos, runner.fetch(:arch)] })
         .to contain_exactly([:macos, :arm], [:macos, :intel], [:linux, :arm], [:linux, :intel])

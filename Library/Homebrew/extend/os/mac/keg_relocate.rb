@@ -23,15 +23,18 @@ module OS
         end
       end
 
-      sig { params(relocation: ::Keg::Relocation, skip_protodesc_cold: T::Boolean).void }
-      def relocate_dynamic_linkage(relocation, skip_protodesc_cold: false)
+      sig {
+        params(relocation: ::Keg::Relocation, with_placeholders: T::Boolean).returns(T::Array[::Pathname])
+      }
+      def relocate_dynamic_linkage(relocation, with_placeholders: false)
+        linkage_files = []
         mach_o_files.each do |file|
           file.ensure_writable do
             modified = T.let(false, T::Boolean)
             needs_codesigning = T.let(false, T::Boolean)
 
-            if file.dylib?
-              id = relocated_name_for(file.dylib_id, relocation)
+            if file.dylib? && (dylib_id = file.dylib_id)
+              id = relocated_name_for(dylib_id, relocation)
               modified = change_dylib_id(id, file) if id
               needs_codesigning ||= modified
             end
@@ -49,9 +52,11 @@ module OS
             end
 
             # codesign the file if needed
+            linkage_files << file.relative_path_from(path) if needs_codesigning
             codesign_patched_binary(file.to_s) if needs_codesigning
           end
         end
+        linkage_files
       end
 
       sig { void }
@@ -150,15 +155,16 @@ module OS
 
       sig { params(file: MachOShim).returns(String) }
       def dylib_id_for(file)
+        dylib_id = T.must(file.dylib_id)
         # Swift dylib IDs should be /usr/lib/swift
-        return file.dylib_id if file.dylib_id.start_with?("/usr/lib/swift/libswift")
+        return dylib_id if dylib_id.start_with?("/usr/lib/swift/libswift")
 
         # Preserve @rpath install names if the formula has specified preserve_rpath
-        return file.dylib_id if file.dylib_id.start_with?("@rpath") && formula_preserve_rpath?
+        return dylib_id if dylib_id.start_with?("@rpath") && formula_preserve_rpath?
 
         # The new dylib ID should have the same basename as the old dylib ID, not
         # the basename of the file itself.
-        basename = File.basename(file.dylib_id)
+        basename = File.basename(dylib_id)
         relative_dirname = file.dirname.relative_path_from(path)
         (opt_record/relative_dirname/basename).to_s
       end

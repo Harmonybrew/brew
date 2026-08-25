@@ -36,16 +36,19 @@ module Cask
     sig { returns(T.nilable(Download)) }
     attr_reader :download
 
+    sig { params(livecheck_result: T.nilable(T.any(T::Boolean, Symbol))).void }
+    attr_writer :livecheck_result
+
     sig {
       params(
-        cask: ::Cask::Cask, download: T::Boolean, quarantine: T::Boolean,
+        cask: ::Cask::Cask, download: T::Boolean,
         online: T.nilable(T::Boolean), strict: T.nilable(T::Boolean), signing: T.nilable(T::Boolean),
         new_cask: T.nilable(T::Boolean), only: T::Array[String], except: T::Array[String]
       ).void
     }
     def initialize(
       cask,
-      download: false, quarantine: false,
+      download: false,
       online: nil, strict: nil, signing: nil,
       new_cask: nil, only: [], except: []
     )
@@ -59,7 +62,7 @@ module Cask
 
       @cask = cask
       @download = T.let(nil, T.nilable(Download))
-      @download = Download.new(cask, quarantine:) if download
+      @download = Download.new(cask) if download
       @online = online
       @strict = strict
       @signing = signing
@@ -86,12 +89,12 @@ module Cask
       only_audits = @only
       except_audits = @except
 
-      private_methods.map(&:to_s).grep(/^audit_/).each do |audit_method_name|
+      public_methods.map(&:to_s).grep(/^audit_/).each do |audit_method_name|
         name = audit_method_name.delete_prefix("audit_")
         next if !only_audits.empty? && only_audits.exclude?(name)
         next if except_audits.include?(name)
 
-        send(audit_method_name)
+        public_send(audit_method_name)
       end
 
       self
@@ -148,7 +151,126 @@ module Cask
       summary.join("\n")
     end
 
-    private
+    sig {
+      params(
+        include_manual_installers: T::Boolean,
+        _block:                    T.nilable(T.proc.params(
+          arg0: T::Array[T.any(Artifact::Installer, Artifact::Pkg, Artifact::Relocated)],
+          arg1: Pathname,
+        ).void),
+      ).void
+    }
+    def extract_artifacts(include_manual_installers: false, &_block)
+      return unless online?
+      return if (download = self.download).nil?
+
+      artifacts = cask.artifacts.select do |artifact|
+        artifact.is_a?(Artifact::Pkg) ||
+          artifact.is_a?(Artifact::App) ||
+          artifact.is_a?(Artifact::Binary) ||
+          (include_manual_installers &&
+            artifact.is_a?(Artifact::Installer) &&
+            artifact.manual_install &&
+            [".app", ".pkg"].include?(artifact.path.extname.downcase))
+      end
+
+      if @artifacts_extracted && @tmpdir
+        yield artifacts, @tmpdir if block_given?
+        return
+      end
+
+      return if artifacts.empty?
+
+      @tmpdir ||= T.let(Pathname(Dir.mktmpdir("cask-audit", HOMEBREW_TEMP)), T.nilable(Pathname))
+
+      # Clean up tmp dir when @tmpdir object is destroyed
+      ObjectSpace.define_finalizer(
+        @tmpdir,
+        proc { FileUtils.remove_entry(@tmpdir) },
+      )
+
+      ohai "Downloading and extracting artifacts"
+
+      downloaded_path = download.fetch
+
+      primary_container = UnpackStrategy.detect(downloaded_path, type: @cask.container&.type, merge_xattrs: true)
+      return if primary_container.nil?
+
+      # If the container has any dependencies we need to install them or unpacking will fail.
+      if primary_container.dependencies.any?
+
+        install_options = {
+          show_header:          true,
+          installed_on_request: false,
+          verbose:              false,
+        }.compact
+
+        Homebrew::Install.perform_preinstall_checks_once
+        formula_installers = primary_container.dependencies.filter_map do |dep|
+          next unless dep.is_a?(Formula)
+          next if dep.linked?
+
+          FormulaInstaller.new(
+            dep,
+            **install_options,
+          )
+        end
+        valid_formula_installers = Homebrew::Install.fetch_formulae(formula_installers)
+
+        formula_installers.each do |fi|
+          next unless valid_formula_installers.include?(fi)
+
+          fi.install
+          fi.finish
+        end
+      end
+
+      # Extract the container to the temporary directory.
+      primary_container.extract_nestedly(to: @tmpdir, basename: downloaded_path.basename, verbose: false)
+
+      if (nested_container = @cask.container&.nested)
+        FileUtils.chmod_R "+rw", @tmpdir/nested_container, force: true, verbose: false
+        UnpackStrategy.detect(@tmpdir/nested_container, merge_xattrs: true)
+                      .extract_nestedly(to: @tmpdir, verbose: false)
+      end
+
+      # Propagate quarantine attributes from the downloaded file to extracted contents.
+      # This is necessary because some extraction tools (like 7zr) don't preserve xattrs.
+      if Quarantine.available? && Quarantine.detect(downloaded_path)
+        Quarantine.propagate(from: downloaded_path, to: @tmpdir)
+      end
+
+      # Process rename operations after extraction
+      # Create a temporary installer to process renames in the audit directory
+      temp_installer = Installer.new(@cask)
+      temp_installer.process_rename_operations(target_dir: @tmpdir)
+
+      # Set the flag to indicate that extraction has occurred.
+      @artifacts_extracted = T.let(true, T.nilable(TrueClass))
+
+      # Yield the artifacts and temp directory to the block if provided.
+      yield artifacts, @tmpdir if block_given?
+    end
+
+    sig { params(min_os: T.nilable(T.any(String, MacOSVersion))).returns(T.nilable(MacOSVersion)) }
+    def normalize_min_os(min_os)
+      return if min_os.nil?
+      return if min_os.is_a?(String) && min_os.blank?
+
+      min_os = if min_os.is_a?(MacOSVersion)
+        min_os.strip_patch
+      else
+        MacOSVersion.new(min_os).strip_patch
+      end
+
+      # Big Sur is sometimes identified as 10.16, so we override it to the
+      # expected macOS version (11).
+      min_os = MacOSVersion.new("11") if min_os == "10.16"
+
+      min_os
+    rescue MacOSVersion::Error
+      nil
+    end
 
     sig { void }
     def audit_untrusted_pkg
@@ -162,7 +284,7 @@ module Cask
 
       return if cask.artifacts.none? { |k| k.is_a?(Artifact::Pkg) && k.stanza_options.key?(:allow_untrusted) }
 
-      add_error "allow_untrusted is not permitted in official Homebrew Cask taps"
+      add_error "allow_untrusted is not permitted in the official homebrew/cask tap"
     end
 
     sig { void }
@@ -219,13 +341,22 @@ module Cask
     def audit_required_stanzas
       odebug "Auditing required stanzas"
       [:version, :sha256, :url, :homepage].each do |sym|
-        add_error "a #{sym} stanza is required" unless cask.send(sym)
+        add_error "a #{sym} stanza is required" unless cask.public_send(sym)
       end
       add_error "at least one name stanza is required" if cask.name.empty?
-      # TODO: specific DSL knowledge should not be spread around in various files like this
-      rejected_artifacts = [:uninstall, :zap]
-      installable_artifacts = cask.artifacts.reject { |k| rejected_artifacts.include?(k) }
-      add_error "at least one activatable artifact stanza is required" if installable_artifacts.empty?
+
+      installable_artifact = if cask.on_system_blocks_exist?
+        begin
+          OnSystem::VALID_OS_ARCH_TAGS.any? do |tag|
+            cask.refresh_for_tag(tag) { cask.installable_artifact? }
+          end
+        ensure
+          cask.refresh
+        end
+      else
+        cask.installable_artifact?
+      end
+      add_error "at least one installable artifact stanza is required" unless installable_artifact
     end
 
     sig { void }
@@ -287,7 +418,7 @@ module Cask
 
       odebug "Auditing sha256 string is a legal SHA-256 digest"
       return unless cask.sha256.is_a?(Checksum)
-      return if cask.sha256.length == 64 && cask.sha256[/^[0-9a-f]+$/i]
+      return if cask.sha256.to_s.match?(/\A[0-9a-f]{64}\z/i)
 
       add_error "sha256 string must be of 64 hexadecimal characters"
     end
@@ -367,43 +498,13 @@ module Cask
       add_error "OSDN download urls are disabled.", location: url.location, strict_only: true
     end
 
-    VERIFIED_URL_REFERENCE_URL = "https://docs.brew.sh/Cask-Cookbook#when-url-and-homepage-domains-differ-add-verified"
-    private_constant :VERIFIED_URL_REFERENCE_URL
-
     sig { void }
     def audit_unnecessary_verified
+      return unless new_cask?
       return unless cask.url
       return unless verified_present?
-      return unless url_match_homepage?
-      return unless verified_matches_url?
 
-      add_error "The URL's domain #{Formatter.url(domain)} matches the homepage domain " \
-                "#{Formatter.url(homepage)}, the 'verified' parameter of the 'url' stanza is unnecessary. " \
-                "See #{Formatter.url(VERIFIED_URL_REFERENCE_URL)}"
-    end
-
-    sig { void }
-    def audit_missing_verified
-      return unless cask.url
-      return if file_url?
-      return if url_match_homepage?
-      return if verified_present?
-
-      add_error "The URL's domain #{Formatter.url(domain)} does not match the homepage domain " \
-                "#{Formatter.url(homepage)}, a 'verified' parameter has to be added to the 'url' stanza. " \
-                "See #{Formatter.url(VERIFIED_URL_REFERENCE_URL)}"
-    end
-
-    sig { void }
-    def audit_no_match
-      return if (url = cask.url).nil?
-      return unless verified_present?
-      return if verified_matches_url?
-
-      add_error "Verified URL #{Formatter.url(url_from_verified)} does not match URL " \
-                "#{Formatter.url(strip_url_scheme(url.to_s))}. " \
-                "See #{Formatter.url(VERIFIED_URL_REFERENCE_URL)}",
-                location: url.location
+      add_error "the `verified` parameter has been deprecated; use the `url` stanza without it"
     end
 
     sig { void }
@@ -601,103 +702,53 @@ module Cask
       end
     end
 
-    sig {
-      params(
-        include_manual_installers: T::Boolean,
-        _block:                    T.nilable(T.proc.params(
-          arg0: T::Array[T.any(Artifact::Installer, Artifact::Pkg, Artifact::Relocated)],
-          arg1: Pathname,
-        ).void),
-      ).void
-    }
-    def extract_artifacts(include_manual_installers: false, &_block)
+    sig { void }
+    def audit_artifact_case
+      return if (url = cask.url).nil?
       return unless online?
-      return if (download = self.download).nil?
 
-      artifacts = cask.artifacts.select do |artifact|
-        artifact.is_a?(Artifact::Pkg) ||
-          artifact.is_a?(Artifact::App) ||
-          artifact.is_a?(Artifact::Binary) ||
-          (include_manual_installers &&
-            artifact.is_a?(Artifact::Installer) &&
-            artifact.manual_install &&
-            [".app", ".pkg"].include?(artifact.path.extname.downcase))
-      end
+      odebug "Auditing artifact case"
 
-      if @artifacts_extracted && @tmpdir
-        yield artifacts, @tmpdir if block_given?
-        return
-      end
+      extract_artifacts(include_manual_installers: true) do |artifacts, tmpdir|
+        artifacts.each do |artifact|
+          source = case artifact
+          when Artifact::Pkg, Artifact::Installer
+            artifact.path
+          else
+            artifact.source
+          end
 
-      return if artifacts.empty?
+          source = if source.to_s.start_with?("#{cask.appdir}/")
+            Pathname(source.to_s.delete_prefix("#{cask.appdir}/"))
+          elsif source.absolute?
+            source.relative_path_from(cask.staged_path)
+          else
+            source
+          end
 
-      @tmpdir ||= T.let(Pathname(Dir.mktmpdir("cask-audit", HOMEBREW_TEMP)), T.nilable(Pathname))
+          components = source.each_filename.to_a
+          current = tmpdir
+          on_disk = []
+          components.each do |component|
+            break unless current.directory?
 
-      # Clean up tmp dir when @tmpdir object is destroyed
-      ObjectSpace.define_finalizer(
-        @tmpdir,
-        proc { FileUtils.remove_entry(@tmpdir) },
-      )
+            children = current.children.map { |child| child.basename.to_s }
+            match = children.find { |name| name == component } ||
+                    children.find { |name| name.casecmp?(component) }
+            break if match.nil?
 
-      ohai "Downloading and extracting artifacts"
+            on_disk << match
+            current /= match
+          end
 
-      downloaded_path = download.fetch
+          next if on_disk.length != components.length
+          next if on_disk == components
 
-      primary_container = UnpackStrategy.detect(downloaded_path, type: @cask.container&.type, merge_xattrs: true)
-      return if primary_container.nil?
-
-      # If the container has any dependencies we need to install them or unpacking will fail.
-      if primary_container.dependencies.any?
-
-        install_options = {
-          show_header:          true,
-          installed_on_request: false,
-          verbose:              false,
-        }.compact
-
-        Homebrew::Install.perform_preinstall_checks_once
-        formula_installers = primary_container.dependencies.filter_map do |dep|
-          next unless dep.is_a?(Formula)
-          next if dep.linked?
-
-          FormulaInstaller.new(
-            dep,
-            **install_options,
-          )
-        end
-        valid_formula_installers = Homebrew::Install.fetch_formulae(formula_installers)
-
-        formula_installers.each do |fi|
-          next unless valid_formula_installers.include?(fi)
-
-          fi.install
-          fi.finish
+          add_error "Artifact #{source} does not match the case of the extracted " \
+                    "#{File.join(on_disk)}; this fails on case-sensitive filesystems.",
+                    location: url.location
         end
       end
-
-      # Extract the container to the temporary directory.
-      primary_container.extract_nestedly(to: @tmpdir, basename: downloaded_path.basename, verbose: false)
-
-      if (nested_container = @cask.container&.nested)
-        FileUtils.chmod_R "+rw", @tmpdir/nested_container, force: true, verbose: false
-        UnpackStrategy.detect(@tmpdir/nested_container, merge_xattrs: true)
-                      .extract_nestedly(to: @tmpdir, verbose: false)
-      end
-
-      # Propagate quarantine attributes from the downloaded file to extracted contents.
-      # This is necessary because some extraction tools (like 7zr) don't preserve xattrs.
-      Quarantine.propagate(from: downloaded_path, to: @tmpdir) if Quarantine.detect(downloaded_path)
-
-      # Process rename operations after extraction
-      # Create a temporary installer to process renames in the audit directory
-      temp_installer = Installer.new(@cask)
-      temp_installer.process_rename_operations(target_dir: @tmpdir)
-
-      # Set the flag to indicate that extraction has occurred.
-      @artifacts_extracted = T.let(true, T.nilable(TrueClass))
-
-      # Yield the artifacts and temp directory to the block if provided.
-      yield artifacts, @tmpdir if block_given?
     end
 
     sig { void }
@@ -714,7 +765,8 @@ module Cask
       extract_artifacts do |artifacts, tmpdir|
         is_container = artifacts.any? { |a| a.is_a?(Artifact::App) || a.is_a?(Artifact::Pkg) }
 
-        mentions_rosetta = cask.caveats.include?("requires Rosetta 2")
+        mentions_rosetta = cask.caveats_object.invoked?(:requires_rosetta) ||
+                           cask.caveats.include?("requires Rosetta 2")
         requires_intel = cask.depends_on.arch&.any? { |arch| arch[:type] == :intel }
 
         artifacts_to_test = artifacts.filter do |artifact|
@@ -846,11 +898,11 @@ module Cask
       cask_min_os = [on_system_block_min_os, depends_on_min_os].compact.max
       debug_messages = []
       debug_messages << "from on_system block: #{on_system_block_min_os.to_sym}" if on_system_block_min_os
-      if depends_on_min_os > HOMEBREW_MACOS_OLDEST_ALLOWED
+      if depends_on_min_os && depends_on_min_os > HOMEBREW_MACOS_OLDEST_ALLOWED
         debug_messages << "from depends_on stanza: #{depends_on_min_os.to_sym}"
       end
-      odebug "Declared minimum macOS: #{cask_min_os.to_sym} (#{debug_messages.join(" | ").presence || "default"})"
-      return if cask_min_os.to_sym == app_min_os.to_sym
+      odebug "Declared minimum macOS: #{cask_min_os&.to_sym} (#{debug_messages.join(" | ").presence || "default"})"
+      return if cask_min_os&.to_sym == app_min_os.to_sym
       # ignore declared minimum OS < 11.x when auditing as ARM a cask with arch-specific artifacts
       return if OnSystem.arch_condition_met?(:arm) &&
                 cask.on_system_blocks_exist? &&
@@ -858,7 +910,7 @@ module Cask
                 app_min_os < MacOSVersion.new("11") &&
                 app_min_os < cask_min_os
 
-      min_os_definition = if cask_min_os > HOMEBREW_MACOS_OLDEST_ALLOWED
+      min_os_definition = if cask_min_os && cask_min_os > HOMEBREW_MACOS_OLDEST_ALLOWED
         definition = if T.must(on_system_block_min_os.to_s <=> depends_on_min_os.to_s).positive?
           "an on_system block"
         else
@@ -871,160 +923,6 @@ module Cask
       source = T.must(bundle_min_os.to_s <=> sparkle_min_os.to_s).positive? ? "Artifact" : "Upstream"
       add_error "#{source} defined #{app_min_os.to_sym.inspect} as the minimum macOS version " \
                 "but the cask declared #{min_os_definition}"
-    end
-
-    sig { returns(T.nilable(MacOSVersion)) }
-    def cask_sparkle_min_os
-      return unless online?
-      return unless cask.livecheck_defined?
-      return if cask.livecheck.strategy != :sparkle
-
-      # `Sparkle` strategy blocks that use the `items` argument (instead of
-      # `item`) contain arbitrary logic that ignores/overrides the strategy's
-      # sorting, so we can't identify which item would be first/newest here.
-      return if cask.livecheck.strategy_block.present? &&
-                cask.livecheck.strategy_block.parameters[0] == [:opt, :items]
-
-      content = Homebrew::Livecheck::Strategy.page_content(cask.livecheck.url)[:content]
-      return if content.blank?
-
-      begin
-        items = Homebrew::Livecheck::Strategy::Sparkle.sort_items(
-          Homebrew::Livecheck::Strategy::Sparkle.filter_items(
-            Homebrew::Livecheck::Strategy::Sparkle.items_from_content(content),
-          ),
-        )
-      rescue
-        return
-      end
-      return if items.blank?
-
-      normalize_min_os(items[0]&.minimum_system_version)
-    end
-
-    sig { returns(T.nilable(MacOSVersion)) }
-    def cask_bundle_min_os
-      return unless online?
-
-      min_os = T.let(nil, T.untyped)
-      @staged_path ||= T.let(cask.staged_path, T.nilable(Pathname))
-
-      extract_artifacts do |artifacts, tmpdir|
-        artifacts.each do |artifact|
-          next if artifact.is_a?(Artifact::Installer)
-
-          artifact_path = artifact.is_a?(Artifact::Pkg) ? artifact.path : artifact.source
-          path = tmpdir/artifact_path.relative_path_from(cask.staged_path)
-
-          # Handle .pkg artifacts by expanding and checking Distribution file
-          if artifact.is_a?(Artifact::Pkg)
-            pkg_expanded_dir = tmpdir/"pkg-expanded"
-            begin
-              system_command!("pkgutil", args: ["--expand", path.to_s, pkg_expanded_dir.to_s])
-
-              distribution_file = pkg_expanded_dir/"Distribution"
-              if File.exist?(distribution_file)
-                distribution_content = File.read(distribution_file)
-                if (match = distribution_content.match(/<os-version\s+min="(?<version>[^"]+)"/))
-                  min_os = match[:version]
-                  break if min_os
-                end
-              end
-            rescue
-              break
-            end
-          end
-
-          info_plist_paths = Dir.glob("#{path}/**/Contents/Info.plist")
-
-          # Ensure the main `Info.plist` file is checked first, as this can
-          # sometimes use the min_os version from a framework instead
-          if info_plist_paths.delete("#{path}/Contents/Info.plist")
-            info_plist_paths.insert(0, "#{path}/Contents/Info.plist")
-          end
-
-          info_plist_paths.each do |plist_path|
-            next unless File.exist?(plist_path)
-
-            plist = system_command!("plutil", args: ["-convert", "xml1", "-o", "-", plist_path]).plist
-            min_os = plist["LSMinimumSystemVersion"].presence
-            break if min_os
-
-            # Get the app bundle path from the plist path
-            app_bundle_path = Pathname(plist_path).dirname.dirname
-            next unless (main_binary = get_plist_main_binary(app_bundle_path))
-            next if !File.exist?(main_binary) || File.open(main_binary, "rb") { |f| f.read(2) == "#!" }
-
-            macho = MachO.open(main_binary)
-            min_os = case macho
-            when MachO::MachOFile
-              [
-                macho[:LC_VERSION_MIN_MACOSX].first&.version_string,
-                macho[:LC_BUILD_VERSION].first&.minos_string,
-              ]
-            when MachO::FatFile
-              # Collect requirements by architecture
-              arch_min_os = { arm: [], intel: [] }
-              macho.machos.each do |slice|
-                macos_reqs = [
-                  slice[:LC_VERSION_MIN_MACOSX].first&.version_string,
-                  slice[:LC_BUILD_VERSION].first&.minos_string,
-                ]
-
-                case slice.cputype
-                when *Hardware::CPU::ARM_ARCHS
-                  arch_min_os[:arm].concat(macos_reqs)
-                when *Hardware::CPU::INTEL_ARCHS
-                  arch_min_os[:intel].concat(macos_reqs)
-                end
-              end
-
-              # Only use the requirements for the current architecture
-              arch_min_os.fetch(Homebrew::SimulateSystem.current_arch, [])
-            end.compact.max
-            break if min_os
-          end
-          break if min_os
-        end
-      end
-
-      normalize_min_os(min_os)
-    end
-
-    sig { params(min_os: T.nilable(T.any(String, MacOSVersion))).returns(T.nilable(MacOSVersion)) }
-    def normalize_min_os(min_os)
-      return if min_os.nil?
-      return if min_os.is_a?(String) && min_os.blank?
-
-      min_os = if min_os.is_a?(MacOSVersion)
-        min_os.strip_patch
-      else
-        MacOSVersion.new(min_os).strip_patch
-      end
-
-      # Big Sur is sometimes identified as 10.16, so we override it to the
-      # expected macOS version (11).
-      min_os = MacOSVersion.new("11") if min_os == "10.16"
-
-      min_os
-    rescue MacOSVersion::Error
-      nil
-    end
-
-    sig { params(path: Pathname).returns(T.nilable(String)) }
-    def get_plist_main_binary(path)
-      return unless online?
-
-      plist_path = "#{path}/Contents/Info.plist"
-      return unless File.exist?(plist_path)
-
-      plist = system_command!("plutil", args: ["-convert", "xml1", "-o", "-", plist_path]).plist
-      binary = plist["CFBundleExecutable"].presence
-      return unless binary
-
-      binary_path = "#{path}/Contents/MacOS/#{binary}"
-
-      binary_path if File.exist?(binary_path) && File.executable?(binary_path)
     end
 
     sig { void }
@@ -1212,6 +1110,7 @@ module Cask
     def audit_homepage_https_availability
       return unless online?
       return unless (homepage = cask.homepage)
+      return if SharedAudits.homepage_browsed_recently?(cask.homepage_browsed)
 
       user_agents = if cask.tap&.audit_exception(:simple_user_agent_for_homepage, cask.token)
         ["curl"]
@@ -1283,6 +1182,143 @@ module Cask
       add_error error if error
     end
 
+    private
+
+    sig { returns(T.nilable(MacOSVersion)) }
+    def cask_sparkle_min_os
+      return unless online?
+      return unless cask.livecheck_defined?
+      return if cask.livecheck.strategy != :sparkle
+
+      # `Sparkle` strategy blocks that use the `items` argument (instead of
+      # `item`) contain arbitrary logic that ignores/overrides the strategy's
+      # sorting, so we can't identify which item would be first/newest here.
+      return if cask.livecheck.strategy_block.present? &&
+                cask.livecheck.strategy_block.parameters[0] == [:opt, :items]
+
+      content = Homebrew::Livecheck::Strategy.page_content(cask.livecheck.url)[:content]
+      return if content.blank?
+
+      begin
+        items = Homebrew::Livecheck::Strategy::Sparkle.sort_items(
+          Homebrew::Livecheck::Strategy::Sparkle.filter_items(
+            Homebrew::Livecheck::Strategy::Sparkle.items_from_content(content),
+          ),
+        )
+      rescue
+        return
+      end
+      return if items.blank?
+
+      normalize_min_os(items[0]&.minimum_system_version)
+    end
+
+    sig { returns(T.nilable(MacOSVersion)) }
+    def cask_bundle_min_os
+      return unless online?
+
+      min_os = T.let(nil, T.untyped)
+      @staged_path ||= T.let(cask.staged_path, T.nilable(Pathname))
+
+      extract_artifacts do |artifacts, tmpdir|
+        artifacts.each do |artifact|
+          next if artifact.is_a?(Artifact::Installer)
+
+          artifact_path = artifact.is_a?(Artifact::Pkg) ? artifact.path : artifact.source
+          path = tmpdir/artifact_path.relative_path_from(cask.staged_path)
+
+          # Handle .pkg artifacts by expanding and checking Distribution file
+          if artifact.is_a?(Artifact::Pkg)
+            pkg_expanded_dir = tmpdir/"pkg-expanded"
+            begin
+              system_command!("pkgutil", args: ["--expand", path.to_s, pkg_expanded_dir.to_s])
+
+              distribution_file = pkg_expanded_dir/"Distribution"
+              if File.exist?(distribution_file)
+                distribution_content = File.read(distribution_file)
+                if (match = distribution_content.match(/<os-version\s+min="(?<version>[^"]+)"/))
+                  min_os = match[:version]
+                  break if min_os
+                end
+              end
+            rescue
+              break
+            end
+          end
+
+          info_plist_paths = Dir.glob("#{path}/**/Contents/Info.plist")
+
+          # Ensure the main `Info.plist` file is checked first, as this can
+          # sometimes use the min_os version from a framework instead
+          if info_plist_paths.delete("#{path}/Contents/Info.plist")
+            info_plist_paths.insert(0, "#{path}/Contents/Info.plist")
+          end
+
+          info_plist_paths.each do |plist_path|
+            next unless File.exist?(plist_path)
+
+            plist = system_command!("plutil", args: ["-convert", "xml1", "-o", "-", plist_path]).plist
+            min_os = plist["LSMinimumSystemVersion"].presence
+            break if min_os
+
+            # Get the app bundle path from the plist path
+            app_bundle_path = Pathname(plist_path).dirname.dirname
+            next unless (main_binary = get_plist_main_binary(app_bundle_path))
+            next if !File.exist?(main_binary) || File.open(main_binary, "rb") { |f| f.read(2) == "#!" }
+
+            require "macho"
+            macho = MachO.open(main_binary)
+            min_os = case macho
+            when MachO::MachOFile
+              [
+                macho[:LC_VERSION_MIN_MACOSX].first&.version_string,
+                macho[:LC_BUILD_VERSION].first&.minos_string,
+              ]
+            when MachO::FatFile
+              # Collect requirements by architecture
+              arch_min_os = { arm: [], intel: [] }
+              macho.machos.each do |slice|
+                macos_reqs = [
+                  slice[:LC_VERSION_MIN_MACOSX].first&.version_string,
+                  slice[:LC_BUILD_VERSION].first&.minos_string,
+                ]
+
+                case slice.cputype
+                when *Hardware::CPU::ARM_ARCHS
+                  arch_min_os[:arm].concat(macos_reqs)
+                when *Hardware::CPU::INTEL_ARCHS
+                  arch_min_os[:intel].concat(macos_reqs)
+                end
+              end
+
+              # Only use the requirements for the current architecture
+              arch_min_os.fetch(Homebrew::SimulateSystem.current_arch, [])
+            end.compact.max
+            break if min_os
+          end
+          break if min_os
+        end
+      end
+
+      normalize_min_os(min_os)
+    end
+
+    sig { params(path: Pathname).returns(T.nilable(String)) }
+    def get_plist_main_binary(path)
+      return unless online?
+
+      plist_path = "#{path}/Contents/Info.plist"
+      return unless File.exist?(plist_path)
+
+      plist = system_command!("plutil", args: ["-convert", "xml1", "-o", "-", plist_path]).plist
+      binary = plist["CFBundleExecutable"].presence
+      return unless binary
+
+      binary_path = "#{path}/Contents/MacOS/#{binary}"
+
+      binary_path if File.exist?(binary_path) && File.executable?(binary_path)
+    end
+
     sig {
       params(
         url_to_check: T.any(String, URL),
@@ -1347,69 +1383,13 @@ module Cask
     end
 
     sig { returns(T.nilable(String)) }
-    def homepage
-      URI(cask.homepage.to_s).host
-    end
-
-    sig { returns(T.nilable(String)) }
     def domain
       URI(cask.url.to_s).host
     end
 
     sig { returns(T::Boolean) }
-    def url_match_homepage?
-      host = cask.url.to_s
-      host_uri = URI(host)
-      host = if host.match?(/:\d/) && host_uri.port != 80
-        "#{host_uri.host}:#{host_uri.port}"
-      else
-        host_uri.host
-      end
-
-      home = homepage
-      return false if home.blank?
-
-      home.downcase!
-      if (split_host = T.must(host).split(".")).length >= 3
-        host = T.must(split_host[-2..]).join(".")
-      end
-      if (split_home = home.split(".")).length >= 3
-        home = T.must(split_home[-2..]).join(".")
-      end
-      host == home
-    end
-
-    sig { params(url: String).returns(String) }
-    def strip_url_scheme(url)
-      url.sub(%r{^[^:/]+://(www\.)?}, "")
-    end
-
-    sig { returns(T.nilable(String)) }
-    def url_from_verified
-      return unless (verified_url = T.must(cask.url).verified)
-
-      strip_url_scheme(verified_url)
-    end
-
-    sig { returns(T::Boolean) }
-    def verified_matches_url?
-      url_domain, url_path = strip_url_scheme(cask.url.to_s).split("/", 2)
-      verified_domain, verified_path = url_from_verified&.split("/", 2)
-
-      domains_match = (url_domain == verified_domain) ||
-                      (verified_domain && url_domain&.end_with?(".#{verified_domain}"))
-      paths_match = !verified_path || url_path&.start_with?(verified_path)
-      (domains_match && paths_match) || false
-    end
-
-    sig { returns(T::Boolean) }
     def verified_present?
       cask.url&.verified.present?
-    end
-
-    sig { returns(T::Boolean) }
-    def file_url?
-      URI(cask.url.to_s).scheme == "file"
     end
 
     sig { returns(Tap) }

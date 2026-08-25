@@ -246,6 +246,12 @@ module Homebrew
               # don't unnecessarily require a full Homebrew/core clone.
               fa = if f.core_formula?
                 Homebrew.with_no_api_env(&audit_proc)
+              elsif Homebrew::EnvConfig.automatically_set_no_install_from_api?
+                with_env(
+                  HOMEBREW_NO_INSTALL_FROM_API:                   nil,
+                  HOMEBREW_AUTOMATICALLY_SET_NO_INSTALL_FROM_API: nil,
+                  &audit_proc
+                )
               else
                 audit_proc.call
               end
@@ -263,7 +269,9 @@ module Homebrew
           path = cask.sourcefile_path
 
           errors = os_arch_combinations.flat_map do |os, arch|
-            next [] if os == :linux
+            # Linux-only casks have no stanza values for macOS, so audit them
+            # under Linux instead.
+            os = :linux if os != :linux && !cask.supports_macos?
 
             SimulateSystem.with(os:, arch:) do
               odebug "Auditing Cask #{cask} on os #{os} and arch #{arch}"
@@ -280,7 +288,6 @@ module Homebrew
                 # because boolean switches are already `nil` if not passed
                 audit_signing:  args.signing?,
                 audit_new_cask: args.new? || nil,
-                quarantine:     true,
                 any_named_args: !no_named_args,
                 only:           args.only || [],
                 except:         args.except || [],

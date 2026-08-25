@@ -1,9 +1,42 @@
 # typed: true
 # frozen_string_literal: true
 
+require "timeout"
 require "utils"
 
 RSpec.describe Utils do
+  describe ".parallel_map" do
+    it "runs all blocks concurrently" do
+      # A barrier no block passes until every block has started: this
+      # deadlocks (and times out) if the blocks run serially.
+      mutex = Mutex.new
+      condvar = ConditionVariable.new
+      started = 0
+      results = Timeout.timeout(5) do
+        described_class.parallel_map([1, 2, 3]) do |i|
+          mutex.synchronize do
+            started += 1
+            condvar.broadcast
+            condvar.wait(mutex) while started < 3
+          end
+          i * 10
+        end
+      end
+      expect(results).to eq [10, 20, 30]
+    end
+
+    it "returns results in input order, not completion order" do
+      expect(described_class.parallel_map([3, 1, 2]) do |i|
+        sleep(0.05 - (i * 0.01))
+        i * 10
+      end).to eq [30, 10, 20]
+    end
+
+    it "re-raises an exception from a block" do
+      expect { described_class.parallel_map([1]) { raise "boom" } }.to raise_error("boom")
+    end
+  end
+
   describe ".deconstantize" do
     it "removes the rightmost segment from the constant expression in the string" do
       expect(described_class.deconstantize("Net::HTTP")).to eq("Net")
@@ -124,6 +157,23 @@ RSpec.describe Utils do
     end
   end
 
+  describe ".exponential_backoff_sleep" do
+    it "sleeps for 2**try seconds" do
+      expect(described_class).to receive(:sleep).with(8)
+      described_class.exponential_backoff_sleep(3)
+    end
+
+    it "sleeps for base**try seconds when a base is given" do
+      expect(described_class).to receive(:sleep).with(27)
+      described_class.exponential_backoff_sleep(3, base: 3)
+    end
+
+    it "yields the wait time before sleeping" do
+      allow(described_class).to receive(:sleep)
+      expect { |block| described_class.exponential_backoff_sleep(2, &block) }.to yield_with_args(4)
+    end
+  end
+
   describe ".underscore" do
     # commented out entries require acronyms inflections
     let(:words) do
@@ -235,6 +285,12 @@ RSpec.describe Utils do
       }
 
       expect(described_class.deep_compact_blank(input)).to eq(expected_output)
+    end
+
+    it "preserves false when compact_false is disabled" do
+      input = { a: false, b: [false], c: { d: false } }
+
+      expect(described_class.deep_compact_blank(input, compact_false: false)).to eq(input)
     end
   end
 end

@@ -113,7 +113,7 @@ __brew_complete_commands() {
   fi
   if [[ -n ${HOMEBREW_DEVELOPER:-} ]]
   then
-    maintainer_cmds="analytics determine-test-runners dispatch-build-bottle formula-analytics generate-analytics-api generate-cask-api generate-cask-ci-matrix generate-formula-api generate-internal-api pr-automerge pr-publish pr-pull pr-upload release update-license-data update-maintainers update-portable-ruby update-report update-sponsors vendor-install"
+    maintainer_cmds="advisory-match analytics determine-test-runners dispatch-build-bottle formula-analytics generate-advisories-api generate-analytics-api generate-cask-api generate-cask-ci-matrix generate-formula-api generate-internal-api generate-vulns-advisories pr-automerge pr-publish pr-pull pr-upload release update-license-data update-maintainers update-portable-ruby update-report update-sponsors vendor-install"
   fi
   user_aliases="$(__brew_list_aliases)"
   while read -r line
@@ -334,6 +334,30 @@ _brew___version() {
   esac
 }
 
+_brew_advisory_match() {
+  local cur="${COMP_WORDS[COMP_CWORD]}"
+  case "${cur}" in
+    -*)
+      __brewcomp "
+      --all
+      --debug
+      --help
+      --index
+      --json
+      --new-history
+      --no-history
+      --output
+      --quiet
+      --repology
+      --verbose
+      "
+      return
+      ;;
+    *) ;;
+  esac
+  __brew_complete_formulae
+}
+
 _brew_alias() {
   local cur="${COMP_WORDS[COMP_CWORD]}"
   case "${cur}" in
@@ -495,6 +519,25 @@ _brew_autoremove() {
       ;;
     *) ;;
   esac
+}
+
+_brew_benchmark() {
+  local cur="${COMP_WORDS[COMP_CWORD]}"
+  case "${cur}" in
+    -*)
+      __brewcomp "
+      --debug
+      --exec
+      --help
+      --quiet
+      --runs
+      --verbose
+      "
+      return
+      ;;
+    *) ;;
+  esac
+  __brew_complete_formulae
 }
 
 _brew_bottle() {
@@ -1201,6 +1244,7 @@ _brew_contributions() {
       --debug
       --from
       --help
+      --maintainer-report-csv
       --organisation
       --quarter
       --quiet
@@ -1278,6 +1322,7 @@ _brew_deps() {
       --HEAD
       --annotate
       --arch
+      --brewfile
       --cask
       --debug
       --direct
@@ -1604,6 +1649,7 @@ _brew_formula_analytics() {
       --debug
       --help
       --homebrew-devcmdrun-developer
+      --homebrew-env-config
       --homebrew-os-arch-ci
       --homebrew-prefixes
       --homebrew-versions
@@ -1622,6 +1668,22 @@ _brew_formula_analytics() {
 }
 
 _brew_formulae() {
+  local cur="${COMP_WORDS[COMP_CWORD]}"
+  case "${cur}" in
+    -*)
+      __brewcomp "
+      --debug
+      --help
+      --quiet
+      --verbose
+      "
+      return
+      ;;
+    *) ;;
+  esac
+}
+
+_brew_generate_advisories_api() {
   local cur="${COMP_WORDS[COMP_CWORD]}"
   case "${cur}" in
     -*)
@@ -1734,6 +1796,23 @@ _brew_generate_man_completions() {
       --debug
       --help
       --no-exit-code
+      --quiet
+      --verbose
+      "
+      return
+      ;;
+    *) ;;
+  esac
+}
+
+_brew_generate_vulns_advisories() {
+  local cur="${COMP_WORDS[COMP_CWORD]}"
+  case "${cur}" in
+    -*)
+      __brewcomp "
+      --debug
+      --dry-run
+      --help
       --quiet
       --verbose
       "
@@ -1918,7 +1997,6 @@ _brew_irb() {
       --debug
       --examples
       --help
-      --pry
       --quiet
       --verbose
       "
@@ -2359,6 +2437,7 @@ _brew_prof() {
       --help
       --quiet
       --stackprof
+      --timings
       --verbose
       --vernier
       "
@@ -2768,22 +2847,6 @@ _brew_setup_ruby() {
   __brew_complete_commands
 }
 
-_brew_setup_sandbox() {
-  local cur="${COMP_WORDS[COMP_CWORD]}"
-  case "${cur}" in
-    -*)
-      __brewcomp "
-      --debug
-      --help
-      --quiet
-      --verbose
-      "
-      return
-      ;;
-    *) ;;
-  esac
-}
-
 _brew_sh() {
   local cur="${COMP_WORDS[COMP_CWORD]}"
   case "${cur}" in
@@ -3004,7 +3067,6 @@ _brew_test_bot() {
       --skip-new
       --skip-new-strict
       --skip-online-checks
-      --skip-recursive-dependents
       --skip-relocation
       --skip-revision-audit
       --skip-setup
@@ -3368,6 +3430,7 @@ _brew_update_python_resources() {
       --extra-packages
       --help
       --ignore-errors
+      --ignore-main-package-cooldown
       --ignore-non-pypi-packages
       --install-dependencies
       --package-name
@@ -3611,6 +3674,33 @@ _brew_version_install() {
   __brew_complete_formulae
 }
 
+_brew_vulns() {
+  local cur="${COMP_WORDS[COMP_CWORD]}"
+  case "${cur}" in
+    -*)
+      __brewcomp "
+      --brewfile
+      --debug
+      --deps
+      --fix-available
+      --fix-type
+      --help
+      --json
+      --list-skipped
+      --max-summary
+      --no-fix-available
+      --no-ignore-patches
+      --quiet
+      --severity
+      --verbose
+      "
+      return
+      ;;
+    *) ;;
+  esac
+  __brew_complete_formulae
+}
+
 _brew_which_formula() {
   local cur="${COMP_WORDS[COMP_CWORD]}"
   case "${cur}" in
@@ -3690,11 +3780,13 @@ _brew() {
     --repository) _brew___repository ;;
     --taps) _brew___taps ;;
     --version) _brew___version ;;
+    advisory-match) _brew_advisory_match ;;
     alias) _brew_alias ;;
     analytics) _brew_analytics ;;
     as-console-user) _brew_as_console_user ;;
     audit) _brew_audit ;;
     autoremove) _brew_autoremove ;;
+    benchmark) _brew_benchmark ;;
     bottle) _brew_bottle ;;
     bump) _brew_bump ;;
     bump-cask-pr) _brew_bump_cask_pr ;;
@@ -3728,12 +3820,14 @@ _brew() {
     formula) _brew_formula ;;
     formula-analytics) _brew_formula_analytics ;;
     formulae) _brew_formulae ;;
+    generate-advisories-api) _brew_generate_advisories_api ;;
     generate-analytics-api) _brew_generate_analytics_api ;;
     generate-cask-api) _brew_generate_cask_api ;;
     generate-cask-ci-matrix) _brew_generate_cask_ci_matrix ;;
     generate-formula-api) _brew_generate_formula_api ;;
     generate-internal-api) _brew_generate_internal_api ;;
     generate-man-completions) _brew_generate_man_completions ;;
+    generate-vulns-advisories) _brew_generate_vulns_advisories ;;
     generate-zap) _brew_generate_zap ;;
     gist-logs) _brew_gist_logs ;;
     home) _brew_home ;;
@@ -3773,7 +3867,6 @@ _brew() {
     search) _brew_search ;;
     services) _brew_services ;;
     setup-ruby) _brew_setup_ruby ;;
-    setup-sandbox) _brew_setup_sandbox ;;
     sh) _brew_sh ;;
     shellenv) _brew_shellenv ;;
     source) _brew_source ;;
@@ -3812,6 +3905,7 @@ _brew() {
     vendor-install) _brew_vendor_install ;;
     verify) _brew_verify ;;
     version-install) _brew_version_install ;;
+    vulns) _brew_vulns ;;
     which-formula) _brew_which_formula ;;
     which-update) _brew_which_update ;;
     *) ;;

@@ -7,6 +7,49 @@ require "dev-cmd/tests"
 RSpec.describe Homebrew::DevCmd::Tests do
   it_behaves_like "parseable arguments"
 
+  describe "#run" do
+    subject(:tests) { described_class.new(args) }
+
+    let(:args) { [] }
+
+    before do
+      allow(Homebrew).to receive_messages(valid_gem_groups: [], install_bundler_gems!: nil)
+      allow(tests).to receive_messages(setup_environment!: nil, check_test_environment!: nil)
+    end
+
+    context "when changed tests only run on another OS" do
+      let(:args) { ["--changed"] }
+      let(:changed_file) do
+        if OS.linux?
+          "Library/Homebrew/cask/cask.rb"
+        else
+          "Library/Homebrew/os/linux/ld.rb"
+        end
+      end
+
+      before do
+        allow(Utils::Git).to receive(:changed_files).and_return([changed_file])
+      end
+
+      it "does not invoke RSpec" do
+        expect(tests).not_to receive(:system)
+
+        expect { tests.run }.to output(/No tests are available to run on this operating system/).to_stderr
+      end
+    end
+
+    context "when an explicit test only runs on another OS" do
+      let(:args) { ["--only=#{test_name}"] }
+      let(:test_name) { OS.linux? ? "cask/cask" : "os/linux/ld" }
+
+      it "fails instead of reporting success without running the test" do
+        expect(tests).not_to receive(:system)
+
+        expect { tests.run }.to raise_error(UsageError, /No tests are available to run on this operating system/)
+      end
+    end
+  end
+
   describe "#check_test_environment!", :needs_linux do
     subject(:tests) { described_class.new([]) }
 
@@ -14,47 +57,70 @@ RSpec.describe Homebrew::DevCmd::Tests do
       require "extend/os/linux/dev-cmd/tests"
       require "sandbox"
 
+      allow(Homebrew::EnvConfig).to receive(:sandbox_linux?).and_return(true)
       allow(GitHub::Actions).to receive(:env_set?).and_return(false)
     end
 
     it "does not require the Linux sandbox when Linux sandboxing is disabled" do
+      allow(Homebrew::EnvConfig).to receive(:sandbox_linux?).and_return(false)
+      allow(Sandbox).to receive_messages(available?: false, failure_reason: "sandbox unavailable")
+      expect(Sandbox).not_to receive(:ensure_sandbox_available!)
+
+      expect { tests.check_test_environment! }.not_to raise_error
+    end
+
+    it "does not fail on GitHub Actions when the Linux sandbox is unavailable" do
       allow(Sandbox).to receive(:available?).and_return(false)
-      expect(Sandbox).not_to receive(:ensure_sandbox_installed!)
-      expect(Sandbox).not_to receive(:configure!)
-
-      with_env(HOMEBREW_NO_SANDBOX_LINUX: "1") do
-        expect { tests.send(:check_test_environment!) }.not_to raise_error
-      end
-    end
-
-    it "raises when the requested Linux sandbox is unavailable" do
-      allow(Sandbox).to receive_messages(available?:     false,
-                                         failure_reason: "Bubblewrap is not working.")
-      expect(Sandbox).to receive(:ensure_sandbox_installed!).with(install_from_tests: true)
-
-      expect { tests.send(:check_test_environment!) }
-        .to raise_error(UsageError, "Invalid usage: Bubblewrap is not working.")
-    end
-
-    it "installs and probes sandbox availability when Linux sandboxing is enabled" do
-      allow(Sandbox).to receive(:available?).and_return(true)
-      expect(Sandbox).to receive(:ensure_sandbox_installed!).with(install_from_tests: true)
-
-      expect { tests.send(:check_test_environment!) }.not_to raise_error
-    end
-
-    it "configures the sandbox on GitHub Actions when Linux sandboxing is enabled" do
       allow(GitHub::Actions).to receive(:env_set?).and_return(true)
-      allow(Sandbox).to receive(:available?).and_return(true)
-      expect(Sandbox).to receive(:configure!)
-      expect(Sandbox).not_to receive(:ensure_sandbox_installed!)
+      expect(Sandbox).not_to receive(:ensure_sandbox_available!)
 
-      expect { tests.send(:check_test_environment!) }.not_to raise_error
+      expect { tests.check_test_environment! }.not_to raise_error
+    end
+
+    it "fails outside GitHub Actions when the Linux sandbox is unavailable" do
+      allow(Sandbox).to receive_messages(available?: false, failure_reason: "Landlock is not available.")
+
+      expect { tests.check_test_environment! }
+        .to raise_error(RuntimeError, "Landlock is not available.")
+    end
+
+    it "passes when the Linux sandbox is available" do
+      allow(Sandbox).to receive(:available?).and_return(true)
+
+      expect { tests.check_test_environment! }.not_to raise_error
+    end
+  end
+
+  describe "#setup_environment!" do
+    subject(:tests) { described_class.new([]) }
+
+    before do
+      require "api"
+
+      allow(Homebrew::API).to receive(:fetch_api_files!)
+    end
+
+    it "keeps generic cache files out of the sandboxed test home" do
+      tests.setup_environment!
+
+      expect(ENV.fetch("XDG_CACHE_HOME")).to eq("#{HOMEBREW_CACHE}/tests")
+      expect(ENV.fetch("XDG_CACHE_HOME")).not_to start_with("#{Dir.home}/")
+    end
+
+    it "can disable Sorbet runtime" do
+      ENV["HOMEBREW_TESTS_NO_SORBET_RUNTIME"] = "1"
+      tests.setup_environment!
+
+      expect([
+        ENV.fetch("HOMEBREW_TESTS_NO_SORBET_RUNTIME", nil),
+        ENV.fetch("HOMEBREW_SORBET_RUNTIME", nil),
+        ENV.fetch("HOMEBREW_SORBET_RECURSIVE", nil),
+      ]).to eq(["1", nil, nil])
     end
   end
 
   describe "#changed_test_files" do
-    subject(:changed_test_files) { tests.send(:changed_test_files) }
+    subject(:changed_test_files) { tests.changed_test_files }
 
     let(:tests) { described_class.new([]) }
 

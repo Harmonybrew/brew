@@ -66,6 +66,31 @@ module Utils
     full_name.count("/") == 2
   end
 
+  # Maps `items` to `block` results with one thread per item, so that
+  # blocking waits (subprocesses, network requests) overlap instead of
+  # accumulating serially. Results keep the order of `items`. If multiple
+  # blocks raise, the exception re-raised by `Thread#value` is the earliest
+  # in `items` order (not necessarily the chronologically first failure) and
+  # other blocks may still run to completion. Only worthwhile when each block
+  # spends its time waiting: the GVL serializes Ruby execution.
+  sig {
+    type_parameters(:Item, :Result)
+      .params(
+        items: T::Enumerable[T.type_parameter(:Item)],
+        block: T.proc.params(item: T.type_parameter(:Item)).returns(T.type_parameter(:Result)),
+      ).returns(T::Array[T.type_parameter(:Result)])
+  }
+  def self.parallel_map(items, &block)
+    threads = items.map do |item|
+      Thread.new do
+        # The exception is re-raised by `Thread#value`; don't also report it.
+        Thread.current.report_on_exception = false
+        yield(item)
+      end
+    end
+    threads.map { |thread| T.cast(thread.value, T.type_parameter(:Result)) }
+  end
+
   # A lightweight alternative to `ActiveSupport::Inflector.pluralize`:
   # Combines `stem` with the `singular` or `plural` suffix based on `count`.
   # Adds a prefix of the count value if `include_count` is set to true.
@@ -85,6 +110,15 @@ module Utils
     prefix = include_count ? "#{count} " : ""
     suffix = (count == 1) ? singular : plural
     "#{prefix}#{stem}#{suffix}"
+  end
+
+  # Sleeps for an exponentially increasing wait (`base ** try` seconds), yielding
+  # the wait time first so callers can print a message before sleeping.
+  sig { params(try: Integer, base: Integer, _blk: T.nilable(T.proc.params(wait: Integer).void)).void }
+  def self.exponential_backoff_sleep(try, base: 2, &_blk)
+    wait = base.pow(try)
+    yield wait if block_given?
+    sleep wait
   end
 
   sig { params(author: String).returns({ email: String, name: String }) }
@@ -191,21 +225,25 @@ module Utils
 
   sig {
     type_parameters(:U)
-      .params(obj: T.all(T.type_parameter(:U), Object), compact_zero: T::Boolean)
+      .params(obj: T.all(T.type_parameter(:U), Object), compact_zero: T::Boolean, compact_false: T::Boolean)
       .returns(T.nilable(T.type_parameter(:U)))
   }
-  def self.deep_compact_blank(obj, compact_zero: true)
+  def self.deep_compact_blank(obj, compact_zero: true, compact_false: true)
     obj = case obj
     when Hash
-      obj.transform_values { |v| deep_compact_blank(v, compact_zero:) }
+      obj.transform_values { |v| deep_compact_blank(v, compact_zero:, compact_false:) }
          .compact
     when Array
-      obj.filter_map { |v| deep_compact_blank(v, compact_zero:) }
+      obj.each_with_object([]) do |v, compacted|
+        value = deep_compact_blank(v, compact_zero:, compact_false:)
+        compacted << value unless value.nil?
+      end
     else
       obj
     end
 
-    return if obj.blank? || (compact_zero && obj.is_a?(Numeric) && obj.zero?)
+    return if (compact_false || obj != false) &&
+              (obj.blank? || (compact_zero && obj.is_a?(Numeric) && obj.zero?))
 
     obj
   end
