@@ -596,7 +596,8 @@ class Keg
       return
     end
 
-    Utils.popen_read("strings", "-t", "x", "-", file.to_s) do |io|
+    # OHOS: do not pass `-` (stdin): `strings` would block forever on a tty stdin.
+    Utils.popen_read("strings", "-t", "x", file.to_s) do |io|
       until io.eof?
         line = io.readline.chomp
         offset, match = line.split(" ", 2)
