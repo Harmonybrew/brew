@@ -89,6 +89,15 @@ module OS
             "oldest_cpu_family" => ::Hardware.oldest_cpu.to_s,
           })
         end
+
+        # Generic clang (e.g. the OHOS SDK toolchain) does not report an Apple-style build number.
+        sig { returns(Version) }
+        def clang_build_version
+          v = super
+          return v unless v.null?
+
+          clang_version
+        end
       end
     end
   end
