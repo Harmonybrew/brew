@@ -926,11 +926,12 @@ class ChecksumMissingError < ArgumentError; end
 # Raised by {Pathname#verify_checksum} when verification fails.
 class ChecksumMismatchError < RuntimeError
   sig { returns(Checksum) }
-  attr_reader :expected
+  attr_reader :expected, :actual
 
   sig { params(path: T.any(Pathname, String), expected: Checksum, actual: Checksum).void }
   def initialize(path, expected, actual)
     @expected = expected
+    @actual = actual
 
     super <<~EOS
       SHA-256 mismatch

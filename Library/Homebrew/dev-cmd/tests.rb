@@ -29,6 +29,8 @@ module Homebrew
                description: "Only runs tests on files that were changed from the `main` branch."
         switch "--fail-fast",
                description: "Exit early on the first failing test."
+        switch "--load-only",
+               description: "Load each test file independently without running its examples."
         switch "--no-parallel",
                description: "Run tests serially."
         switch "--stackprof",
@@ -40,13 +42,15 @@ module Homebrew
         flag   "--only=",
                description: "Run only `<test_script>_spec.rb`. Appending `:<line_number>` will start at a " \
                             "specific line."
+        flag   "--shard=",
+               description: "Run only `<index>` of `<total>` test shards."
         flag   "--profile=",
                description: "Output the <n> slowest tests. When run without `--no-parallel` this will output " \
                             "the slowest tests for each parallel test process."
         flag   "--seed=",
                description: "Randomise tests with the specified <value> instead of a random seed."
 
-        conflicts "--changed", "--only"
+        conflicts "--changed", "--only", "--shard"
         conflicts "--stackprof", "--vernier", "--ruby-prof"
 
         named_args :none
@@ -58,6 +62,7 @@ module Homebrew
         groups = Homebrew.valid_gem_groups - ["sorbet"]
         groups << "prof" if args.stackprof? || args.vernier? || args.ruby_prof?
         Homebrew.install_bundler_gems!(groups:)
+        require "parallel_tests/rspec/runner"
 
         HOMEBREW_LIBRARY_PATH.cd do
           setup_environment!
@@ -135,6 +140,7 @@ module Homebrew
             --require spec_helper
           ]
           bundle_args << "--fail-fast" if args.fail_fast?
+          bundle_args << "--dry-run" if args.load_only?
           bundle_args << "--profile" << args.profile if args.profile
           bundle_args << "--tag" << "~needs_arm" unless Hardware::CPU.arm?
           bundle_args << "--tag" << "~needs_intel" unless Hardware::CPU.intel?
@@ -143,6 +149,20 @@ module Homebrew
 
           bundle_args = os_bundle_args(bundle_args)
           files = os_files(files)
+          if (shard = args.shard)
+            match = shard.match(%r{\A(\d+)/(\d+)\z})
+            raise UsageError, "Invalid `--shard` argument: #{shard}" unless match
+
+            shard_index = match[1].to_i
+            shard_count = match[2].to_i
+            if shard_count <= 1 || shard_index < 1 || shard_index > shard_count
+              raise UsageError, "Invalid `--shard` argument: #{shard}"
+            end
+
+            files = ParallelTests::RSpec::Runner.tests_in_groups(
+              files, shard_count, runtime_log: parallel_rspec_log_path
+            ).fetch(shard_index - 1)
+          end
           if files.blank?
             if args.changed?
               opoo "No tests are available to run on this operating system."
@@ -173,6 +193,15 @@ module Homebrew
           elsif args.ruby_prof?
             ENV["TEST_RUBY_PROF"] = "call_stack"
             prof_filename = "#{test_prof}/ruby-prof-report-call_stack-wall-total.html"
+          end
+
+          if args.load_only?
+            # RSpec line selectors do not affect dry runs, and parallel_tests
+            # only accepts file paths.
+            files = files.map { |file| file.sub(/:\d+\z/, "") }.uniq
+            parallel_args += ["--test-file-limit", "1"]
+            parallel_args += ["-n", "1"] unless parallel
+            parallel = true
           end
 
           if parallel
@@ -253,7 +282,6 @@ module Homebrew
         if args.coverage?
           ENV["HOMEBREW_TESTS_COVERAGE"] = "1"
           FileUtils.rm_f "test/coverage/.resultset.json"
-          FileUtils.rm_f Dir["test/coverage/.simulated_files*"]
         end
 
         # Override author/committer as global settings might be invalid and thus
@@ -299,6 +327,7 @@ module Homebrew
       sig { params(bundle_args: T::Array[String]).returns(T::Array[String]) }
       def os_bundle_args(bundle_args)
         # for generic tests, remove macOS or Linux specific tests
+        bundle_args << "--tag" << "~needs_sandbox"
         non_linux_bundle_args(non_macos_bundle_args(bundle_args))
       end
 

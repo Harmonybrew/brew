@@ -9,6 +9,24 @@ RSpec.describe Homebrew::DevCmd::GenerateZap do
 
   it_behaves_like "parseable arguments"
 
+  it "generates a zap stanza for a Cask", :cask, :integration_test do
+    caskfile = CoreCaskTap.instance.cask_dir/"zap-integration.rb"
+    caskfile.write <<~RUBY
+      cask "zap-integration" do
+        version "1.0"
+        sha256 :no_check
+        url "https://brew.sh/zap-integration-1.0.zip"
+        app "CodexZapCoverageRandom.app"
+      end
+    RUBY
+    CoreCaskTap.instance.clear_cache
+
+    expect { brew "generate-zap", caskfile }
+      .to output(/Scanning for files matching.*No zap stanza required/m).to_stdout
+      .and output(/No files found matching/).to_stderr
+      .and be_a_success
+  end
+
   describe "#run" do
     it "surfaces Full Disk Access guidance when scanning raises a permission error" do
       generate_zap = described_class.new(["--name", "Test"])
@@ -55,6 +73,53 @@ RSpec.describe Homebrew::DevCmd::GenerateZap do
         expect(generate_zap.resolve_patterns_from_cask(cask))
           .to eq(["TestCask", "com.example.testcask"])
       end
+    end
+
+    it "resolves an installed app and bundle identifier from a package receipt" do
+      Dir.mktmpdir do |tmpdir|
+        app_path = Pathname.new("#{tmpdir}/TestPkg.app")
+        info_plist = app_path/"Contents/Info.plist"
+        info_plist.dirname.mkpath
+        info_plist.write("")
+
+        cask = Cask::Cask.new("test-pkg") do
+          uninstall pkgutil: "com.example.test-pkg"
+        end
+        pkg = instance_double(
+          Cask::Pkg,
+          pkgutil_bom_all: [
+            app_path/"Contents/MacOS/TestPkg",
+            app_path/"Contents/Frameworks/TestPkg Helper.app/Contents/MacOS/TestPkg Helper",
+          ],
+        )
+        result = instance_double(SystemCommand::Result, plist: { "CFBundleIdentifier" => "com.example.testpkg" })
+
+        allow(Cask::Pkg).to receive(:all_matching)
+          .with("com.example.test-pkg", SystemCommand)
+          .and_return([pkg])
+        allow(generate_zap).to receive(:system_command!)
+          .with("plutil", args: ["-convert", "xml1", "-o", "-", info_plist])
+          .and_return(result)
+
+        expect(generate_zap.resolve_patterns_from_cask(cask))
+          .to eq(["TestPkg", "com.example.testpkg", "Test Pkg"])
+      end
+    end
+
+    it "ignores stale package receipts" do
+      cask = Cask::Cask.new("test-pkg") do
+        uninstall pkgutil: "com.example.test-pkg"
+      end
+      pkg = instance_double(
+        Cask::Pkg,
+        pkgutil_bom_all: [Pathname.new("/Applications/TestPkg.app/Contents/MacOS/TestPkg")],
+      )
+
+      allow(Cask::Pkg).to receive(:all_matching)
+        .with("com.example.test-pkg", SystemCommand)
+        .and_return([pkg])
+
+      expect(generate_zap.resolve_patterns_from_cask(cask)).to eq(["Test Pkg"])
     end
 
     it "falls back to title-cased token when no app artifact exists" do
@@ -140,38 +205,34 @@ RSpec.describe Homebrew::DevCmd::GenerateZap do
     end
   end
 
-  describe "#bundle_identifiers" do
-    it "returns empty array when Info.plist is missing" do
-      app = instance_double(Cask::Artifact::App, target: Pathname.new("TestCask.app"))
-
-      expect(generate_zap.bundle_identifiers(app)).to eq([])
+  describe "#patterns_from_app_paths" do
+    it "returns only the app name when Info.plist is missing" do
+      expect(generate_zap.patterns_from_app_paths([Pathname.new("TestCask.app")])).to eq(["TestCask"])
     end
 
-    it "returns empty array when Info.plist is unreadable" do
+    it "returns only the app name when Info.plist is unreadable" do
       info_plist = instance_double(Pathname, exist?: true, readable?: false)
-      app_path = instance_double(Pathname)
-      app = instance_double(Cask::Artifact::App, target: app_path)
+      app_path = instance_double(Pathname, basename: Pathname.new("TestCask"))
 
       allow(app_path).to receive(:/).with("Contents/Info.plist").and_return(info_plist)
 
-      expect(generate_zap.bundle_identifiers(app)).to eq([])
+      expect(generate_zap.patterns_from_app_paths([app_path])).to eq(["TestCask"])
     end
 
-    it "returns empty array when CFBundleIdentifier is not a string" do
+    it "returns only the app name when CFBundleIdentifier is not a string" do
       Dir.mktmpdir do |tmpdir|
         app_path = Pathname.new("#{tmpdir}/TestCask.app")
         info_plist = app_path/"Contents/Info.plist"
         info_plist.dirname.mkpath
         info_plist.write("")
 
-        app = instance_double(Cask::Artifact::App, target: app_path)
         result = instance_double(SystemCommand::Result, plist: { "CFBundleIdentifier" => [] })
 
         allow(generate_zap).to receive(:system_command!)
           .with("plutil", args: ["-convert", "xml1", "-o", "-", info_plist])
           .and_return(result)
 
-        expect(generate_zap.bundle_identifiers(app)).to eq([])
+        expect(generate_zap.patterns_from_app_paths([app_path])).to eq(["TestCask"])
       end
     end
   end

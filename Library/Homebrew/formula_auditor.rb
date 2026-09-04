@@ -446,6 +446,10 @@ module Homebrew
           if dep.tags.include?(:recommended) || dep.tags.include?(:optional)
             problem "Formulae in homebrew/core should not have optional or recommended dependencies"
           end
+
+          if Homebrew::SimulateSystem.simulating_or_running_on_linux? && dep.name == "libomp"
+            problem "Formulae in homebrew/core should not use 'libomp' on Linux"
+          end
         end
 
         next unless @core_tap
@@ -660,6 +664,18 @@ module Homebrew
       ))
         problem http_content_problem
       end
+    end
+
+    sig { void }
+    def audit_homepage_domain_age
+      return unless @core_tap
+      return unless @new_formula
+
+      homepage = formula.homepage
+      return if homepage.blank?
+
+      new_domain_problem = SharedAudits.new_domain_problem(homepage)
+      problem new_domain_problem if new_domain_problem
     end
 
     sig { void }

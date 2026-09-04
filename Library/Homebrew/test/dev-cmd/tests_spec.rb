@@ -3,9 +3,11 @@
 
 require "cmd/shared_examples/args_parse"
 require "dev-cmd/tests"
+require "parallel_tests/rspec/runner"
 
 RSpec.describe Homebrew::DevCmd::Tests do
   it_behaves_like "parseable arguments"
+  it_behaves_like "a documented command", "tests"
 
   describe "#run" do
     subject(:tests) { described_class.new(args) }
@@ -47,6 +49,88 @@ RSpec.describe Homebrew::DevCmd::Tests do
 
         expect { tests.run }.to raise_error(UsageError, /No tests are available to run on this operating system/)
       end
+    end
+
+    context "when loading tests without running examples" do
+      let(:args) { ["--load-only", "--no-parallel", "--only=warnings,exceptions"] }
+
+      it "loads each selected file in a separate RSpec process" do
+        invoked_arguments = T.let([], T::Array[String])
+        allow(tests).to receive(:system) do |*arguments|
+          invoked_arguments = arguments
+          system "/usr/bin/true"
+        end
+
+        tests.run
+
+        expect(invoked_arguments)
+          .to start_with("bundle", "exec", "parallel_rspec")
+          .and array_including_cons("--test-file-limit", "1", "-n", "1", "--")
+          .and include("--dry-run")
+          .and end_with("--", "test/warnings_spec.rb", "test/exceptions_spec.rb")
+      end
+    end
+
+    context "when loading a line-qualified test" do
+      let(:args) { ["--load-only", "--only=warnings:7"] }
+
+      it "loads the entire file" do
+        invoked_arguments = T.let([], T::Array[String])
+        allow(tests).to receive(:system) do |*arguments|
+          invoked_arguments = arguments
+          system "/usr/bin/true"
+        end
+
+        tests.run
+
+        expect(invoked_arguments).to end_with("--", "test/warnings_spec.rb")
+      end
+    end
+
+    context "when sharding tests" do
+      let(:args) { ["--shard=2/2"] }
+
+      it "runs only the selected shard" do
+        ENV["CI"] = "1"
+        allow(Dir).to receive(:glob).with("test/**/*_spec.rb")
+                                    .and_return(%w[test/a_spec.rb test/b_spec.rb test/c_spec.rb test/d_spec.rb])
+        expect(ParallelTests::RSpec::Runner).to receive(:tests_in_groups)
+          .with(%w[test/a_spec.rb test/b_spec.rb test/c_spec.rb test/d_spec.rb], 2,
+                runtime_log: "tests/parallel_runtime_rspec.log")
+          .and_return([
+            %w[test/a_spec.rb test/c_spec.rb],
+            %w[test/b_spec.rb test/d_spec.rb],
+          ])
+        invoked_arguments = T.let([], T::Array[String])
+        allow(tests).to receive(:system) do |*arguments|
+          invoked_arguments = arguments
+          system "/usr/bin/true"
+        end
+
+        tests.run
+
+        expect(invoked_arguments).to end_with("--", "test/b_spec.rb", "test/d_spec.rb")
+      end
+    end
+  end
+
+  describe "#ensure_test_dependency!" do
+    include Test::Helper::Dependencies
+
+    it "fails when a dependency is missing on CI" do
+      ENV["CI"] = "1"
+      ENV.delete("HOMEBREW_TEST_BOT")
+
+      expect { ensure_test_dependency!(false, "Dependency is not installed.") }
+        .to raise_error(RuntimeError, "Dependency is not installed.")
+    end
+
+    it "skips when a dependency is missing under `brew test-bot`" do
+      ENV["CI"] = "1"
+      ENV["HOMEBREW_TEST_BOT"] = "1"
+
+      expect(self).to receive(:skip).with("Dependency is not installed.")
+      ensure_test_dependency!(false, "Dependency is not installed.")
     end
   end
 
@@ -176,7 +260,7 @@ RSpec.describe Homebrew::DevCmd::Tests do
         expect(changed_test_files).to include("test/cmd/outdated_spec.rb")
         expect(changed_test_files).not_to include("test/cmd/help_spec.rb")
         expect(changed_test_files).not_to include("test/dev-cmd/pr-pull_spec.rb")
-        expect(changed_test_files).not_to include("test/cmd/bundle/remove_subcommand_spec.rb")
+        expect(changed_test_files).not_to include("test/cmd/bundle/cleanup_subcommand_spec.rb")
       end
     end
   end

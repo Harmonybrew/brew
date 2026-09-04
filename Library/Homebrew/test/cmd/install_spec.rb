@@ -2,7 +2,7 @@
 # frozen_string_literal: true
 
 require "cmd/install"
-Warnings.ignore(/circular require considered harmful/) { require "install" }
+require "install"
 require "cask/installer"
 require "cask/upgrade"
 require "cmd/shared_examples/args_parse"
@@ -560,7 +560,7 @@ RSpec.describe Homebrew::Cmd::InstallCmd do
   end
 
   context "when installing Formulae" do
-    it "builds from source and pours a keg-only bottle", :integration_test do
+    it "installs Formulae and a Cask", :cask, :integration_test do
       source_formula_name = "sourceball"
       source_formula_prefix = HOMEBREW_CELLAR/source_formula_name/"0.1"
       bottle_formula_name = "testball_bottle"
@@ -577,11 +577,13 @@ RSpec.describe Homebrew::Cmd::InstallCmd do
       setup_test_formula bottle_formula_name, <<~RUBY
         keg_only "test reason"
       RUBY
+      appdir = mktmpdir
 
       with_env(HOMEBREW_NO_INSTALL_FROM_API: "1") do
         expect do
-          brew "install", "--yes", source_formula_name, bottle_formula_name,
-               "HOMEBREW_NO_INSTALL_FROM_API" => "1"
+          brew "install", "--yes", "--no-ask", "--appdir=#{appdir}", source_formula_name, bottle_formula_name,
+               cask_path("local-caffeine"),
+               "HOMEBREW_NO_INSTALL_FROM_API" => "1", "HOMEBREW_TEST_GENERIC_OS" => "1"
         end
           .to output(/#{Regexp.escape(source_formula_prefix)}.*#{Regexp.escape(bottle_formula_prefix)}/m).to_stdout
           .and output(/✔︎.*/m).to_stderr
@@ -591,6 +593,7 @@ RSpec.describe Homebrew::Cmd::InstallCmd do
       expect(bottle_formula_prefix/"foo/test").not_to be_a_file
       expect(bottle_formula_prefix/"bin/helloworld").to be_a_file
       expect(HOMEBREW_PREFIX/"bin/helloworld").not_to be_a_file
+      expect(appdir/"Caffeine.app").to be_a_directory
     end
   end
 
@@ -625,7 +628,8 @@ RSpec.describe Homebrew::Cmd::InstallCmd do
         expect do
           brew "install", "-y", formula_name, "--HEAD",
                "HOMEBREW_DOWNLOAD_CONCURRENCY" => "1",
-               "HOMEBREW_NO_INSTALL_FROM_API"  => "1"
+               "HOMEBREW_NO_INSTALL_FROM_API"  => "1",
+               "HOMEBREW_TEST_GENERIC_OS"      => "1"
         end
           .to output(/#{Regexp.escape(testball1_prefix)}/o).to_stdout
           .and output(/Cloning into/).to_stderr

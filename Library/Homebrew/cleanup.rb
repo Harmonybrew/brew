@@ -1,9 +1,11 @@
 # typed: strict
 # frozen_string_literal: true
 
+require "find"
 require "utils/bottles"
 require "utils/output"
 require "installed_dependents"
+require "package_manager_cache"
 require "stringio"
 
 require "formula"
@@ -18,6 +20,29 @@ module Homebrew
     GH_ACTIONS_ARTIFACT_CLEANUP_DAYS = 3
     private_constant :CLEANUP_DEFAULT_DAYS, :GH_ACTIONS_ARTIFACT_CLEANUP_DAYS
 
+    class InstallCleanupOutput
+      sig { params(output: T.any(IO, StringIO), heading: String).void }
+      def initialize(output, heading)
+        @output = output
+        @heading = heading
+        @mutex = T.let(Thread::Mutex.new, Thread::Mutex)
+        @printed = T.let(false, T::Boolean)
+      end
+
+      sig { params(line: String).void }
+      def puts(line)
+        @mutex.synchronize do
+          @output.puts @heading unless @printed
+          @printed = true
+          @output.puts line
+        end
+      end
+
+      sig { returns(T::Boolean) }
+      def printed? = @printed
+    end
+    private_constant :InstallCleanupOutput
+
     class << self
       sig { params(pathname: Pathname).returns(T::Boolean) }
       def incomplete?(pathname)
@@ -26,16 +51,13 @@ module Homebrew
 
       sig { params(pathname: Pathname).returns(T::Boolean) }
       def nested_cache?(pathname)
-        pathname.directory? && %w[
-          cargo_cache
-          go_cache
-          go_mod_cache
-          glide_home
-          java_cache
-          npm_cache
-          pip_cache
-          gclient_cache
-        ].include?(pathname.basename.to_s)
+        pathname.directory? && Homebrew::PackageManagerCache::DIRECTORIES.include?(pathname.basename.to_s)
+      end
+
+      sig { params(pathname: Pathname).returns(T::Boolean) }
+      def content_addressed_cache?(pathname)
+        pathname.directory? &&
+          Homebrew::PackageManagerCache::CONTENT_ADDRESSED_DIRECTORIES.include?(pathname.basename.to_s)
       end
 
       sig { params(pathname: Pathname).returns(T::Boolean) }
@@ -258,7 +280,7 @@ module Homebrew
         scrub:   T::Boolean,
         days:    T.nilable(Integer),
         cache:   Pathname,
-        output:  T.any(IO, StringIO),
+        output:  T.any(IO, StringIO, InstallCleanupOutput),
       ).void
     }
     def initialize(*args, dry_run: false, scrub: false, days: nil, cache: HOMEBREW_CACHE, output: $stdout)
@@ -346,33 +368,24 @@ module Homebrew
       packages = T.let(formulae + casks, T::Array[T.any(Formula, Cask::Cask)])
       return if packages.empty?
 
-      cleanup_output = Utils.parallel_map(packages) do |package|
-        output = StringIO.new
+      output = InstallCleanupOutput.new($stdout, oh1_title("Cleanup"))
+      Utils.parallel_map(packages) do |package|
         cleanup = Cleanup.new(output:)
-        name = case package
+        case package
         when Formula
           cleanup.cleanup_formula(package, quiet: true, cache_db: false, cleanup_unreferenced: false)
-          package.full_specified_name
         when Cask::Cask
           cleanup.cleanup_cask(package, cleanup_unreferenced: false)
-          package.full_name
         else
           T.absurd(package)
         end
-        [name, output.string]
       end
 
       Cleanup.new.cleanup_cache_db if formulae.present?
       Cleanup.new.cleanup_unreferenced_downloads
 
-      cleanup_output.reject! { |_, output| output.empty? }
-      return if cleanup_output.empty?
+      return unless output.printed?
 
-      oh1 "Cleanup"
-      cleanup_output.each do |name, output|
-        ohai name
-        print output
-      end
       puts_no_install_cleanup_disable_message_if_not_already!
     end
 
@@ -661,12 +674,17 @@ module Homebrew
       else
         []
       end
+      api_resource_files = %w[cask formula].flat_map do |resource_type|
+        directory = cache/"api"/resource_type
+        directory.directory? ? directory.children : []
+      end
       api_source_files = (cache/"api-source").glob("*/*/*/**/*").select { |path| path.file? || path.symlink? }
       gh_actions_artifacts = (cache/"gh-actions-artifact").directory? ? (cache/"gh-actions-artifact").children : []
 
       cache_entries(files, type: nil) +
         cache_entries(cask_files, type: :cask) +
         cache_entries(api_package_files, type: :api_package) +
+        cache_entries(api_resource_files, type: :api_package) +
         cache_entries(api_source_files, type: :api_source) +
         cache_entries(gh_actions_artifacts, type: :gh_actions_artifact)
     end
@@ -725,7 +743,17 @@ module Homebrew
 
         FileUtils.chmod_R 0755, path if self.class.go_cache_directory?(path) && !dry_run?
         next cleanup_path(path) { path.unlink } if self.class.incomplete?(path)
-        next cleanup_path(path) { FileUtils.rm_rf path } if self.class.nested_cache?(path)
+
+        if self.class.nested_cache?(path)
+          # Caches that verify their contents on every read stay safe to reuse
+          # between builds, so only prune their old files rather than wiping them.
+          if self.class.content_addressed_cache?(path)
+            prune_content_addressed_cache(path)
+          else
+            cleanup_path(path) { FileUtils.rm_rf path }
+          end
+          next
+        end
 
         if self.class.prune?(path, days)
           if path.file? || path.symlink?
@@ -742,6 +770,24 @@ module Homebrew
 
       cleanup_legacy_cask_downloads(Cask::Caskroom.casks) if full_cache_cleanup
       cleanup_unreferenced_downloads if cleanup_unreferenced
+    end
+
+    sig { params(path: Pathname).void }
+    def prune_content_addressed_cache(path)
+      files = Find.find(path.to_s).filter_map do |file|
+        file = Pathname(file)
+        file if file.file? && (scrub? || self.class.prune?(file, days))
+      end
+      return if files.empty?
+
+      @disk_cleanup_size += files.sum(&:disk_usage)
+      count = Utils.pluralize("file", files.count, include_count: true)
+      if dry_run?
+        @output.puts "Would prune #{count} from: #{path}"
+      else
+        @output.puts "Pruning #{count} from: #{path}..."
+        files.each(&:unlink)
+      end
     end
 
     sig { params(path: Pathname, _block: T.proc.void).void }

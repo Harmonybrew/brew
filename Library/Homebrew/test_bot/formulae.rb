@@ -71,6 +71,7 @@ module Homebrew
           if testing_portable_ruby?
             portable_formula!(f, args:)
           else
+            cleanup_package_manager_caches
             formula!(f, args:)
           end
           puts
@@ -110,6 +111,17 @@ module Homebrew
         # Restore bottled `etc`/`var` through `Formula#install_etc_var`, keeping
         # test-bot cleanup aligned with `InstallRenamed` config handling.
         formula.install_etc_var
+      end
+
+      sig { params(dependencies: T::Array[String]).void }
+      def install_padded_prefix_source_dependencies(dependencies)
+        return if HOMEBREW_PREFIX.to_s != Utils::Bottles.tag.padded_prefix
+
+        source_dependencies = dependencies.select { |dependency| Formulary.factory(dependency).bottle.nil? }
+        return if source_dependencies.empty?
+
+        test "brew", "install", "--formulae", "--build-from-source",
+             named_args: source_dependencies
       end
 
       sig { returns(T::Boolean) }
@@ -394,6 +406,7 @@ module Homebrew
         unless @unchanged_dependencies.empty?
           test "brew", "fetch", "--formulae", "--retry",
                *@unchanged_dependencies
+          install_padded_prefix_source_dependencies(@unchanged_dependencies)
         end
 
         changed_dependencies = dependencies - @unchanged_dependencies

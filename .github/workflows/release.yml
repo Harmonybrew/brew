@@ -77,17 +77,13 @@ jobs:
 
       - name: Set up Homebrew
         id: set-up-homebrew
-        uses: Homebrew/actions/setup-homebrew@8f3d1ec8a696b3b9d9a6c3696b6c73033cab69e4 # 2026.08.14.1
+        uses: Homebrew/actions/setup-homebrew@a657b8b0cd35d0f65cce41fce9b24cf054b49869 # 2026.08.24.1
         with:
           core: false
           cask: false
 
       - name: Install Pandoc
-        uses: Homebrew/actions/cache-homebrew-prefix@8f3d1ec8a696b3b9d9a6c3696b6c73033cab69e4 # 2026.08.14.1
-        with:
-          install: pandoc
-          workflow-key: release
-          uninstall: true
+        run: brew install pandoc
 
       - name: Create and unlock temporary macOS keychain
         run: |
@@ -230,6 +226,7 @@ jobs:
       matrix:
         include:
           # Intel
+          # Keep building and testing the installer on Tier 3 Intel macOS for now.
           - runner: macos-15-intel
             name: macos-15-x86_64
           # Apple Silicon
@@ -276,7 +273,8 @@ jobs:
 
       - run: brew config
 
-      - run: brew doctor
+      - if: matrix.name != 'macos-15-x86_64'
+        run: brew doctor
 
       - name: Zero existing installer logs (again)
         run: echo | sudo tee /var/log/install.log
@@ -292,7 +290,8 @@ jobs:
 
       - run: brew config
 
-      - run: brew doctor
+      - if: matrix.name != 'macos-15-x86_64'
+        run: brew doctor
 
   upload:
     needs: [build, test]

@@ -79,7 +79,7 @@ RSpec.describe Homebrew::Cleanup do
       end
     end
 
-    it "only reports packages that were cleaned", :cask do
+    it "reports cleanup paths in real time without package headings", :cask do
       formula = Testball.new
       cask = Cask::Cask.new("local-caffeine")
       stale_path = mktmpdir/"testball--0.0"
@@ -88,7 +88,10 @@ RSpec.describe Homebrew::Cleanup do
       allow(described_class).to receive(:install_cleanup_formulae).with([formula]).and_return([formula])
       expect_any_instance_of(described_class).to receive(:cleanup_formula) do |cleanup, package, **|
         expect(package).to be(formula)
-        cleanup.cleanup_path(stale_path) { stale_path.unlink }
+        cleanup.cleanup_path(stale_path) do
+          expect($stdout.string).to include("Removing: #{stale_path}...")
+          stale_path.unlink
+        end
       end
       expect_any_instance_of(described_class).to receive(:cleanup_cask)
         .with(cask, cleanup_unreferenced: false)
@@ -98,7 +101,6 @@ RSpec.describe Homebrew::Cleanup do
       with_env(HOMEBREW_NO_ENV_HINTS: "1") do
         expect { described_class.install_clean!(formulae: [formula], casks: [cask]) }.to output(<<~EOS).to_stdout
           ==> Cleanup
-          ==> testball
           Removing: #{stale_path}... (#{stale_path.abv})
         EOS
       end
@@ -601,6 +603,32 @@ RSpec.describe Homebrew::Cleanup do
       expect(go_cache).not_to exist
     end
 
+    it "cleans up 'bundler_cache'" do
+      bundler_cache = (HOMEBREW_CACHE/"bundler_cache")
+      bundler_cache.mkpath
+
+      cleanup.cleanup_cache
+
+      expect(bundler_cache).not_to exist
+    end
+
+    it "prunes only old files from the content-addressed 'npm_cache'" do
+      npm_cache = (HOMEBREW_CACHE/"npm_cache")
+      old_file = npm_cache/"_cacache/old"
+      new_file = npm_cache/"_cacache/new"
+      [old_file, new_file].each do |file|
+        file.dirname.mkpath
+        file.write ""
+      end
+      allow(described_class).to receive(:prune?).and_return(false)
+      allow(described_class).to receive(:prune?).with(old_file, anything).and_return(true)
+
+      cleanup.cleanup_cache
+
+      expect(old_file).not_to exist
+      expect(new_file).to exist
+    end
+
     it "cleans up 'glide_home'" do
       glide_home = (HOMEBREW_CACHE/"glide_home")
       glide_home.mkpath
@@ -619,13 +647,13 @@ RSpec.describe Homebrew::Cleanup do
       expect(java_cache).not_to exist
     end
 
-    it "cleans up 'npm_cache'" do
+    it "keeps the content-addressed 'npm_cache'" do
       npm_cache = (HOMEBREW_CACHE/"npm_cache")
       npm_cache.mkpath
 
       cleanup.cleanup_cache
 
-      expect(npm_cache).not_to exist
+      expect(npm_cache).to exist
     end
 
     it "cleans up 'gclient_cache'" do
@@ -691,6 +719,32 @@ RSpec.describe Homebrew::Cleanup do
       described_class.new(days: 0).cleanup_cache
 
       expect(api_package_files.map(&:exist?)).to eq([true, true])
+    end
+
+    it "cleans up per-resource API files when pruning" do
+      cache = mktmpdir/"cache"
+      api_resource_files = [cache/"api/cask/foo.json", cache/"api/formula/foo.json"]
+      api_resource_files.each do |file|
+        file.dirname.mkpath
+        FileUtils.touch file
+      end
+
+      described_class.new(days: 0, cache:).cleanup_cache
+
+      expect(api_resource_files.map(&:exist?)).to eq([false, false])
+    end
+
+    it "cleans up per-resource API files with scrub" do
+      cache = mktmpdir/"cache"
+      api_resource_files = [cache/"api/cask/foo.json", cache/"api/formula/foo.json"]
+      api_resource_files.each do |file|
+        file.dirname.mkpath
+        FileUtils.touch file
+      end
+
+      described_class.new(scrub: true, cache:).cleanup_cache
+
+      expect(api_resource_files.map(&:exist?)).to eq([false, false])
     end
 
     it "cleans up non-current internal package API files with scrub" do

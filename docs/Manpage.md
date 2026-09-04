@@ -112,6 +112,23 @@ Show an alias's command. If no alias is given, print the whole list.
 : Edit aliases in a text editor. Either one or all aliases may be opened at
   once. If the given alias doesn't exist it'll be pre-populated with a template.
 
+### `analytics` \[*`subcommand`*\]
+
+Control Homebrew's anonymous aggregate user behaviour analytics. Read more at
+<https://docs.brew.sh/Analytics>.
+
+`brew analytics` \[`state`\]
+
+: Display the current state of Homebrew's analytics.
+
+`brew analytics on`
+
+: Turn Homebrew's analytics on.
+
+`brew analytics off`
+
+: Turn Homebrew's analytics off.
+
 ### `as-console-user` *`command`* \[*`args`* ...\]
 
 Run a Homebrew command as the active macOS console user.
@@ -329,11 +346,6 @@ to one or more of the following environment variables:
 
 : Run `brew upgrade` on any of these comma-separated formulae, even if
   `$HOMEBREW_BUNDLE_NO_UPGRADE` is set.
-
-`--jobs`
-
-: Run up to this many formula installations in parallel. Defaults to 1
-  (sequential). Use `auto` for the number of CPU cores (max 4).
 
 `-f`, `--force`
 
@@ -2171,17 +2183,19 @@ request.
 
 ### `tap` \[*`options`*\] \[*`user`*`/`*`repo`*\] \[*`URL`*\]
 
-Tap a formula repository. If no arguments are provided, list all installed taps.
+Tap a repository containing formulae, casks, or external commands. If no
+arguments are provided, list all installed taps.
 
-With *`URL`* unspecified, tap a formula repository from GitHub using HTTPS.
-Since so many taps are hosted on GitHub, this command is a shortcut for `brew
-tap` *`user`*`/`*`repo`* `https://github.com/`*`user`*`/homebrew-`*`repo`*.
+With *`URL`* unspecified, tap a repository from GitHub using HTTPS. Since so
+many taps are hosted on GitHub, this command is a shortcut for:
 
-With *`URL`* specified, tap a formula repository from anywhere, using any
-transport protocol that `git`(1) handles. The one-argument form of `tap`
-simplifies but also limits. This two-argument command makes no assumptions, so
-taps can be cloned from places other than GitHub and using protocols other than
-HTTPS, e.g. SSH, git, HTTP, FTP(S), rsync.
+`brew tap` *`user`*`/`*`repo`* `https://github.com/`*`user`*`/homebrew-`*`repo`*
+
+With *`URL`* specified, tap a repository from anywhere, using any transport
+protocol that `git`(1) handles. Unlike the one-argument form of `tap` which
+simplifies things, the two-argument form makes no assumptions, so taps can be
+cloned from places other than GitHub and using protocols other than HTTPS, e.g.
+SSH, git, HTTP, FTP(S), rsync.
 
 `--custom-remote`
 
@@ -2756,7 +2770,9 @@ checks. Will exit with a non-zero status if any errors are found.
 
 `--fix`
 
-: Fix style violations automatically using RuboCop's auto-correct feature.
+: Fix style violations automatically using RuboCop's auto-correct feature. When
+  passed with `--online` for casks, also correct the `depends_on macos:` stanza
+  and the case of artifact stanzas.
 
 `--display-filename`
 
@@ -3903,6 +3919,10 @@ Run Homebrew's unit and integration tests.
 
 : Exit early on the first failing test.
 
+`--load-only`
+
+: Load each test file independently without running its examples.
+
 `--no-parallel`
 
 : Run tests serially.
@@ -3923,6 +3943,10 @@ Run Homebrew's unit and integration tests.
 
 : Run only `<test_script>_spec.rb`. Appending `:<line_number>` will start at a
   specific line.
+
+`--shard`
+
+: Run only `<index>` of `<total>` test shards.
 
 `--profile`
 
@@ -4536,23 +4560,11 @@ command execution (e.g. `$(cat file)`).
 
 : If set, run `brew bundle cleanup --force` after `brew bundle install`.
 
-`HOMEBREW_BUNDLE_JOBS`
-
-: Use this value as the number of formula installations to run in parallel for
-  `brew bundle install`. Use `auto` for the number of CPU cores (max 4).
-  
-  *Default:* `auto`.
-
 `HOMEBREW_BUNDLE_NO_DESCRIBE`
 
 : If set, do not enable bundle description comments from
   `$HOMEBREW_BUNDLE_DESCRIBE` or the default. This does not disable an explicit
   `--describe`.
-
-`HOMEBREW_BUNDLE_NO_JOBS`
-
-: If set, do not enable parallel jobs from `$HOMEBREW_BUNDLE_JOBS` or its
-  default. This does not disable an explicit `--jobs`.
 
 `HOMEBREW_BUNDLE_SECRETS`
 
@@ -4989,6 +5001,11 @@ command execution (e.g. `$(cat file)`).
 
 : If set, `brew info` and `brew install` will not warn when a formula's
   executables are shadowed by other commands earlier on `$PATH`.
+
+`HOMEBREW_NO_RELOCATE_BUILD_PREFIX`
+
+: If set, do not relocate bottles built for a different prefix at install time.
+  Homebrew will build from source instead.
 
 `HOMEBREW_NO_REQUIRE_TAP_TRUST`
 

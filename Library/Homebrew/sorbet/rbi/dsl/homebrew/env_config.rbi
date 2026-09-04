@@ -142,6 +142,9 @@ module Homebrew::EnvConfig
     sig { returns(T::Boolean) }
     def bundle_install_cleanup?; end
 
+    sig { returns(String) }
+    def bundle_jobs; end
+
     sig { returns(T::Boolean) }
     def bundle_no_describe?; end
 
@@ -384,6 +387,9 @@ module Homebrew::EnvConfig
 
     sig { returns(T.nilable(::String)) }
     def no_proxy; end
+
+    sig { returns(T::Boolean) }
+    def no_relocate_build_prefix?; end
 
     sig { returns(T::Boolean) }
     def no_require_tap_trust?; end

@@ -175,6 +175,34 @@ RSpec.describe Homebrew::Bundle::MacAppStore do
         expect(dumper.apps).to eql(expected_app_details_array)
       end
     end
+
+    context "with the 8.0.0+ format" do
+      let(:new_mas_output) do
+        <<~HEREDOC
+          1440147259  AdGuard for Safari  1.9.13
+           497799835  Xcode               12.5
+           425424353  The Unarchiver      4.3.1
+        HEREDOC
+      end
+
+      let(:expected_app_details_array) do
+        [
+          ["1440147259", "AdGuard for Safari"],
+          ["497799835", "Xcode"],
+          ["425424353", "The Unarchiver"],
+        ]
+      end
+
+      before do
+        described_class.reset!
+        allow(described_class).to receive_messages(package_manager_executable: Pathname.new("mas"),
+                                                   "`":                        new_mas_output)
+      end
+
+      it "parses the app versions without parentheses" do
+        expect(dumper.apps).to eql(expected_app_details_array)
+      end
+    end
   end
 
   describe "installing" do
@@ -276,6 +304,19 @@ RSpec.describe Homebrew::Bundle::MacAppStore do
                                                       .and_return(true)
           expect(described_class.preinstall!("foo", 123)).to be(true)
           expect(described_class.install!("foo", 123)).to be(true)
+        end
+
+        it "installs multiple apps in one native batch" do
+          entries = [
+            Homebrew::Bundle::Dsl::Entry.new(:mas, "foo", id: 123),
+            Homebrew::Bundle::Dsl::Entry.new(:mas, "bar", id: 456),
+          ]
+          expect(described_class.batch_installable?("foo", id: 123)).to be(true)
+          expect(Homebrew::Bundle).to receive(:system)
+            .with(Pathname("mas"), "install", "123", "456", verbose: false)
+            .and_return(true)
+
+          expect(described_class.install_batch!(entries, verbose: false)).to be(true)
         end
       end
     end
