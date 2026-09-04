@@ -116,8 +116,7 @@ BIN_BREW_EXPORTED_VARS=(
   HOMEBREW_USER_CONFIG_HOME
   HOMEBREW_ORIGINAL_BREW_FILE
 )
-printf -v BIN_BREW_EXPORTED_VARS_REGEX '%s|' "${BIN_BREW_EXPORTED_VARS[@]}"
-BIN_BREW_EXPORTED_VARS_REGEX="^(${BIN_BREW_EXPORTED_VARS_REGEX%|})(=|$)"
+BIN_BREW_EXPORTED_VARS_REGEX="^(${(j:|:)BIN_BREW_EXPORTED_VARS})(=|\$)" 
 
 # Load Homebrew's variable configuration files from disk.
 export_homebrew_env_file() {
@@ -193,7 +192,7 @@ fi
 # Library/Homebrew/env_config.rb.
 if [[ -z "${HOMEBREW_USER_SET_VARS+set}" ]]
 then
-  for VAR in "${!HOMEBREW_@}"
+  for VAR in "${(k)parameters[(I)HOMEBREW_*]}"
   do
     HOMEBREW_USER_SET_VARS="${HOMEBREW_USER_SET_VARS:-} ${VAR}"
   done

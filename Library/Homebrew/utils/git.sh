@@ -1,4 +1,3 @@
-<<<<<<< HEAD
 # HOMEBREW_LIBRARY set by bin/brew
 # shellcheck disable=SC2154
 HOMEBREW_PORTABLE_GIT_VERSION="$(cat "${HOMEBREW_LIBRARY}/Homebrew/vendor/portable-git-version")"
@@ -120,7 +119,6 @@ If there's no Homebrew Portable Git available for your processor:
   export HOMEBREW_VENDOR_GIT_PATH
 }
 
-=======
 # git selection and version checks plus helpers to read Homebrew's repository
 # Git state, avoiding `git` forks wherever possible as they are slow enough to
 # matter on every invocation.
@@ -186,16 +184,12 @@ read-homebrew-git-config() {
   HOMEBREW_GIT_CONFIG_ANALYTICS_DISABLED=""
   [[ -f "${HOMEBREW_GIT_CONFIG_FILE}" ]] || return 0
 
-  local nocasematch_enabled=""
-  shopt -q nocasematch && nocasematch_enabled="1"
-  shopt -s nocasematch
-
   local line key value in_homebrew_section=""
   while IFS= read -r line || [[ -n "${line}" ]]
   do
     # Strip leading whitespace.
     line="${line#"${line%%[![:space:]]*}"}"
-    case "${line}" in
+    case "${(L)line}" in
       # The escaped closing bracket must match directly after the section
       # name so e.g. [homebrew-cask] or [homebrew "cask"] don't.
       \[homebrew\]*)
@@ -213,7 +207,7 @@ read-homebrew-git-config() {
         # Strip any trailing comment and whitespace like `git config` does.
         value="${value%%[#;]*}"
         value="${value%"${value##*[![:space:]]}"}"
-        case "${key}" in
+        case "${(L)key}" in
           devcmdrun) HOMEBREW_GIT_CONFIG_DEVCMDRUN="${value}" ;;
           analyticsuuid) HOMEBREW_GIT_CONFIG_ANALYTICS_UUID="${value}" ;;
           analyticsmessage) HOMEBREW_GIT_CONFIG_ANALYTICS_MESSAGE_SEEN="${value}" ;;
@@ -224,8 +218,6 @@ read-homebrew-git-config() {
       *) ;;
     esac
   done <"${HOMEBREW_GIT_CONFIG_FILE}"
-
-  [[ -z "${nocasematch_enabled}" ]] && shopt -u nocasematch
   return 0
 }
 
