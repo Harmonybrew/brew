@@ -331,7 +331,7 @@ class Bottle
     # bottle resource does not necessarily use the GitHub Packages strategy.
     custom_bottle_domain = Homebrew::EnvConfig.bottle_domain_custom? &&
                            root_url == Homebrew::EnvConfig.bottle_domain
-    return if @resource.download_strategy != CurlGitHubPackagesDownloadStrategy && !custom_bottle_domain
+    return if @resource.download_strategy != CurlGitHubPackagesDownloadStrategy
 
     @github_packages_manifest_resource ||= T.let(
       begin
