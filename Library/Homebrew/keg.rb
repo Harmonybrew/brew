@@ -649,6 +649,15 @@ class Keg
 
   sig { void }
   def strip_node_gyp_addons!
+    # OpenHarmony (OHOS): skip stripping outright — no signature detection
+    # needed. Bottled node-gyp addons are code-signed (`.codesign`); unlike
+    # Apple `strip` (which re-signs ad hoc), GNU/LLVM `strip` rebuilds the ELF
+    # without re-signing and would silently invalidate the signature. The
+    # `N_OSO`/`N_SO` debug-stab strings this step removes don't pin OHOS
+    # bottles (distributed with `:any_skip_relocation`), so it has no benefit
+    # here and is skipped on OHOS.
+    return if OS.ohos?
+
     strip = which("strip")
     return if strip.nil?
 
