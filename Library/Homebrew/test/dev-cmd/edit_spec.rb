@@ -7,7 +7,7 @@ require "dev-cmd/edit"
 RSpec.describe Homebrew::DevCmd::Edit do
   it_behaves_like "parseable arguments"
 
-  it "opens a given Formula in an editor", :integration_test do
+  it "opens a given Formula and prints a Cask's path", :cask, :integration_test do
     HOMEBREW_REPOSITORY.cd do
       system "git", "init"
     end
@@ -18,6 +18,10 @@ RSpec.describe Homebrew::DevCmd::Edit do
       .to output(/# something here/).to_stdout
       .and not_to_output.to_stderr
       .and be_a_success
+    expect { brew "edit", "--print-path", "--cask", cask_path("local-caffeine") }
+      .to output("#{cask_path("local-caffeine")}\n").to_stdout
+      .and not_to_output.to_stderr
+      .and be_a_success
   end
 
   it "auto-taps core when editing an API-known formula without the tap installed" do
@@ -26,7 +30,7 @@ RSpec.describe Homebrew::DevCmd::Edit do
     allow(CoreTap.instance).to receive(:installed?).and_return(false)
 
     require "api"
-    allow(Homebrew::API).to receive(:formula_names).and_return(["testball"])
+    allow(Homebrew::API).to receive(:formula_name?).with("testball").and_return(true)
     allow(Homebrew::API::Formula).to receive(:all_formulae).and_return("testball" => {})
 
     expect(CoreTap.instance).to receive(:install).with(force: true) do

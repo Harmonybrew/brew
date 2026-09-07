@@ -56,7 +56,9 @@ module Homebrew
         flag   "--tap=",
                description: "Check formulae and casks within the given tap, specified as <user>`/`<repo>."
         switch "--fix",
-               description: "Fix style violations automatically using RuboCop's auto-correct feature."
+               description: "Fix style violations automatically using RuboCop's auto-correct feature. " \
+                            "When passed with `--online` for casks, also correct the `depends_on macos:` " \
+                            "stanza and the case of artifact stanzas."
         switch "--display-cop-names",
                description: "Include the RuboCop cop name for each violation in the output. This is the default.",
                hidden:      true
@@ -246,6 +248,12 @@ module Homebrew
               # don't unnecessarily require a full Homebrew/core clone.
               fa = if f.core_formula?
                 Homebrew.with_no_api_env(&audit_proc)
+              elsif Homebrew::EnvConfig.automatically_set_no_install_from_api?
+                with_env(
+                  HOMEBREW_NO_INSTALL_FROM_API:                   nil,
+                  HOMEBREW_AUTOMATICALLY_SET_NO_INSTALL_FROM_API: nil,
+                  &audit_proc
+                )
               else
                 audit_proc.call
               end
@@ -263,7 +271,9 @@ module Homebrew
           path = cask.sourcefile_path
 
           errors = os_arch_combinations.flat_map do |os, arch|
-            next [] if os == :linux
+            # Linux-only casks have no stanza values for macOS, so audit them
+            # under Linux instead.
+            os = :linux if os != :linux && !cask.supports_macos?
 
             SimulateSystem.with(os:, arch:) do
               odebug "Auditing Cask #{cask} on os #{os} and arch #{arch}"
@@ -280,7 +290,7 @@ module Homebrew
                 # because boolean switches are already `nil` if not passed
                 audit_signing:  args.signing?,
                 audit_new_cask: args.new? || nil,
-                quarantine:     true,
+                audit_fix:      args.fix? || nil,
                 any_named_args: !no_named_args,
                 only:           args.only || [],
                 except:         args.except || [],
@@ -324,13 +334,18 @@ module Homebrew
               ", #{Utils.pluralize("problem", corrected_problem_count, include_count: true)} corrected"
           end
 
-          ofail "#{errors_summary}."
+          # Succeed when everything was corrected, as `brew style --fix` does.
+          if total_problems_count == corrected_problem_count
+            opoo "#{errors_summary}."
+          else
+            ofail "#{errors_summary}."
+          end
         end
 
         return unless GitHub::Actions.env_set?
 
         annotations = formula_problems.merge(cask_problems).flat_map do |(_, path), problems|
-          problems.map do |problem|
+          problems.reject { |problem| problem[:corrected] }.map do |problem|
             GitHub::Actions::Annotation.new(
               :error,
               problem[:message],

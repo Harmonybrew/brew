@@ -16,10 +16,10 @@ class CurlGitHubPackagesDownloadStrategy < CurlDownloadStrategy
     # If using a private GHCR mirror with no Authentication set or HOMEBREW_GITHUB_PACKAGES_AUTH is empty
     # then do not add the header. In all other cases add it.
     if HOMEBREW_GITHUB_PACKAGES_AUTH.presence && (
-       !Homebrew::EnvConfig.artifact_domain.presence ||
-       Homebrew::EnvConfig.docker_registry_basic_auth_token.presence ||
-       Homebrew::EnvConfig.docker_registry_token.presence
-     )
+      !Homebrew::EnvConfig.artifact_domain.presence ||
+      Homebrew::EnvConfig.docker_registry_basic_auth_token.presence ||
+      Homebrew::EnvConfig.docker_registry_token.presence
+    )
       meta[:headers] << "Authorization: #{HOMEBREW_GITHUB_PACKAGES_AUTH}"
     end
     super
@@ -27,12 +27,14 @@ class CurlGitHubPackagesDownloadStrategy < CurlDownloadStrategy
 
   sig { override.returns(Pathname) }
   def cached_location
-    return super unless immutable_bottle_blob?
-
     cached_location = @cached_location
     return cached_location unless cached_location.nil?
+    return super if @resolved_basename.blank?
 
-    @cached_location = HOMEBREW_CACHE/"downloads/#{Digest::SHA256.hexdigest(url)}--#{Utils.safe_filename(@resolved_basename.to_s)}"
+    cached_location = HOMEBREW_CACHE/"downloads/#{Digest::SHA256.hexdigest(url)}--#{Utils.safe_filename(@resolved_basename.to_s)}"
+    return super if !immutable_bottle_blob? && (!mirrors.empty? || !cached_location.exist?)
+
+    @cached_location = cached_location
   end
 
   sig { returns(T::Boolean) }

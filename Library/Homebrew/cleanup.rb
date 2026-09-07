@@ -1,13 +1,14 @@
 # typed: strict
 # frozen_string_literal: true
 
+require "find"
 require "utils/bottles"
 require "utils/output"
 require "installed_dependents"
+require "package_manager_cache"
 require "stringio"
 
 require "formula"
-require "cask/cask_loader"
 
 module Homebrew
   # Helper class for cleaning up the Homebrew cache.
@@ -19,6 +20,29 @@ module Homebrew
     GH_ACTIONS_ARTIFACT_CLEANUP_DAYS = 3
     private_constant :CLEANUP_DEFAULT_DAYS, :GH_ACTIONS_ARTIFACT_CLEANUP_DAYS
 
+    class InstallCleanupOutput
+      sig { params(output: T.any(IO, StringIO), heading: String).void }
+      def initialize(output, heading)
+        @output = output
+        @heading = heading
+        @mutex = T.let(Thread::Mutex.new, Thread::Mutex)
+        @printed = T.let(false, T::Boolean)
+      end
+
+      sig { params(line: String).void }
+      def puts(line)
+        @mutex.synchronize do
+          @output.puts @heading unless @printed
+          @printed = true
+          @output.puts line
+        end
+      end
+
+      sig { returns(T::Boolean) }
+      def printed? = @printed
+    end
+    private_constant :InstallCleanupOutput
+
     class << self
       sig { params(pathname: Pathname).returns(T::Boolean) }
       def incomplete?(pathname)
@@ -27,16 +51,13 @@ module Homebrew
 
       sig { params(pathname: Pathname).returns(T::Boolean) }
       def nested_cache?(pathname)
-        pathname.directory? && %w[
-          cargo_cache
-          go_cache
-          go_mod_cache
-          glide_home
-          java_cache
-          npm_cache
-          pip_cache
-          gclient_cache
-        ].include?(pathname.basename.to_s)
+        pathname.directory? && Homebrew::PackageManagerCache::DIRECTORIES.include?(pathname.basename.to_s)
+      end
+
+      sig { params(pathname: Pathname).returns(T::Boolean) }
+      def content_addressed_cache?(pathname)
+        pathname.directory? &&
+          Homebrew::PackageManagerCache::CONTENT_ADDRESSED_DIRECTORIES.include?(pathname.basename.to_s)
       end
 
       sig { params(pathname: Pathname).returns(T::Boolean) }
@@ -62,23 +83,39 @@ module Homebrew
         return false unless pathname.resolved_path.file?
 
         case entry[:type]
+        when :api_package
+          scrub
         when :api_source
           stale_api_source?(pathname, scrub)
         when :cask
           stale_cask?(pathname, scrub)
         when :gh_actions_artifact
-          stale_gh_actions_artifact?(pathname, scrub)
+          scrub || prune?(pathname, GH_ACTIONS_ARTIFACT_CLEANUP_DAYS)
         else
           stale_formula?(pathname, scrub)
         end
       end
 
-      private
-
-      sig { params(pathname: Pathname, scrub: T::Boolean).returns(T::Boolean) }
-      def stale_gh_actions_artifact?(pathname, scrub)
-        scrub || prune?(pathname, GH_ACTIONS_ARTIFACT_CLEANUP_DAYS)
+      sig { params(pathname: Pathname, cask: Cask::Cask, name: String).returns(T::Boolean) }
+      def cask_cache_file_current?(pathname, cask, name)
+        pathname.basename.to_s.match?(/\A#{Regexp.escape(name)}--#{Regexp.escape(cask.version)}(?:\.|\z)/)
       end
+
+      sig { params(pathname: Pathname, cask: Cask::Cask, name: String, scrub: T::Boolean).returns(T::Boolean) }
+      def stale_cask_download?(pathname, cask, name, scrub:)
+        return true unless pathname.exist?
+        return true unless cask_cache_file_current?(pathname, cask, name)
+        return true if scrub && cask.installed_version != cask.version
+
+        if cask.version.latest?
+          cleanup_threshold = (DateTime.now - CLEANUP_DEFAULT_DAYS).to_time
+          return pathname.mtime < cleanup_threshold && pathname.ctime < cleanup_threshold
+        end
+
+        false
+      end
+
+      private
 
       sig { params(pathname: Pathname, scrub: T::Boolean).returns(T::Boolean) }
       def stale_api_source?(pathname, scrub)
@@ -97,26 +134,13 @@ module Homebrew
         type = relative_path_parts.fetch(3)
         basename = relative_path_parts.fetch(-1)
         return false unless basename.end_with?(".rb")
+        # Cask sources are no longer downloaded, so any cached ones are stale.
+        return true if type == "Cask"
+        return false if type != "Formula"
 
-        name = "#{org}/#{repo}/#{File.basename(basename, ".rb")}"
-        package = case type
-        when "Cask"
-          begin
-            Cask::CaskLoader.load(name)
-          rescue Cask::CaskError
-            nil
-          end
-        when "Formula"
-          begin
-            Formulary.factory(name)
-          rescue FormulaUnavailableError
-            nil
-          end
-        end
-        return false if package.nil? && %w[Cask Formula].exclude?(type)
-        return true if package.nil?
-
-        package.tap_git_head != git_head
+        Formulary.factory("#{org}/#{repo}/#{File.basename(basename, ".rb")}").tap_git_head != git_head
+      rescue FormulaUnavailableError
+        true
       end
 
       sig { params(formula: Formula).returns(T::Set[String]) }
@@ -230,15 +254,8 @@ module Homebrew
         end
 
         return false if cask.blank?
-        return true unless basename.to_s.match?(/\A#{Regexp.escape(name)}--#{Regexp.escape(cask.version)}\b/)
-        return true if scrub && cask.installed_version != cask.version
 
-        if cask.version.latest?
-          cleanup_threshold = (DateTime.now - CLEANUP_DEFAULT_DAYS).to_time
-          return pathname.mtime < cleanup_threshold && pathname.ctime < cleanup_threshold
-        end
-
-        false
+        stale_cask_download?(pathname, cask, name, scrub:)
       end
     end
 
@@ -257,9 +274,16 @@ module Homebrew
     attr_reader :disk_cleanup_size
 
     sig {
-      params(args: String, dry_run: T::Boolean, scrub: T::Boolean, days: T.nilable(Integer), cache: Pathname).void
+      params(
+        args:    String,
+        dry_run: T::Boolean,
+        scrub:   T::Boolean,
+        days:    T.nilable(Integer),
+        cache:   Pathname,
+        output:  T.any(IO, StringIO, InstallCleanupOutput),
+      ).void
     }
-    def initialize(*args, dry_run: false, scrub: false, days: nil, cache: HOMEBREW_CACHE)
+    def initialize(*args, dry_run: false, scrub: false, days: nil, cache: HOMEBREW_CACHE, output: $stdout)
       @disk_cleanup_size = T.let(0, Integer)
       @args = args
       @dry_run = dry_run
@@ -267,7 +291,9 @@ module Homebrew
       @prune = T.let(days.present?, T::Boolean)
       @days = T.let(days || Homebrew::EnvConfig.cleanup_max_age_days.to_i, Integer)
       @cache = cache
+      @output = output
       @cleaned_up_paths = T.let(Set.new, T::Set[Pathname])
+      @formula_cache_paths = T.let(nil, T.nilable(T::Hash[String, T::Array[Pathname]]))
     end
 
     sig { returns(T::Boolean) }
@@ -293,17 +319,17 @@ module Homebrew
       true
     end
 
-    sig { params(args: String, formulae: T::Array[Formula]).returns(String) }
-    def self.dry_run_output(*args, formulae: [])
+    sig { params(args: String, formulae: T::Array[Formula], quiet: T::Boolean).returns(String) }
+    def self.dry_run_output(*args, formulae: [], quiet: false)
       output = StringIO.new
       old_stdout = $stdout
       begin
         $stdout = output
         cleanup = Cleanup.new(*args, dry_run: true)
         if formulae.empty?
-          cleanup.clean!
+          cleanup.clean!(quiet:)
         else
-          formulae.each { |formula| cleanup.cleanup_formula(formula) }
+          formulae.each { |formula| cleanup.cleanup_formula(formula, quiet:) }
         end
       ensure
         $stdout = old_stdout
@@ -324,9 +350,43 @@ module Homebrew
     def self.install_formula_clean!(formula)
       return if install_cleanup_formulae([formula]).blank?
 
+      output = StringIO.new
+      Cleanup.new(output:).cleanup_formula(formula, quiet: true)
+      return if output.string.empty?
+
       ohai "Running `brew cleanup #{formula}`..."
       puts_no_install_cleanup_disable_message_if_not_already!
-      Cleanup.new.cleanup_formula(formula)
+      print output.string
+    end
+
+    sig { params(formulae: T::Array[Formula], casks: T::Array[Cask::Cask]).void }
+    def self.install_clean!(formulae: [], casks: [])
+      return if Homebrew::EnvConfig.no_install_cleanup?
+
+      formulae = install_cleanup_formulae(formulae).uniq(&:full_name)
+      casks = casks.uniq(&:full_name)
+      packages = T.let(formulae + casks, T::Array[T.any(Formula, Cask::Cask)])
+      return if packages.empty?
+
+      output = InstallCleanupOutput.new($stdout, oh1_title("Cleanup"))
+      Utils.parallel_map(packages) do |package|
+        cleanup = Cleanup.new(output:)
+        case package
+        when Formula
+          cleanup.cleanup_formula(package, quiet: true, cache_db: false, cleanup_unreferenced: false)
+        when Cask::Cask
+          cleanup.cleanup_cask(package, cleanup_unreferenced: false)
+        else
+          T.absurd(package)
+        end
+      end
+
+      Cleanup.new.cleanup_cache_db if formulae.present?
+      Cleanup.new.cleanup_unreferenced_downloads
+
+      return unless output.printed?
+
+      puts_no_install_cleanup_disable_message_if_not_already!
     end
 
     sig { void }
@@ -387,12 +447,22 @@ module Homebrew
 
     sig { params(quiet: T::Boolean, periodic: T::Boolean).void }
     def clean!(quiet: false, periodic: false)
+      require "cask/cask_loader"
+
       if args.empty?
         Formula.installed
                .sort_by(&:name)
                .reject { |f| Cleanup.skip_clean_formula?(f) }
                .each do |formula|
-          cleanup_formula(formula, quiet:, ds_store: false, cache_db: false)
+          # Don't `cleanup_unreferenced` here for each formula.
+          # Instead, let it be run once `cleanup_cache` below.
+          cleanup_formula(formula, quiet:, ds_store: false, cache_db: false, cleanup_unreferenced: false)
+        end
+
+        if periodic
+          Cask::Caskroom.casks.sort_by(&:full_name).each do |cask|
+            cleanup_cask(cask, ds_store: false, cleanup_legacy_downloads: false, cleanup_unreferenced: false)
+          end
         end
 
         if ENV["HOMEBREW_AUTOREMOVE"].present?
@@ -455,21 +525,94 @@ module Homebrew
       @unremovable_kegs ||= T.let([], T.nilable(T::Array[Keg]))
     end
 
-    sig { params(formula: Formula, quiet: T::Boolean, ds_store: T::Boolean, cache_db: T::Boolean).void }
-    def cleanup_formula(formula, quiet: false, ds_store: true, cache_db: true)
+    sig {
+      params(paths: T::Array[Pathname], type: T.nilable(Symbol))
+        .returns(T::Array[{ path: Pathname, type: T.nilable(Symbol) }])
+    }
+    def cache_entries(paths, type:)
+      paths.map { |path| { path:, type: } }
+    end
+
+    sig {
+      params(paths: T::Array[Pathname], type: T.nilable(Symbol), cleanup_unreferenced: T::Boolean).void
+    }
+    def cleanup_cache_entries(paths, type:, cleanup_unreferenced: true)
+      cleanup_cache(cache_entries(paths, type:), cleanup_unreferenced:)
+    end
+
+    # Returns the cached `<formula>--<version>` and
+    # `<formula>_bottle_manifest--<version>` downloads for a formula. Globbing
+    # these per formula rescans the entire cache each time, which is quadratic
+    # for `brew cleanup`, so index the cache by name prefix once instead.
+    sig { params(formula: Formula).returns(T::Array[Pathname]) }
+    def formula_cache_paths(formula)
+      return [] unless cache.directory?
+
+      index = @formula_cache_paths ||= cache.children.each_with_object({}) do |path, hash|
+        prefix, separator, = path.basename.to_s.partition("--")
+        next if prefix.start_with?(".") || separator.empty?
+
+        (hash[prefix] ||= []) << path
+      end
+
+      [*index.fetch(formula.name, []), *index.fetch("#{formula.name}_bottle_manifest", [])].sort
+    end
+
+    sig {
+      params(formula: Formula, quiet: T::Boolean, ds_store: T::Boolean, cache_db: T::Boolean,
+             cleanup_unreferenced: T::Boolean).void
+    }
+    def cleanup_formula(formula, quiet: false, ds_store: true, cache_db: true, cleanup_unreferenced: true)
       formula.eligible_kegs_for_cleanup(quiet:)
              .each { |keg| cleanup_keg(keg) }
-      cleanup_cache(Pathname.glob(cache/"#{formula.name}{_bottle_manifest,}--*").map { |path| { path:, type: nil } })
+      cleanup_cache_entries(formula_cache_paths(formula), type: nil, cleanup_unreferenced:)
       rm_ds_store([formula.rack]) if ds_store
       cleanup_cache_db(formula.rack) if cache_db
       cleanup_lockfiles(FormulaLock.new(formula.name).path)
     end
 
-    sig { params(cask: Cask::Cask, ds_store: T::Boolean).void }
-    def cleanup_cask(cask, ds_store: true)
-      cleanup_cache(Pathname.glob(cache/"Cask/#{cask.token}--*").map { |path| { path:, type: :cask } })
+    sig {
+      params(
+        cask:                     Cask::Cask,
+        ds_store:                 T::Boolean,
+        cleanup_legacy_downloads: T::Boolean,
+        cleanup_unreferenced:     T::Boolean,
+      ).void
+    }
+    def cleanup_cask(cask, ds_store: true, cleanup_legacy_downloads: true, cleanup_unreferenced: true)
+      cleanup_cache_entries(Pathname.glob(cache/"Cask/#{cask.token}--*"), type: :cask, cleanup_unreferenced: false)
+      cleanup_legacy_cask_downloads([cask]) if cleanup_legacy_downloads
+      cleanup_unreferenced_downloads if cleanup_unreferenced
+
       rm_ds_store([cask.caskroom_path]) if ds_store
       cleanup_lockfiles(CaskLock.new(cask.token).path)
+    end
+
+    # Added 2026-07-05 for legacy cask cache symlinks named after URL basenames.
+    # Remove after 2026-11-02, once the 120-day fallback stale-file sweep has
+    # had time to prune stale files created before cask downloads were token-named.
+    sig { params(casks: T::Array[Cask::Cask]).void }
+    def cleanup_legacy_cask_downloads(casks)
+      cask_cache = cache/"Cask"
+      return unless cask_cache.directory?
+
+      cask_cache_paths = cask_cache.children.select { |path| path.file? || path.symlink? }
+
+      casks.each do |cask|
+        next unless (url = cask.url)
+
+        legacy_download_name = Utils.safe_filename(File.basename(url.to_s))
+        next if legacy_download_name.blank? || legacy_download_name == cask.token
+
+        cask_cache_paths.each do |path|
+          next unless path.basename.to_s.start_with?("#{legacy_download_name}--")
+          next if !self.class.stale_cask_download?(path, cask, legacy_download_name, scrub: scrub?) &&
+                  (!self.class.cask_cache_file_current?(path, cask, legacy_download_name) ||
+                   !(cask_cache/Utils.safe_filename("#{cask.token}--#{cask.version}#{path.extname}")).exist?)
+
+          cleanup_path(path) { path.unlink }
+        end
+      end
     end
 
     sig { params(keg: Keg).void }
@@ -513,13 +656,37 @@ module Homebrew
     def cache_files
       files = cache.directory? ? cache.children : []
       cask_files = (cache/"Cask").directory? ? (cache/"Cask").children : []
+      api_internal = cache/"api/internal"
+      api_package_files = if scrub? && api_internal.directory?
+        current_api_package_basename = Homebrew::API::Internal.cached_packages_json_file_path.basename.to_s
+        # Keep only the current OS's envelope and its `.payload` and
+        # `.payload.index` sidecars and scrub the rest, including orphaned
+        # sidecars and temp files.
+        # Keep in sync with the previous-OS-version removal in cmd/update.sh.
+        kept_basenames = [
+          current_api_package_basename,
+          "#{current_api_package_basename}.payload",
+          "#{current_api_package_basename}.payload.index",
+        ]
+        api_internal.glob("packages.*.jws.json*").reject do |path|
+          kept_basenames.include?(path.basename.to_s)
+        end
+      else
+        []
+      end
+      api_resource_files = %w[cask formula].flat_map do |resource_type|
+        directory = cache/"api"/resource_type
+        directory.directory? ? directory.children : []
+      end
       api_source_files = (cache/"api-source").glob("*/*/*/**/*").select { |path| path.file? || path.symlink? }
       gh_actions_artifacts = (cache/"gh-actions-artifact").directory? ? (cache/"gh-actions-artifact").children : []
 
-      files.map { |path| { path:, type: nil } } +
-        cask_files.map { |path| { path:, type: :cask } } +
-        api_source_files.map { |path| { path:, type: :api_source } } +
-        gh_actions_artifacts.map { |path| { path:, type: :gh_actions_artifact } }
+      cache_entries(files, type: nil) +
+        cache_entries(cask_files, type: :cask) +
+        cache_entries(api_package_files, type: :api_package) +
+        cache_entries(api_resource_files, type: :api_package) +
+        cache_entries(api_source_files, type: :api_source) +
+        cache_entries(gh_actions_artifacts, type: :gh_actions_artifact)
     end
 
     sig { params(directory: Pathname).void }
@@ -562,8 +729,12 @@ module Homebrew
       end
     end
 
-    sig { params(entries: T.nilable(T::Array[{ path: Pathname, type: T.nilable(Symbol) }])).void }
-    def cleanup_cache(entries = nil)
+    sig {
+      params(entries:              T.nilable(T::Array[{ path: Pathname, type: T.nilable(Symbol) }]),
+             cleanup_unreferenced: T::Boolean).void
+    }
+    def cleanup_cache(entries = nil, cleanup_unreferenced: true)
+      full_cache_cleanup = entries.nil?
       entries ||= cache_files
 
       entries.each do |entry|
@@ -572,7 +743,17 @@ module Homebrew
 
         FileUtils.chmod_R 0755, path if self.class.go_cache_directory?(path) && !dry_run?
         next cleanup_path(path) { path.unlink } if self.class.incomplete?(path)
-        next cleanup_path(path) { FileUtils.rm_rf path } if self.class.nested_cache?(path)
+
+        if self.class.nested_cache?(path)
+          # Caches that verify their contents on every read stay safe to reuse
+          # between builds, so only prune their old files rather than wiping them.
+          if self.class.content_addressed_cache?(path)
+            prune_content_addressed_cache(path)
+          else
+            cleanup_path(path) { FileUtils.rm_rf path }
+          end
+          next
+        end
 
         if self.class.prune?(path, days)
           if path.file? || path.symlink?
@@ -587,20 +768,39 @@ module Homebrew
         cleanup_path(path) { path.unlink } if !prune? && self.class.stale?(entry, scrub: scrub?)
       end
 
-      cleanup_unreferenced_downloads
+      cleanup_legacy_cask_downloads(Cask::Caskroom.casks) if full_cache_cleanup
+      cleanup_unreferenced_downloads if cleanup_unreferenced
+    end
+
+    sig { params(path: Pathname).void }
+    def prune_content_addressed_cache(path)
+      files = Find.find(path.to_s).filter_map do |file|
+        file = Pathname(file)
+        file if file.file? && (scrub? || self.class.prune?(file, days))
+      end
+      return if files.empty?
+
+      @disk_cleanup_size += files.sum(&:disk_usage)
+      count = Utils.pluralize("file", files.count, include_count: true)
+      if dry_run?
+        @output.puts "Would prune #{count} from: #{path}"
+      else
+        @output.puts "Pruning #{count} from: #{path}..."
+        files.each(&:unlink)
+      end
     end
 
     sig { params(path: Pathname, _block: T.proc.void).void }
     def cleanup_path(path, &_block)
-      return unless path.exist?
+      return if !path.exist? && !path.symlink?
       return unless @cleaned_up_paths.add?(path)
 
       @disk_cleanup_size += path.disk_usage
 
       if dry_run?
-        puts "Would remove: #{path} (#{path.abv})"
+        @output.puts "Would remove: #{path} (#{path.abv})"
       else
-        puts "Removing: #{path}... (#{path.abv})"
+        @output.puts "Removing: #{path}... (#{path.abv})"
         yield
       end
     end
@@ -693,7 +893,7 @@ module Homebrew
 
         db.each_key do |keg|
           keg = T.cast(keg, String)
-          next if rack.present? && !keg.start_with?("#{rack}/")
+          next if rack && !keg.start_with?("#{rack}/")
           next if File.directory?(keg)
 
           LinkageCacheStore.new(

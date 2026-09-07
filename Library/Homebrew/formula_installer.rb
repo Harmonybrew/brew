@@ -13,8 +13,11 @@ require "install_renamed"
 require "sandbox"
 require "development_tools"
 require "cache_store"
+require "download_queue"
 require "linkage_checker"
 require "messages"
+require "mktemp"
+require "package_manager_cache"
 require "cask/caskroom"
 require "cmd/install"
 require "find"
@@ -49,9 +52,13 @@ class FormulaInstaller
   sig { returns(Homebrew::DownloadQueue) }
   attr_accessor :download_queue
 
+  sig { params(ran_prelude: T::Boolean).void }
+  attr_writer :ran_prelude
+
   sig {
     params(
       formula:                    Formula,
+      download_queue:             Homebrew::DownloadQueue,
       link_keg:                   T::Boolean,
       installed_on_request:       T::Boolean,
       show_header:                T::Boolean,
@@ -80,6 +87,7 @@ class FormulaInstaller
   }
   def initialize(
     formula,
+    download_queue: Homebrew.default_download_queue,
     link_keg: false,
     installed_on_request: false,
     show_header: false,
@@ -113,7 +121,7 @@ class FormulaInstaller
     @debug_symbols = debug_symbols
     @installed_on_request = installed_on_request
     link_keg ||= !formula.keg_only? || auto_link_versioned_keg_only?
-    @link_keg = T.let(link_keg, T::Boolean)
+    @link_keg = link_keg
     @show_header = show_header
     @ignore_deps = ignore_deps
     @only_deps = only_deps
@@ -140,14 +148,18 @@ class FormulaInstaller
     @hold_locks = T.let(false, T::Boolean)
     @show_summary_heading = T.let(false, T::Boolean)
     @etc_var_preinstall = T.let([], T::Array[Pathname])
-    @download_queue = T.let(Homebrew.default_download_queue, Homebrew::DownloadQueue)
+    @download_queue = download_queue
     @api_bottle = T.let(nil, T.nilable(Bottle))
     @api_bottle_loaded = T.let(false, T::Boolean)
+    @selected_bottle = T.let(nil, T.nilable(Bottle))
+    @enqueued_bottle_download = T.let(nil, T.nilable(Downloadable))
 
     # Take the original formula instance, which might have been swapped from an API instance to a source instance
     @formula = T.let(T.must(previously_fetched_formula), Formula) if previously_fetched_formula
 
+    @ran_prelude_fetch_metadata = T.let(false, T::Boolean)
     @ran_prelude_fetch = T.let(false, T::Boolean)
+    @ran_prelude = T.let(false, T::Boolean)
   end
 
   sig { returns(T::Boolean) }
@@ -195,14 +207,17 @@ class FormulaInstaller
   sig { returns(T::Boolean) }
   def verbose? = @verbose
 
+  sig { returns(T::Boolean) }
+  def self.show_missing_bottle_metadata_warning?
+    return false if @missing_bottle_metadata_warning_shown
+
+    @missing_bottle_metadata_warning_shown = T.let(true, T.nilable(TrueClass))
+    true
+  end
+
   sig { returns(T::Set[Formula]) }
   def self.attempted
     @attempted ||= T.let(Set.new, T.nilable(T::Set[Formula]))
-  end
-
-  sig { void }
-  def self.clear_attempted
-    @attempted = T.let(Set.new, T.nilable(T::Set[Formula]))
   end
 
   sig { returns(T::Set[Formula]) }
@@ -210,19 +225,9 @@ class FormulaInstaller
     @installed ||= T.let(Set.new, T.nilable(T::Set[Formula]))
   end
 
-  sig { void }
-  def self.clear_installed
-    @installed = T.let(Set.new, T.nilable(T::Set[Formula]))
-  end
-
   sig { returns(T::Set[Formula]) }
   def self.fetched
     @fetched ||= T.let(Set.new, T.nilable(T::Set[Formula]))
-  end
-
-  sig { void }
-  def self.clear_fetched
-    @fetched = T.let(Set.new, T.nilable(T::Set[Formula]))
   end
 
   sig { returns(T::Boolean) }
@@ -268,18 +273,26 @@ class FormulaInstaller
       return false
     end
 
-    return true if formula.local_bottle_path.present?
+    return true if formula.local_bottle_path
 
-    bottle = api_bottle || formula.bottle_for_tag(Utils::Bottles.tag)
+    bottle = selected_bottle
     return false if bottle.nil?
 
     unless bottle.compatible_locations?
       if output_warning
-        prefix = Pathname(bottle.cellar.to_s).parent
+        cellar = bottle.built_cellar.to_s
+        prefix = Pathname(cellar).parent
+        cause = if Homebrew::EnvConfig.no_relocate_build_prefix?
+          "`HOMEBREW_NO_RELOCATE_BUILD_PREFIX` disables bottle build-prefix relocation."
+        else
+          "Your prefix `#{HOMEBREW_PREFIX}` is #{HOMEBREW_PREFIX.to_s.length} characters long, but this bottle " \
+            "can only be relocated to a prefix with a maximum length of #{prefix.to_s.length} characters."
+        end
         opoo <<~EOS
           Building #{formula.full_name} from source as the bottle needs:
-          - `HOMEBREW_CELLAR=#{bottle.cellar}` (yours is #{HOMEBREW_CELLAR})
+          - `HOMEBREW_CELLAR=#{cellar}` (yours is #{HOMEBREW_CELLAR})
           - `HOMEBREW_PREFIX=#{prefix}` (yours is #{HOMEBREW_PREFIX})
+          #{cause}
         EOS
       end
       return false
@@ -301,40 +314,46 @@ class FormulaInstaller
     ) || false
   end
 
-  sig { void }
-  def prelude_fetch
-    return if @ran_prelude_fetch
+  sig { params(metadata_only: T::Boolean).void }
+  def prelude_fetch(metadata_only: false)
+    unless @ran_prelude_fetch_metadata
+      deprecate_disable_type = DeprecateDisable.type(formula)
+      if deprecate_disable_type.present?
+        message = "#{formula.full_name} has been #{DeprecateDisable.message(formula)}"
 
-    deprecate_disable_type = DeprecateDisable.type(formula)
-    if deprecate_disable_type.present?
-      message = "#{formula.full_name} has been #{DeprecateDisable.message(formula)}"
-
-      case deprecate_disable_type
-      when :deprecated
-        opoo message
-      when :disabled
-        if force?
+        case deprecate_disable_type
+        when :deprecated
           opoo message
-        else
-          GitHub::Actions.puts_annotation_if_env_set!(:error, message)
-          raise CannotInstallFormulaError, message
+        when :disabled
+          if force?
+            opoo message
+          else
+            GitHub::Actions.puts_annotation_if_env_set!(:error, message)
+            raise CannotInstallFormulaError, message
+          end
         end
       end
+
+      # Run the formula-self forbidden checks before any source or bottle
+      # download is enqueued so a forbidden formula never triggers a fetch.
+      forbidden_tap_check(formula_only: true)
+      forbidden_formula_check(formula_only: true)
+
+      # Needs to be done before expand_dependencies for compute_dependencies
+      fetch_bottle_tab(enqueue: true) if pour_bottle?
+
+      fetch_fetch_deps unless ignore_deps?
+
+      @ran_prelude_fetch_metadata = true
     end
 
-    # Run the formula-self forbidden checks before any source or bottle
-    # download is enqueued so a forbidden formula never triggers a fetch.
-    forbidden_tap_check(formula_only: true)
-    forbidden_formula_check(formula_only: true)
+    return if metadata_only || @ran_prelude_fetch
 
     if pour_bottle?
-      # Needs to be done before expand_dependencies for compute_dependencies
-      fetch_bottle_tab(enqueue: true)
+      @enqueued_bottle_download = enqueue_bottle_download(stage: true)
     elsif formula.loaded_from_api?
       Homebrew::API::Formula.source_download(formula, download_queue:, enqueue: true)
     end
-
-    fetch_fetch_deps unless ignore_deps?
 
     @ran_prelude_fetch = true
   end
@@ -354,6 +373,7 @@ class FormulaInstaller
     check_install_sanity
 
     install_fetch_deps if !ignore_deps? && Homebrew::EnvConfig.download_concurrency <= 1
+    @ran_prelude = true
   end
 
   sig { void }
@@ -363,12 +383,12 @@ class FormulaInstaller
     # Setup bottle_tab_runtime_dependencies for compute_dependencies and
     # bottle_built_os_version for dependency resolution.
     begin
-      bottle_tab_attributes = formula.bottle_tab_attributes
+      bottle = selected_bottle
+      bottle_tab_attributes = bottle&.tab_attributes || {}
       raw_deps = bottle_tab_attributes.fetch("runtime_dependencies", []).then { |deps| deps || [] }
       @bottle_tab_runtime_dependencies = raw_deps.to_h { |dep| [dep["full_name"], dep] }.freeze
 
-      if (bottle_tag = formula.bottle_for_tag(Utils::Bottles.tag)&.tag) &&
-         bottle_tag.system != :all
+      if bottle && bottle.tag.system != :all
         # Extract the OS version the bottle was built on.
         # This ensures that when installing older bottles (e.g. Sonoma bottle on Sequoia),
         # we resolve dependencies according to the bottle's built OS, not the current OS.
@@ -440,20 +460,7 @@ class FormulaInstaller
     if Homebrew::EnvConfig.developer?
       # `recursive_dependencies` trims cyclic dependencies, so we do one level and take the recursive deps of that.
       # Mapping direct dependencies to deeper dependencies in a hash is also useful for the cyclic output below.
-      recursive_dep_map = formula.deps.to_h do |dep|
-        # We cheat a bit with bubblewrap. We eagerly add it to build dependencies on tier-one systems.
-        # But this cyclic dependency check is (intentionally) overly strict and forbids cyclic build dependencies,
-        # to help prevent cases that would break, for example, mass bottling.
-        recursive_deps = if dep.name == "bubblewrap" && dep.implicit?
-          []
-        else
-          dep.to_formula.recursive_dependencies do |_dependent, recursive_dep|
-            Dependable::PRUNE if recursive_dep.name == "bubblewrap" && recursive_dep.implicit?
-          end
-        end
-
-        [dep, recursive_deps]
-      end
+      recursive_dep_map = formula.deps.to_h { |dep| [dep, dep.to_formula.recursive_dependencies] }
 
       cyclic_dependencies = []
       recursive_dep_map.each do |dep, recursive_deps|
@@ -473,7 +480,8 @@ class FormulaInstaller
     end
 
     recursive_deps = if pour_bottle?
-      formula.runtime_dependencies
+      # Include implicit dependencies (except duplicates) in formulae to check
+      (formula.runtime_dependencies + formula.deps.select(&:implicit?)).uniq(&:name)
     else
       formula.recursive_dependencies
     end
@@ -554,7 +562,7 @@ class FormulaInstaller
     lock
 
     start_time = Time.now
-    if !pour_bottle? && DevelopmentTools.installed?
+    unless pour_bottle?
       require "install"
       Homebrew::Install.perform_build_from_source_checks
     end
@@ -651,6 +659,10 @@ on_request: installed_on_request?, options:)
     opoo "Nothing was installed to #{formula.prefix}" unless formula.latest_version_installed?
     end_time = Time.now
     Homebrew.messages.package_installed(formula.name, end_time - start_time)
+  # Always release locks for interrupts and exits too.
+  rescue Exception # rubocop:disable Lint/RescueException
+    unlock
+    raise
   end
 
   sig { void }
@@ -779,7 +791,12 @@ on_request: installed_on_request?, options:)
   def expand_dependencies_for_formula(formula)
     # Cache for this expansion only. FormulaInstaller has a lot of inputs which can alter expansion.
     cache_key = "FormulaInstaller-#{formula.full_name}-#{Time.now.to_f}"
-    Dependency.expand(formula, cache_key:) do |dependent, dep|
+    formula_cache = T.let({}, T::Hash[Dependency, Formula])
+    satisfied_cache = T.let(
+      {},
+      T::Hash[T::Array[T.nilable(T.any(Dependency, String, Integer))], T::Boolean],
+    )
+    Dependency.expand(formula, cache_key:, formula_cache:) do |dependent, dep|
       dependent = T.cast(dependent, Formula)
       build = effective_build_options_for(dependent)
 
@@ -793,11 +810,19 @@ on_request: installed_on_request?, options:)
       minimum_revision = @bottle_tab_runtime_dependencies.dig(dep.name, "revision")&.to_i
       bottle_os_version = @bottle_built_os_version
 
-      if dep.prune_from_option?(build) || ((dep.build? || dep.test?) && !keep_build_test)
-        next Dependable::PRUNE
-      elsif dep.satisfied?(minimum_version:, minimum_revision:, bottle_os_version:)
-        next Dependable::SKIP
+      next Dependable::PRUNE if dep.prune_from_option?(build) || ((dep.build? || dep.test?) && !keep_build_test)
+
+      satisfied_cache_key = T.let([
+        dep,
+        minimum_version&.to_s,
+        minimum_revision,
+        bottle_os_version,
+      ], T::Array[T.nilable(T.any(Dependency, String, Integer))])
+      satisfied = satisfied_cache.fetch(satisfied_cache_key) do
+        satisfied_cache[satisfied_cache_key] = dep.satisfied?(minimum_version:, minimum_revision:, bottle_os_version:)
       end
+
+      next Dependable::SKIP if satisfied
     end
   end
 
@@ -837,12 +862,13 @@ on_request: installed_on_request?, options:)
                                 outdated: installed && dep_formula.outdated?, mark_uninstalled: false,
                                 bold: false)
         end
-        oh1 "Installing dependencies for #{formula.full_name}: #{names.to_sentence}", truncate: false
+        oh1 "Installing dependencies for #{formula.full_name}:#{Tty.reset} #{names.to_sentence}",
+            truncate: false
       end
       deps_with_formulae.each { |dep, dep_formula| install_dependency(dep, dep_formula) }
     end
 
-    @show_header = true if deps.length > 1
+    @show_header = true unless deps.empty?
   end
 
   sig { params(dep: Dependency).void }
@@ -920,7 +946,8 @@ on_request: installed_on_request?, options:)
       quiet:                      quiet?,
       verbose:                    verbose?,
     )
-    oh1 "Installing #{formula.full_name} dependency: #{Formatter.identifier(dep.name)}"
+    action = dep_formula.outdated? ? "Upgrading" : "Installing"
+    oh1 "#{action} #{formula.full_name} dependency: #{Formatter.identifier(dep.name)}"
     # prelude only needed to populate bottle_tab_runtime_dependencies, fetching has already been done.
     fi.prelude
     fi.install
@@ -955,8 +982,6 @@ on_request: installed_on_request?, options:)
     Homebrew.messages.record_completions_and_elisp(caveats.completions_and_elisp)
     return if caveats.caveats.empty?
 
-    @show_summary_heading = true
-    ohai "Caveats", caveats.to_s
     Homebrew.messages.record_caveats(formula.name, caveats)
   end
 
@@ -1008,12 +1033,7 @@ on_request: installed_on_request?, options:)
       end
     else
       formula.install_etc_var
-      if formula.post_install_steps_defined?
-        formula.warn_on_post_install_steps_conflict if formula.post_install_steps_conflict? && !quiet?
-        formula.run_post_install_steps
-      elsif formula.post_install_defined?
-        post_install
-      end
+      post_install if formula.post_install_steps_defined? || formula.post_install_defined?
     end
 
     keg.prepare_debug_symbols if debug_symbols?
@@ -1033,8 +1053,18 @@ on_request: installed_on_request?, options:)
     tab.runtime_dependencies = Tab.runtime_deps_hash(formula, f_runtime_deps)
     tab.write
 
-    # write/update a SBOM file (if requested and we aren't bottling)
-    if Homebrew::EnvConfig.sbom? && !build_bottle?
+    # Update packaged SBOM metadata or write a source-install SBOM.
+    if @poured_bottle
+      if (install_time = tab.time)
+        require "sbom"
+        SBOM.update_pour_metadata(
+          SBOM.spdxfile(formula),
+          homebrew_version: HOMEBREW_VERSION,
+          time:             install_time,
+          supplement:       selected_bottle&.sbom_supplement,
+        )
+      end
+    elsif Homebrew::EnvConfig.sbom? && !build_bottle?
       require "sbom"
       sbom = SBOM.create(formula, tab)
       sbom.write(validate: Homebrew::EnvConfig.developer?)
@@ -1042,8 +1072,6 @@ on_request: installed_on_request?, options:)
 
     # let's reset Utils::Git.available? if we just installed git
     Utils::Git.clear_available_cache if formula.name == "git"
-
-    Sandbox.reset_state! if formula.name == "bubblewrap"
 
     # use installed ca-certificates when it's needed and available
     if formula.name == "ca-certificates" &&
@@ -1131,43 +1159,35 @@ on_request: installed_on_request?, options:)
     # load. See: https://github.com/orgs/Homebrew/discussions/6455
     @formula = Homebrew::API::Formula.source_download_formula(formula) if formula.loaded_from_api?
 
+    formula_path = T.must(formula.specified_path)
+    staging_path = (create_staging_path if formula.fetch_defined?)
+    run_fetch(staging_path:) if staging_path
+
     # 1. formulae can modify ENV, so we must ensure that each
     #    installation has a pristine ENV when it starts, forking now is
     #    the easiest way to do this
-    formula_path = formula.specified_path
-    args = [
-      "nice",
-      *HOMEBREW_RUBY_EXEC_ARGS,
-      "--",
-      HOMEBREW_LIBRARY_PATH/"build.rb",
-      formula_path,
-    ].concat(build_argv)
-
-    if use_sandbox?("building")
-      sandbox = Sandbox.new
-      sandbox.allow_read_if_exists path: formula_path
-      if Homebrew::EnvConfig.require_tap_trust?
-        require "trust"
-        sandbox.allow_read_if_exists path: Homebrew::Trust.trust_file
-      end
-      formula.logs.mkpath
-      sandbox.record_log(formula.logs/"build.sandbox.log")
-      if interactive?
-        sandbox.allow_write_path(Dir.home)
-      else
-        sandbox.deny_read_home
-      end
-      sandbox.allow_write_temp_and_cache
-      sandbox.allow_write_log(formula)
-      sandbox.allow_cvs
-      sandbox.allow_fossil
-      sandbox.allow_write_xcode
-      sandbox.allow_write_cellar(formula)
-      sandbox.deny_all_network unless formula.network_access_allowed?(:build)
-      sandbox.run(*args)
-    else
-      Utils.safe_fork do
-        exec(*args)
+    with_env(HOMEBREW_BUILD_STAGING_PATH: staging_path, HOMEBREW_BUILD_FETCH_PHASE: nil) do
+      Sandbox.run_or_fork(*build_args(formula_path), step: "building") do |sandbox|
+        add_build_sandbox_rules(sandbox, formula_path, log_name: "build")
+        if interactive?
+          sandbox.allow_write_path(Dir.home)
+        else
+          sandbox.deny_read_home
+        end
+        sandbox.allow_write_xcode
+        sandbox.allow_write_cellar(formula)
+        if staging_path
+          # `fetch` has already downloaded everything, so `install` stays
+          # offline and off the download cache apart from the package manager
+          # caches, which their offline modes still write to.
+          sandbox.allow_write_path(HOMEBREW_TEMP)
+          sandbox.allow_write_path(staging_path)
+          Homebrew::PackageManagerCache.paths.each { |path| sandbox.allow_write_path(path) }
+          sandbox.deny_all_network
+        else
+          sandbox.allow_write_temp_and_cache
+          sandbox.deny_all_network unless formula.network_access_allowed?(:build)
+        end
       end
     end
 
@@ -1188,6 +1208,62 @@ on_request: installed_on_request?, options:)
       formula.rack.rmdir_if_possible
     end
     raise e
+  ensure
+    # The build child removes the shared staging directory unless it has to
+    # be kept, so this only matters when no child got as far as staging.
+    FileUtils.rm_rf(staging_path) if staging_path && !keep_tmp? && !debug_symbols? && !interactive? && !debug?
+  end
+
+  # Runs the formula's `fetch` method with network access before `install`
+  # builds from source; `brew fetch --build-from-source` also runs it.
+  sig { params(staging_path: T.nilable(Pathname)).void }
+  def run_fetch(staging_path: nil)
+    @formula = Homebrew::API::Formula.source_download_formula(formula) if formula.loaded_from_api?
+
+    formula_path = T.must(formula.specified_path)
+    with_env(HOMEBREW_BUILD_FETCH_PHASE: "1", HOMEBREW_BUILD_STAGING_PATH: staging_path) do
+      Sandbox.run_or_fork(*build_args(formula_path), step: "fetching") do |sandbox|
+        add_build_sandbox_rules(sandbox, formula_path, log_name: "fetch")
+        sandbox.deny_read_home
+        sandbox.allow_write_temp_and_cache
+        sandbox.allow_write_path(staging_path) if staging_path
+      end
+    end
+  end
+
+  sig { params(formula_path: Pathname).returns(T::Array[T.any(String, Pathname)]) }
+  def build_args(formula_path)
+    [
+      "nice",
+      *HOMEBREW_RUBY_EXEC_ARGS,
+      "--",
+      HOMEBREW_LIBRARY_PATH/"build.rb",
+      formula_path,
+      *build_argv,
+    ]
+  end
+
+  sig { params(sandbox: Sandbox, formula_path: Pathname, log_name: String).void }
+  def add_build_sandbox_rules(sandbox, formula_path, log_name:)
+    sandbox.allow_read_if_exists path: formula_path
+    if Homebrew::EnvConfig.require_tap_trust?
+      require "trust"
+      sandbox.allow_read_if_exists path: Homebrew::Trust.trust_file
+    end
+    formula.logs.mkpath
+    sandbox.record_log(formula.logs/"#{log_name}.sandbox.log")
+    sandbox.allow_write_log(formula)
+    sandbox.allow_cvs
+    sandbox.allow_fossil
+  end
+
+  # The fetch and build phases run in separate sandboxes, so unpack the source
+  # once into a directory that outlives both.
+  sig { returns(Pathname) }
+  def create_staging_path
+    staging = Mktemp.new(formula.name, retain: true, retain_in_cache: debug_symbols?)
+    staging.quiet!
+    staging.run(chdir: false) { |mktemp| T.must(mktemp.tmpdir) }
   end
 
   sig { params(keg: Keg).void }
@@ -1346,10 +1422,10 @@ on_request: installed_on_request?, options:)
     @show_summary_heading = true
   end
 
-  sig { returns(Pathname) }
+  sig { returns(T.any(String, Pathname)) }
   def post_install_formula_path
     # Use the formula from the keg when any of the following is true:
-    # * We're installing from the JSON API
+    # * We're installing from the JSON API and it has a Ruby post-install hook
     # * We're installing a local bottle file
     # * We're building from source
     # * The formula doesn't exist in the tap (or the tap isn't installed)
@@ -1364,8 +1440,12 @@ on_request: installed_on_request?, options:)
     return tap_formula_path if installed_prefix.nil?
 
     keg_formula_path = installed_prefix/".brew/#{formula.name}.rb"
-    return keg_formula_path if formula.loaded_from_api?
-    return keg_formula_path if formula.local_bottle_path.present?
+    if formula.loaded_from_api?
+      return formula.full_name unless formula.post_install_defined?
+
+      return keg_formula_path
+    end
+    return keg_formula_path if formula.local_bottle_path
     return keg_formula_path if build_from_source?
 
     return keg_formula_path unless tap_formula_path.exist?
@@ -1393,24 +1473,19 @@ on_request: installed_on_request?, options:)
 
     args << post_install_formula_path
 
-    if use_sandbox?("running post-install")
-      sandbox = Sandbox.new
-      formula.logs.mkpath
-      sandbox.record_log(formula.logs/"postinstall.sandbox.log")
-      sandbox.allow_write_temp_and_cache
-      sandbox.allow_write_log(formula)
-      sandbox.allow_write_xcode
-      sandbox.deny_write_homebrew_repository
-      sandbox.deny_read_home
-      sandbox.allow_write_cellar(formula)
-      sandbox.deny_all_network unless formula.network_access_allowed?(:postinstall)
-      Keg.keg_link_directories.each do |dir|
-        sandbox.allow_write_path "#{HOMEBREW_PREFIX}/#{dir}"
-      end
-      sandbox.run(*args)
-    else
-      Utils.safe_fork do
-        exec(*args)
+    Sandbox.with_preserved_brew_file do
+      Sandbox.run_or_fork(*args, step: "running post-install") do |sandbox|
+        formula.logs.mkpath
+        sandbox.record_log(formula.logs/"postinstall.sandbox.log")
+        sandbox.allow_write_log(formula)
+        sandbox.allow_write_xcode
+        sandbox.allow_write_cellar(formula)
+        sandbox.add_install_hook_rules(
+          network_access_allowed: formula.network_access_allowed?(:postinstall),
+        )
+        Keg.keg_link_directories.each do |dir|
+          sandbox.allow_write_path "#{HOMEBREW_PREFIX}/#{dir}"
+        end
       end
     end
   # Handle all possible exceptions when postinstall does not complete.
@@ -1452,15 +1527,22 @@ on_request: installed_on_request?, options:)
     end
   end
 
-  sig { params(quiet: T::Boolean, enqueue: T::Boolean).void }
-  def fetch_bottle_tab(quiet: false, enqueue: false)
+  sig { params(quiet: T::Boolean, enqueue: T::Boolean, bottle: T.nilable(Bottle)).void }
+  def fetch_bottle_tab(quiet: false, enqueue: false, bottle: nil)
     return if @fetch_bottle_tab
-    return if formula.local_bottle_path.present?
+    return if formula.local_bottle_path
 
-    if (bottle = api_bottle || formula.bottle) &&
-       (manifest_resource = bottle.github_packages_manifest_resource) &&
-       enqueue
-      download_queue.enqueue(manifest_resource) unless manifest_resource.downloaded_and_valid?
+    bottle ||= selected_bottle
+    if bottle && (manifest_resource = bottle.github_packages_manifest_resource)
+      if enqueue
+        download_queue.enqueue(manifest_resource) unless manifest_resource.downloaded_and_valid?
+      else
+        begin
+          bottle.fetch_tab(quiet:)
+        rescue DownloadError, Resource::BottleManifest::Error
+          # do nothing
+        end
+      end
     else
       begin
         formula.fetch_bottle_tab(quiet: quiet)
@@ -1475,42 +1557,46 @@ on_request: installed_on_request?, options:)
   sig { void }
   def fetch
     enqueue_fetch
-    download_queue.fetch
+    download_queue.fetch(heading: "Fetching downloads for: #{Formatter.identifier(formula.full_name)}")
   end
 
   sig { void }
   def enqueue_fetch
     return if previously_fetched_formula
 
+    downloadable_object = T.let(nil, T.nilable(Downloadable))
+    check_attestation = T.let(false, T::Boolean)
+    local_bottle_path = formula.local_bottle_path
+    bottle_install = !only_deps? && local_bottle_path.nil? && pour_bottle?(output_warning: true)
+    # We skip bottle installs from local bottle paths, as these are done in CI
+    # as part of the build lifecycle before attestations are produced.
+    verify_attestation = bottle_install && verify_bottle_attestation?
+    bottle_download = @enqueued_bottle_download
+    bottle_download = enqueue_bottle_download(stage: false) if bottle_download.nil? && bottle_install && @ran_prelude
+
     fetch_dependencies
 
     return if only_deps?
-    return if formula.local_bottle_path.present?
+    return if local_bottle_path
 
-    downloadable_object = downloadable
-    check_attestation = if pour_bottle?(output_warning: true)
-      fetch_bottle_tab(enqueue: true)
-
-      !downloadable_object.cached_download.exist?
+    downloadable_object = bottle_download || downloadable
+    if bottle_install
+      if bottle_download.nil?
+        fetch_bottle_tab(enqueue: true)
+        check_attestation = verify_attestation && !downloadable_object.cached_download.exist?
+      end
     else
       @formula = Homebrew::API::Formula.source_download_formula(formula) if formula.loaded_from_api?
 
       formula.enqueue_resources_and_patches(download_queue:)
 
       downloadable_object = downloadable
-
-      false
     end
 
-    # We skip `gh` to avoid a bootstrapping cycle, in the off-chance a user attempts
-    # to explicitly `brew install gh` without already having a version for bootstrapping.
-    # We also skip bottle installs from local bottle paths, as these are done in CI
-    # as part of the build lifecycle before attestations are produced.
-    check_attestation &&= Homebrew::EnvConfig.verify_attestations? &&
-                          (formula.tap&.core_tap? || false) &&
-                          formula.name != "gh"
-    # Check attestation after download completes.
-    download_queue.enqueue(downloadable_object, check_attestation:)
+    # Check attestation after download completes. Skip downloads already
+    # enqueued (with staging) by `prelude_fetch` so a completed early fetch is
+    # not requeued and reported a second time.
+    download_queue.enqueue(downloadable_object, check_attestation:) if @enqueued_bottle_download.nil?
 
     self.class.fetched << formula
   rescue CannotInstallFormulaError
@@ -1521,12 +1607,34 @@ on_request: installed_on_request?, options:)
     raise
   end
 
+  # Start the formula's own bottle download without waiting for its bottle
+  # manifest or dependency resolution; both call sites have already checked
+  # `pour_bottle?`.
+  sig { params(stage: T::Boolean).returns(T.nilable(Downloadable)) }
+  def enqueue_bottle_download(stage:)
+    return if only_deps? || formula.local_bottle_path
+
+    bottle_download = downloadable
+    check_attestation = verify_bottle_attestation? && !bottle_download.cached_download.exist?
+    download_queue.enqueue(bottle_download, check_attestation:, stage:)
+    bottle_download
+  end
+
+  sig { returns(T::Boolean) }
+  def verify_bottle_attestation?
+    # We skip `gh` to avoid a bootstrapping cycle, in the off-chance a user attempts
+    # to explicitly `brew install gh` without already having a version for bootstrapping.
+    Homebrew::EnvConfig.verify_attestations? &&
+      (formula.tap&.core_tap? || false) &&
+      formula.name != "gh"
+  end
+
   sig { returns(Downloadable) }
   def downloadable
     if (bottle_path = formula.local_bottle_path)
       Resource::Local.new(bottle_path.to_s)
     elsif pour_bottle?
-      bottle = api_bottle || formula.bottle
+      bottle = selected_bottle
       odie "Bottle for #{formula.full_name} is unavailable." if bottle.nil?
 
       bottle
@@ -1536,6 +1644,11 @@ on_request: installed_on_request?, options:)
 
       resource
     end
+  end
+
+  sig { returns(T.nilable(Bottle)) }
+  def selected_bottle
+    @selected_bottle ||= api_bottle || formula.bottle || formula.bottle_for_tag(Utils::Bottles.tag)
   end
 
   sig { returns(T.nilable(Bottle)) }
@@ -1549,28 +1662,31 @@ on_request: installed_on_request?, options:)
     @api_bottle = Homebrew::API::FormulaBottle.bottle(
       name:           formula.name,
       formula_struct: Homebrew::API::Internal.formula_struct(formula.name),
+      formula:,
     )
   end
 
   sig { void }
   def pour
     HOMEBREW_CELLAR.cd do
-      ohai "Pouring #{downloadable.downloader.basename}"
+      downloadable_object = downloadable
+      ohai "Pouring #{downloadable_object.downloader.basename}"
 
       formula.rack.mkpath
 
       # Download queue may have already extracted the bottle to a temporary directory.
       # We cannot rely on `download_queue` here as dependencies may be poured by another installer.
-      formula_prefix_relative_to_cellar = formula.prefix.relative_path_from(HOMEBREW_CELLAR)
-      bottle_tmp_keg = HOMEBREW_TEMP_CELLAR/formula_prefix_relative_to_cellar
-      bottle_poured_file = Pathname("#{bottle_tmp_keg}.poured")
-
-      if bottle_poured_file.exist?
+      if downloadable_object.is_a?(Bottle) &&
+         (bottle_poured_file = downloadable_object.staged_path_from_download_queue_marker).exist?
+        bottle_tmp_keg = downloadable_object.staged_path_from_download_queue
         FileUtils.rm(bottle_poured_file)
         FileUtils.mv(bottle_tmp_keg, formula.prefix)
         bottle_tmp_keg.parent.rmdir_if_possible
+      elsif downloadable_object.is_a?(Bottle)
+        # Retries with a fresh download if the cached bottle turns out corrupt.
+        downloadable_object.stage
       else
-        downloadable.downloader.stage
+        downloadable_object.downloader.stage
       end
     end
 
@@ -1601,17 +1717,46 @@ on_request: installed_on_request?, options:)
 
     keg = Keg.new(formula.prefix)
     skip_linkage = formula.bottle_specification.skip_relocation?(tab:)
-    keg.replace_placeholders_with_locations(tab.changed_files, skip_linkage:)
+    if Homebrew::EnvConfig.bottle_domain_custom? && tab.changed_files.nil?
+      if self.class.show_missing_bottle_metadata_warning?
+        opoo <<~EOS
+          No bottle relocation metadata was found for this `HOMEBREW_BOTTLE_DOMAIN`.
+          Homebrew will perform full relocation. Ask the mirror operator to provide
+          an OCI registry proxy of `ghcr.io` that includes manifests and their
+          `sh.brew.tab` annotations, then use `HOMEBREW_ARTIFACT_DOMAIN` instead.
+        EOS
+      end
+      skip_linkage = false
+    end
+    keg.replace_placeholders_with_locations(tab.changed_files, skip_linkage:, linkage_files: tab.linkage_files)
 
-    cellar = formula.bottle_specification.tag_to_cellar(Utils::Bottles.tag)
+    # Older bottles may still contain absolute symlinks into their build prefix.
+    build_cellar = if tab.built_prefix
+      "#{tab.built_prefix}/Cellar"
+    else
+      Utils::Bottles.tag.default_cellar
+    end
+    build_prefix = Pathname(build_cellar).parent.to_s
+    if build_prefix != HOMEBREW_PREFIX.to_s
+      keg.relativize_prefix_symlinks!(prefix: build_prefix,
+                                      cellar: build_cellar)
+    end
+
+    bottle_specification = formula.bottle_specification
+    tag = Utils::Bottles.tag
+    cellar = bottle_specification.tag_to_cellar(tag)
     return if BottleSpecification::RELOCATABLE_CELLARS.include?(cellar)
 
-    prefix = Pathname(cellar).parent.to_s
-    return if cellar == HOMEBREW_CELLAR.to_s && prefix == HOMEBREW_PREFIX.to_s
+    prefix = tab.built_prefix || Pathname(cellar.to_s).parent.to_s
+    build_cellar = tab.built_prefix ? "#{prefix}/Cellar" : cellar.to_s
+    return if build_cellar == HOMEBREW_CELLAR.to_s && prefix == HOMEBREW_PREFIX.to_s
 
-    return unless ENV["HOMEBREW_RELOCATE_BUILD_PREFIX"]
+    return if Homebrew::EnvConfig.no_relocate_build_prefix?
 
-    keg.relocate_build_prefix(keg, prefix, HOMEBREW_PREFIX)
+    tab.relocated_build_prefix = prefix
+    tab.relocated_files = keg.relocate_build_prefix(keg, prefix, HOMEBREW_PREFIX,
+                                                    files: tab.binary_relocation_files)
+    tab.write
   end
 
   sig { override.params(output: T.nilable(String)).void }
@@ -1791,25 +1936,6 @@ on_request: installed_on_request?, options:)
   end
 
   private
-
-  # Whether to run the given install `step` (e.g. `"building"`) inside
-  # Homebrew's sandbox. Warns when it will not: noting reliance on the outer
-  # sandbox when `$HOMEBREW_AVOID_NESTED_SANDBOXING` skips a nested sandbox,
-  # otherwise that no sandbox is available.
-  sig { params(step: String).returns(T::Boolean) }
-  def use_sandbox?(step)
-    unless Sandbox.available?
-      opoo "Sandbox unavailable: #{step} without sandboxing!"
-      return false
-    end
-
-    if Sandbox.avoid_nested_sandboxing?
-      opoo "#{step.capitalize} without Homebrew's sandbox; relying on the outer sandbox."
-      return false
-    end
-
-    true
-  end
 
   sig { returns(T::Boolean) }
   def auto_link_versioned_keg_only?

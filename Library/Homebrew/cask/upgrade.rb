@@ -8,6 +8,7 @@ require "deprecate_disable"
 require "install"
 require "upgrade"
 require "utils/output"
+require "cask/installer"
 
 module Cask
   class Upgrade
@@ -62,9 +63,13 @@ module Cask
             next false
           end
 
-          if cask.outdated?(greedy: true)
+          version = cask.version
+          if version.nil?
+            opoo "Not upgrading #{cask.token}, no version is available for the current platform" unless quiet
+            false
+          elsif cask.outdated?(greedy: true)
             true
-          elsif cask.version.latest?
+          elsif version.latest?
             opoo "Not upgrading #{cask.token}, the downloaded artifact has not changed" unless quiet
             false
           else
@@ -89,6 +94,7 @@ module Cask
 
     sig { params(cask_upgrades: T::Array[String], dry_run: T.nilable(T::Boolean)).void }
     def self.show_upgrade_summary(cask_upgrades, dry_run: false)
+      cask_upgrades = cask_upgrades.uniq
       return if cask_upgrades.empty?
 
       verb = dry_run ? "Would upgrade" : "Upgrading"
@@ -98,27 +104,29 @@ module Cask
 
     sig {
       params(
-        casks:                Cask,
-        args:                 Homebrew::CLI::Args,
-        force:                T.nilable(T::Boolean),
-        greedy:               T.nilable(T::Boolean),
-        greedy_latest:        T.nilable(T::Boolean),
-        greedy_auto_updates:  T.nilable(T::Boolean),
-        dry_run:              T.nilable(T::Boolean),
-        skip_cask_deps:       T.nilable(T::Boolean),
-        verbose:              T.nilable(T::Boolean),
-        quiet:                T.nilable(T::Boolean),
-        binaries:             T.nilable(T::Boolean),
-        quarantine:           T.nilable(T::Boolean),
-        require_sha:          T.nilable(T::Boolean),
-        quit:                 T::Boolean,
-        skip_prefetch:        T::Boolean,
-        show_upgrade_summary: T::Boolean,
-        download_queue:       T.nilable(Homebrew::DownloadQueue),
-        summary_upgrades:     T.nilable(T::Array[String]),
-        summary_pinned:       T.nilable(T::Array[String]),
-        summary_deprecated:   T.nilable(T::Array[String]),
-        summary_disabled:     T.nilable(T::Array[String]),
+        casks:                      Cask,
+        args:                       Homebrew::CLI::Args,
+        force:                      T.nilable(T::Boolean),
+        greedy:                     T.nilable(T::Boolean),
+        greedy_latest:              T.nilable(T::Boolean),
+        greedy_auto_updates:        T.nilable(T::Boolean),
+        dry_run:                    T.nilable(T::Boolean),
+        skip_cask_deps:             T.nilable(T::Boolean),
+        verbose:                    T.nilable(T::Boolean),
+        quiet:                      T.nilable(T::Boolean),
+        binaries:                   T.nilable(T::Boolean),
+        require_sha:                T.nilable(T::Boolean),
+        quit:                       T::Boolean,
+        skip_prefetch:              T::Boolean,
+        show_upgrade_summary:       T::Boolean,
+        download_queue:             T.nilable(Homebrew::DownloadQueue),
+        summary_upgrades:           T.nilable(T::Array[String]),
+        summary_pinned:             T.nilable(T::Array[String]),
+        summary_deprecated:         T.nilable(T::Array[String]),
+        summary_disabled:           T.nilable(T::Array[String]),
+        prefetched_errors:          T.nilable(T::Array[StandardError]),
+        upgraded_casks:             T.nilable(T::Array[Cask]),
+        prefetched_cask_installers: T.nilable(T::Array[Installer]),
       ).returns(T::Boolean)
     }
     def self.upgrade_casks!(
@@ -133,7 +141,6 @@ module Cask
       verbose: false,
       quiet: false,
       binaries: nil,
-      quarantine: nil,
       require_sha: nil,
       quit: true,
       skip_prefetch: false,
@@ -142,10 +149,11 @@ module Cask
       summary_upgrades: nil,
       summary_pinned: nil,
       summary_deprecated: nil,
-      summary_disabled: nil
+      summary_disabled: nil,
+      prefetched_errors: nil,
+      upgraded_casks: nil,
+      prefetched_cask_installers: nil
     )
-      quarantine = true if quarantine.nil?
-
       outdated_casks =
         self.outdated_casks(casks, args:, greedy:, greedy_latest:, greedy_auto_updates:, force:, quiet:,
                                    summary_pinned:, summary_disabled:)
@@ -189,16 +197,15 @@ module Cask
       end
 
       upgradable_casks = outdated_casks.filter_map do |c|
-        invalid_cask = !c.installed?
-
-        invalid_cask ||= begin
-          loaded_cask = CaskLoader.load(T.must(c.installed_caskfile))
-          false
-        rescue CaskInvalidError, CaskUnavailableError, MethodDeprecatedError
-          true
+        loaded_cask = if c.installed? && (installed_caskfile = c.installed_caskfile)
+          begin
+            CaskLoader.load_from_installed_caskfile(installed_caskfile)
+          rescue CaskInvalidError, CaskUnavailableError, MethodDeprecatedError
+            CaskLoader.recover_from_installed_caskfile(installed_caskfile, fallback_cask: c)
+          end
         end
 
-        if invalid_cask
+        if loaded_cask.nil?
           opoo <<~EOS
             The cask '#{c.token}' cannot be upgraded as-is. To fix this, run:
             brew reinstall --cask --force #{c.token}
@@ -211,6 +218,55 @@ module Cask
 
       return false if upgradable_casks.empty?
 
+      # Report each failure as it happens and carry on with the other casks,
+      # rather than aborting the run; `ofail` still exits nonzero at the end.
+      prefetched_errors&.each { |error| ofail error }
+      failed = T.let(prefetched_errors.present?, T::Boolean)
+
+      created_download_queue = T.let(false, T::Boolean)
+      download_queue ||= if !dry_run && !skip_prefetch
+        created_download_queue = true
+        Homebrew::DownloadQueue.new(pour: true)
+      end
+      prefetched_cask_installers ||= []
+
+      if !dry_run && !skip_prefetch
+        prefetch_download_queue = download_queue || Homebrew.default_download_queue
+        begin
+          prefetched_cask_installers.clear
+          upgradable_casks.select! do |(_, cask)|
+            # This is significantly easier given the weird difference in Sorbet signatures here.
+            # rubocop:disable Style/DoubleNegation
+            installer = Installer.new(cask, binaries: !!binaries, verbose: !!verbose, force: !!force,
+                                             skip_cask_deps: !!skip_cask_deps, require_sha: !!require_sha,
+                                             upgrade: true,
+                                             download_queue: prefetch_download_queue, defer_fetch: true)
+            # rubocop:enable Style/DoubleNegation
+            begin
+              installer.check_requirements
+            rescue CaskError => e
+              ofail e
+              failed = true
+              next false
+            end
+
+            prefetched_cask_installers << installer
+            true
+          end
+
+          prefetched_cask_installers.replace(Homebrew::Install.enqueue_cask_installers(prefetched_cask_installers))
+          prefetch_download_queue.fetch(heading: Homebrew::Install.combined_fetch_downloads_heading(
+            cask_names: prefetched_cask_installers.map { |installer| installer.cask.full_name },
+          ))
+          Homebrew::Install.fetch_cask_dependencies(prefetched_cask_installers,
+                                                    download_queue: prefetch_download_queue)
+        ensure
+          prefetch_download_queue.shutdown if created_download_queue
+        end
+      end
+
+      return false if upgradable_casks.empty? && !failed
+
       cask_upgrades = upgradable_casks.map do |(old_cask, new_cask)|
         "#{new_cask.full_name} #{old_cask.version} -> #{new_cask.version}"
       end
@@ -219,62 +275,27 @@ module Cask
         new_cask.full_name if new_cask.deprecated?
       end)
 
-      created_download_queue = T.let(false, T::Boolean)
-      download_queue ||= if !dry_run && !skip_prefetch
-        created_download_queue = true
-        Homebrew::DownloadQueue.new(pour: true)
-      end
-
-      if !dry_run && !skip_prefetch
-        prefetch_download_queue = download_queue || Homebrew.default_download_queue
-        begin
-          fetchable_casks = upgradable_casks.map(&:last)
-          fetchable_cask_installers = fetchable_casks.map do |cask|
-            # This is significantly easier given the weird difference in Sorbet signatures here.
-            # rubocop:disable Style/DoubleNegation
-            Installer.new(cask, binaries: !!binaries, verbose: !!verbose, force: !!force,
-                                    skip_cask_deps: !!skip_cask_deps, require_sha: !!require_sha,
-                                    upgrade: true, quarantine: quarantine != false,
-                                    download_queue: prefetch_download_queue, defer_fetch: true)
-            # rubocop:enable Style/DoubleNegation
-          end
-
-          fetchable_casks_sentence = fetchable_casks.map { |cask| Formatter.identifier(cask.full_name) }.to_sentence
-          Homebrew::Install.enqueue_cask_installers(fetchable_cask_installers,
-                                                    download_queue: prefetch_download_queue)
-          oh1 "Fetching downloads for: #{fetchable_casks_sentence}", truncate: false
-          prefetch_download_queue.fetch
-        ensure
-          prefetch_download_queue.shutdown if created_download_queue
-        end
-      end
-
       show_upgrade_summary(cask_upgrades, dry_run:) if show_upgrade_summary
       return true if dry_run
-
-      caught_exceptions = []
 
       download_queue ||= Homebrew.default_download_queue
 
       upgradable_casks.each_with_index do |(old_cask, new_cask), index|
+        new_cask_installer = prefetched_cask_installers.find { |installer| installer.cask.equal?(new_cask) }
         upgrade_cask(
           old_cask, new_cask,
           binaries:, force:, skip_cask_deps:, verbose:,
-          quarantine:, require_sha:, quit:, download_queue:
+          require_sha:, quit:, download_queue:, new_cask_installer:
         )
         summary_upgrades&.push(cask_upgrades.fetch(index))
+        upgraded_casks&.push(new_cask)
       rescue => e
-        new_exception = e.exception("#{new_cask.full_name}: #{e}")
-        new_exception.set_backtrace(e.backtrace)
-        caught_exceptions << new_exception
+        ofail "#{new_cask.full_name}: #{e}"
+        failed = true
         next
       end
 
-      return true if caught_exceptions.empty?
-      raise MultipleCaskErrors, caught_exceptions if caught_exceptions.count > 1
-      raise caught_exceptions.fetch(0) if caught_exceptions.one?
-
-      false
+      !failed
     end
 
     sig {
@@ -283,28 +304,34 @@ module Cask
         new_cask:               Cask,
         old_signing_identities: T::Hash[String, T.nilable(Quarantine::SigningIdentity)],
         old_user_approved:      T::Hash[String, T::Boolean],
-      ).returns(T::Boolean)
+        old_unquarantined:      T::Hash[String, T::Boolean],
+      ).returns(Symbol)
     }
-    def self.release_app_upgrade_quarantine?(old_cask, new_cask, old_signing_identities, old_user_approved)
+    def self.quarantine_release_decision(old_cask, new_cask, old_signing_identities, old_user_approved,
+                                         old_unquarantined)
       old_app_artifacts = old_cask.artifacts.grep(Artifact::App)
       new_app_artifacts = new_cask.artifacts.grep(Artifact::App)
-      return false if old_app_artifacts.empty? || old_app_artifacts.length != new_app_artifacts.length
-
-      old_app_artifacts.each_with_index.all? do |artifact, index|
-        next false unless old_user_approved.fetch(artifact.target.to_s, false)
-
-        old_identity = old_signing_identities[artifact.target.to_s]
-        new_identity = Quarantine.signing_identity(new_app_artifacts.fetch(index).target)
-
-        [
-          [old_identity&.identifier, new_identity&.identifier],
-          [old_identity&.team_identifier, new_identity&.team_identifier],
-        ].none? do |old_value, new_value|
-          !old_value.nil? && !new_value.nil? && old_value != new_value
-        end
+      return :skip if old_app_artifacts.empty? || old_app_artifacts.length != new_app_artifacts.length
+      return :unapproved unless old_app_artifacts.all? do |artifact|
+        # An app with no quarantine attribute already launches without a Gatekeeper prompt, so carry
+        # that state forward as well: an app whose own updater replaced the bundle should not cost the
+        # user a prompt at its next upgrade. The signing identity is still checked below.
+        old_user_approved.fetch(artifact.target.to_s, false) ||
+        old_unquarantined.fetch(artifact.target.to_s, false)
       end
+
+      old_app_artifacts.each_with_index do |artifact, index|
+        old_identity = old_signing_identities[artifact.target.to_s]
+        return :signer_unverified if old_identity.nil?
+
+        identity_matches = Quarantine.signing_identity_match(new_app_artifacts.fetch(index).target, old_identity)
+        return :signer_unverified if identity_matches.nil?
+        return :signer_changed unless identity_matches
+      end
+
+      :release
     rescue
-      false
+      :skip
     end
 
     sig { params(old_cask: Cask, new_cask: Cask).void }
@@ -336,24 +363,23 @@ module Cask
 
     sig {
       params(
-        old_cask:       Cask,
-        new_cask:       Cask,
-        binaries:       T.nilable(T::Boolean),
-        force:          T.nilable(T::Boolean),
-        quarantine:     T.nilable(T::Boolean),
-        require_sha:    T.nilable(T::Boolean),
-        quit:           T::Boolean,
-        skip_cask_deps: T.nilable(T::Boolean),
-        verbose:        T.nilable(T::Boolean),
-        download_queue: Homebrew::DownloadQueue,
+        old_cask:           Cask,
+        new_cask:           Cask,
+        binaries:           T.nilable(T::Boolean),
+        force:              T.nilable(T::Boolean),
+        require_sha:        T.nilable(T::Boolean),
+        quit:               T::Boolean,
+        skip_cask_deps:     T.nilable(T::Boolean),
+        verbose:            T.nilable(T::Boolean),
+        download_queue:     Homebrew::DownloadQueue,
+        new_cask_installer: T.nilable(Installer),
       ).void
     }
     def self.upgrade_cask(
       old_cask, new_cask,
-      binaries:, force:, quarantine:, require_sha:, quit:, skip_cask_deps:, verbose:, download_queue:
+      binaries:, force:, require_sha:, quit:, skip_cask_deps:, verbose:, download_queue:,
+      new_cask_installer: nil
     )
-      require "cask/installer"
-
       start_time = Time.now
       odebug "Started upgrade process for Cask #{old_cask}"
       old_config = old_cask.config
@@ -367,6 +393,7 @@ module Cask
 
       old_cask_installer =
         Installer.new(old_cask, **old_options)
+      old_tab = old_cask.tab
 
       new_cask.config = new_cask.default_config.merge(old_config)
 
@@ -380,13 +407,15 @@ module Cask
         download_queue:,
       }.compact
 
-      new_cask_installer =
-        Installer.new(new_cask, **new_options, quarantine: quarantine != false, defer_fetch: true)
+      new_cask_installer ||= Installer.new(new_cask, **new_options, defer_fetch: true)
+      raise CaskError, "Download failed for #{new_cask}." if new_cask_installer.download_failed?
 
       started_upgrade = false
       new_artifacts_installed = false
       old_signing_identities = T.let({}, T::Hash[String, T.nilable(Quarantine::SigningIdentity)])
       old_user_approved = T.let({}, T::Hash[String, T::Boolean])
+      old_approved_paths = T.let({}, T::Hash[String, T::Array[String]])
+      old_unquarantined = T.let({}, T::Hash[String, T::Boolean])
 
       begin
         oh1 "Upgrading #{Formatter.identifier(old_cask)}"
@@ -395,20 +424,29 @@ module Cask
         # Start new cask's installation steps
         new_cask_installer.prelude
 
-        if (caveats = new_cask_installer.caveats)
-          puts caveats
-        end
+        new_cask_installer.record_caveats
 
         new_cask_installer.fetch
 
-        if quarantine.nil?
+        # This snapshot reads quarantine metadata, so it needs the same guard as the code below that uses it.
+        if Quarantine.available?
           old_cask.artifacts.grep(Artifact::App).each do |artifact|
-            old_user_approved[artifact.target.to_s] =
-              if artifact.target.exist?
-                Quarantine.user_approved?(artifact.target)
-              else
-                false
-              end
+            user_approved = if artifact.target.exist?
+              Quarantine.user_approved?(artifact.target)
+            else
+              false
+            end
+            old_user_approved[artifact.target.to_s] = user_approved
+            # Only an already approved app has approvals to pass on, so skip the scan otherwise.
+            if user_approved
+              old_approved_paths[artifact.target.to_s] =
+                Quarantine.user_approved_paths(artifact.target)
+            end
+            old_unquarantined[artifact.target.to_s] = if artifact.target.exist?
+              Quarantine.detect(artifact.target).blank?
+            else
+              false
+            end
             old_signing_identities[artifact.target.to_s] = Quarantine.signing_identity(artifact.target)
           end
         end
@@ -424,11 +462,35 @@ module Cask
         new_cask_installer.install_artifacts(predecessor: old_cask)
         new_artifacts_installed = true
 
-        if quarantine.nil? &&
-           Quarantine.available? &&
-           release_app_upgrade_quarantine?(old_cask, new_cask, old_signing_identities, old_user_approved)
-          new_cask.artifacts.grep(Artifact::App).each do |artifact|
-            Quarantine.release!(download_path: artifact.target)
+        if Quarantine.available?
+          case quarantine_release_decision(old_cask, new_cask, old_signing_identities, old_user_approved,
+                                           old_unquarantined)
+          when :release
+            if old_unquarantined.value?(true)
+              odebug "#{new_cask.token} wasn't quarantined so approving the new version to match."
+            end
+            new_cask.artifacts.grep(Artifact::App).each do |artifact|
+              Quarantine.inherit_user_approval!(
+                download_path:  artifact.target,
+                approved_paths: old_approved_paths.fetch(artifact.target.to_s, []),
+              )
+            rescue CaskQuarantineReleaseError => e
+              odebug e
+              opoo "Homebrew couldn't inherit #{new_cask.token}'s quarantine approval so macOS may prompt at " \
+                   "next launch."
+            end
+          when :signer_changed
+            opoo "#{new_cask.token}'s signer changed so macOS may prompt at next launch."
+          when :signer_unverified
+            opoo "Homebrew couldn't verify #{new_cask.token}'s signer so macOS may prompt at next launch."
+          when :unapproved
+            message = "#{new_cask.token} wasn't quarantine approved so not approving now. " \
+                      "macOS may prompt at next launch."
+            if verbose
+              ohai message
+            else
+              odebug message
+            end
           end
         end
 
@@ -437,11 +499,25 @@ module Cask
 
         reopen_apps_after_upgrade(old_cask, new_cask) if quit
       rescue => e
-        new_cask_installer.uninstall_artifacts(successor: old_cask, quit:) if new_artifacts_installed
-        new_cask_installer.purge_versioned_files
-        old_cask_installer.revert_upgrade(predecessor: new_cask) if started_upgrade
+        begin
+          new_cask_installer.uninstall_artifacts(successor: old_cask, quit:) if new_artifacts_installed
+          new_cask_installer.purge_versioned_files
+          old_cask_installer.revert_upgrade(predecessor: new_cask) if started_upgrade
+        rescue => rollback_error
+          opoo "Rolling back the failed upgrade of #{old_cask.token} also failed: " \
+               "#{rollback_error.class}: #{rollback_error.message}"
+          if (rollback_backtrace = rollback_error.backtrace)
+            odebug "Rollback backtrace:", rollback_backtrace
+          end
+        end
         raise e
       end
+
+      # Wait until rollback is no longer possible so failures keep the old
+      # receipt, while successful upgrades can load artifacts next time.
+      tab = Tab.create(new_cask)
+      tab.installed_on_request = old_tab.tabfile.nil? || old_tab.installed_on_request
+      tab.write
 
       end_time = Time.now
       Homebrew.messages.package_installed(new_cask.token, end_time - start_time)

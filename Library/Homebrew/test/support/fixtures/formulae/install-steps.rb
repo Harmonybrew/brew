@@ -1,11 +1,8 @@
-# typed: false
+# typed: strict
 # frozen_string_literal: true
 
 class InstallSteps < Formula
-  # Sorbet type members are mutable by design and cannot be frozen.
-  # rubocop:disable Style/MutableConstant
   Cache = type_template { { fixed: T::Hash[Symbol, T.untyped] } }
-  # rubocop:enable Style/MutableConstant
 
   desc "Formula with structured install steps"
   homepage "https://brew.sh/install-steps"
@@ -14,8 +11,9 @@ class InstallSteps < Formula
   post_install_steps do
     mkdir_p "log/install-steps"
     touch "install-steps/state"
-    mv "move-source", "move-target"
-    move_children "move-children-source", "move-children-target"
-    ln_sf "move-target", "linked-target", source_base: :relative, uninstall: true
+    move "move-source", "move-target"
+    move_contents "move-children-source", "move-children-target"
+    symlink "move-target", "linked-target", source_base: :relative, overwrite: true, remove_on_uninstall: true
+    init_data_dir "lib/install-steps", using: :postgresql
   end
 end

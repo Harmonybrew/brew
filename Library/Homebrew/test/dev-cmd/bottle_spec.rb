@@ -23,6 +23,8 @@ RSpec.describe Homebrew::DevCmd::Bottle do
                     "filename":"#{parameters[:filename]}",
                     "local_filename":"#{parameters[:local_filename]}",
                     "sha256":"#{parameters[:sha256]}"
+                    #{",\"sbom\":#{parameters[:sbom].to_json}" if parameters[:sbom]}
+                    #{",\"tab\":#{parameters[:tab].to_json}" if parameters[:tab]}
                  }
               }
            }
@@ -33,23 +35,83 @@ RSpec.describe Homebrew::DevCmd::Bottle do
 
   it_behaves_like "parseable arguments"
 
-  it "builds a bottle for the given Formula", :integration_test, :needs_network do
-    install_test_formula "testball", build_bottle: true
+  it "does not restore locations when placeholdering fails" do
+    formula = formula("testball") do
+      T.bind(self, T.class_of(Formula))
+      url "https://brew.sh/testball-1.0.tar.gz"
+    end
+    tap = instance_double(
+      Tap,
+      installed?: true,
+      path:       HOMEBREW_REPOSITORY,
+      git_head:   "HEAD",
+      remote:     "https://github.com/Homebrew/homebrew-core",
+    )
+    keg = instance_double(Keg)
+    bottle = described_class.new(["--no-rebuild", formula.name])
+
+    allow(Homebrew).to receive(:install_bundler_gems!)
+    allow(bottle.args.named).to receive(:to_resolved_formulae).with(uniq: false).and_return([formula])
+    allow(formula).to receive_messages(latest_version_installed?: true, tap:, runtime_dependencies: [])
+    allow(Utils::Bottles).to receive(:built_as?).with(formula).and_return(true)
+    allow(Keg).to receive(:new).with(formula.prefix).and_return(keg)
+    allow(keg).to receive(:lock).and_yield
+    allow(keg).to receive(:delete_pyc_files!).and_raise("placeholdering failed")
+    allow(keg).to receive(:replace_placeholders_with_locations).and_raise("restoration ran")
+
+    expect { bottle.run }.to raise_error(RuntimeError, "placeholdering failed")
+  end
+
+  it "builds a bottle for the given Formula", :integration_test do
+    setup_test_formula "testball",
+                       tab_attributes: { built_as_bottle: true, built_prefix: Keg::PREFIX_PLACEHOLDER }
+    formula = Formula["testball"]
 
     # `brew bottle` should not fail with dead symlink
     # https://github.com/Homebrew/legacy-homebrew/issues/49007
-    (HOMEBREW_CELLAR/"testball/0.1").cd do
+    formula.prefix.cd do
       FileUtils.ln_s "not-exist", "symlink"
     end
+    formula.libexec.mkpath
+    (formula.libexec/"raw-prefix").binwrite(
+      "\0#{Array.new(Homebrew::DevCmd::Bottle::MAXIMUM_STRING_MATCHES + 1, formula.libexec.to_s).join("\0")}\0",
+    )
 
     begin
-      expect { brew "bottle", "--no-rebuild", "testball" }
+      expect { brew "bottle", "--no-rebuild", "--json", "testball" }
         .to output(/testball--0\.1.*\.bottle\.tar\.gz/).to_stdout
         .and not_to_output.to_stderr
         .and be_a_success
       expect(HOMEBREW_CELLAR/"testball-bottle.tar").not_to exist
+
+      tag = JSON.parse(Pathname(Dir["testball--0.1*.bottle.json"].fetch(0)).read)
+                .dig("testball", "bottle", "tags").values.fetch(0)
+      expect(tag.fetch("tab")).to include(
+        "changed_files"           => be_an(Array),
+        "linkage_files"           => be_an(Array),
+        "binary_relocation_files" => include("libexec/raw-prefix"),
+        "built_prefix"            => HOMEBREW_PREFIX.to_s,
+      )
+      binary_relocation_diagnostics = tag.fetch("binary_relocation_diagnostics")
+      expect(binary_relocation_diagnostics.size).to eq(Homebrew::DevCmd::Bottle::MAXIMUM_STRING_MATCHES)
+      expect(binary_relocation_diagnostics).to include(
+        include(
+          "path"   => "libexec/raw-prefix",
+          "string" => formula.libexec.to_s,
+          "offset" => be_an(Integer),
+        ),
+      )
+
+      expect { brew "bottle", "--no-rebuild", "--json", "--skip-relocation", "testball" }
+        .to be_a_success
+      skipped_tag = JSON.parse(Pathname(Dir["testball--0.1*.bottle.json"].fetch(0)).read)
+                        .dig("testball", "bottle", "tags").values.fetch(0)
+      expect(skipped_tag.fetch("tab").values_at(
+               "changed_files", "linkage_files", "binary_relocation_files"
+             )).to eq([nil, nil, nil])
     ensure
       FileUtils.rm_f Dir.glob("testball--0.1*.bottle.tar.gz")
+      FileUtils.rm_f Dir.glob("testball--0.1*.bottle.json")
     end
   end
 
@@ -102,6 +164,7 @@ RSpec.describe Homebrew::DevCmd::Bottle do
       FileUtils.rm_f "#{TEST_TMPDIR}/testball-1.0.arm64_big_sur.bottle.json"
       FileUtils.rm_f "#{TEST_TMPDIR}/testball-1.0.catalina.bottle.json"
       FileUtils.rm_f "#{TEST_TMPDIR}/testball-1.0.big_sur.bottle.json"
+      FileUtils.rm_f "#{TEST_TMPDIR}/testball-1.0.arm64_monterey.bottle.json"
     end
 
     it "adds the bottle block to a formula that has none" do
@@ -330,6 +393,7 @@ RSpec.describe Homebrew::DevCmd::Bottle do
               filename:       "testball-1.0.#{tag}.bottle.tar.gz",
               local_filename: "testball--1.0.#{tag}.bottle.tar.gz",
               sha256:,
+              sbom:           { "packages" => [{ "SPDXID" => "SPDXRef-#{tag}" }] },
             )
           end
         end
@@ -353,9 +417,74 @@ RSpec.describe Homebrew::DevCmd::Bottle do
           "local_filename" => "testball--1.0.all.bottle.tar.gz",
           "sha256"         => sha256,
         )
+        expect(all_bottle_tag_hash.dig("sbom", "tags").keys).to contain_exactly("arm64_big_sur", "big_sur")
         expect(all_bottle_tag_hash).not_to have_key("cellar")
         expect(Pathname("testball--1.0.all.bottle.tar.gz")).to exist
       end
+    end
+
+    it "merges when an all bottle cannot be created" do
+      core_tap.path.cd do
+        system "git", "-c", "init.defaultBranch=master", "init"
+        setup_test_formula "testball", bottle_block: <<~RUBY
+
+          bottle do
+            sha256 cellar: :any_skip_relocation, all: "d7b9f4e8bf83608b71fe958a99f19f2e5e68bb2582965d32e41759c24f1aef97"
+          end
+        RUBY
+        system "git", "add", "--all"
+        system "git", "commit", "-m", "testball 0.1"
+      end
+
+      expect do
+        brew "bottle",
+             "--merge",
+             "--write",
+             "--no-commit",
+             "#{TEST_TMPDIR}/testball-1.0.arm64_big_sur.bottle.json",
+             "#{TEST_TMPDIR}/testball-1.0.big_sur.bottle.json",
+             { "GITHUB_EVENT_PATH" => nil }
+      end.to output(/sha256 cellar: :any_skip_relocation, arm64_big_sur:/).to_stdout
+                                                                          .and not_to_output.to_stderr
+                                                                                            .and be_a_success
+
+      formula_contents = (core_tap.path/"Formula/testball.rb").read
+      expect(formula_contents).to include("big_sur:")
+      expect(formula_contents).not_to include("all:")
+    end
+
+    it "does not collapse padded bottles into an all bottle" do
+      core_tap.path.cd do
+        system "git", "-c", "init.defaultBranch=master", "init"
+        setup_test_formula "testball"
+        system "git", "add", "--all"
+        system "git", "commit", "-m", "testball 0.1"
+      end
+
+      sha256 = "8f9aecd233463da6a4ea55f5f88fc5841718c013f3e2a7941350d6130f1dc149"
+      bottle_json_paths = ["arm64_big_sur", "arm64_monterey"].map do |tag|
+        Pathname("#{TEST_TMPDIR}/testball-1.0.#{tag}.bottle.json").tap do |path|
+          path.write stub_hash(
+            name:           "testball",
+            version:        "1.0",
+            path:           "#{core_tap.path}/Formula/testball.rb",
+            cellar:         Homebrew::DEFAULT_MACOS_ARM_CELLAR,
+            os:             tag,
+            filename:       "testball-1.0.#{tag}.bottle.tar.gz",
+            local_filename: "testball--1.0.#{tag}.bottle.tar.gz",
+            sha256:,
+            tab:            { "padded_prefix" => true },
+          )
+        end
+      end
+
+      expect do
+        brew "bottle", "--merge", *bottle_json_paths
+      end.to(
+        output(/\A(?!.* all:)(?=.*sha256 arm64_big_sur:)(?=.*sha256 arm64_monterey:)/m).to_stdout
+          .and(not_to_output.to_stderr)
+          .and(be_a_success),
+      )
     end
   end
 
@@ -582,6 +711,14 @@ RSpec.describe Homebrew::DevCmd::Bottle do
     end
 
     describe "::bottle_output" do
+      it "omits a padded bottle's tag-default cellar" do
+        bottle = BottleSpecification.new
+        bottle.sha256(cellar:      Homebrew::DEFAULT_MACOS_ARM_CELLAR,
+                      arm64_tahoe: "109c0cb581a7b5d84da36d84b221fb9dd0f8a927b3044d82611791c9907e202e")
+
+        expect(homebrew.bottle_output(bottle, nil)).to include("sha256 arm64_tahoe:")
+      end
+
       it "includes a custom root_url" do
         bottle = BottleSpecification.new
         bottle.root_url("https://example.com")

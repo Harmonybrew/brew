@@ -1,4 +1,4 @@
-# typed: false
+# typed: true
 # frozen_string_literal: true
 
 require "download_strategy"
@@ -24,7 +24,7 @@ RSpec.describe CurlDownloadStrategy do
   end
 
   it "parses the opts and sets the corresponding args" do
-    expect(strategy.send(:_curl_args)).to eq(["--user", "download:123456"])
+    expect(strategy._curl_args).to eq(["--user", "download:123456"])
   end
 
   context "with a deferred HOMEBREW_ secret in a header" do
@@ -38,7 +38,8 @@ RSpec.describe CurlDownloadStrategy do
 
     it "does not expand the placeholder outside Downloadable#fetch" do
       expect(header).to include(EnvSensitive::DEFERRED_PLACEHOLDER_PREFIX)
-      expect(strategy.send(:_curl_args)).to include(header)
+      expect(strategy._curl_args).to include(header)
+      expect(strategy._curl_args).to include("--max-redirs", "0")
     end
   end
 
@@ -186,6 +187,32 @@ RSpec.describe CurlDownloadStrategy do
       end
     end
 
+    context "with a deferred HOMEBREW_ secret in a header" do
+      let(:specs) { { headers: [header] } }
+      let(:header) do
+        ENV["HOMEBREW_PRIVATE_TOKEN"] = "glpat-secret"
+        ENV.clear_sensitive_environment_for_eval! { "PRIVATE-TOKEN: #{ENV.fetch("HOMEBREW_PRIVATE_TOKEN", nil)}" }
+      end
+
+      before do
+        strategy.allow_deferred_environment_expansion!
+      end
+
+      after { ENV.delete("HOMEBREW_PRIVATE_TOKEN") }
+
+      it "keeps location handling but refuses redirects while sending caller-supplied headers" do
+        expect(strategy).to receive(:system_command) do |_command, options|
+          if options[:args].include?("PRIVATE-TOKEN: glpat-secret")
+            expect(options[:args]).to include("--location", "--max-redirs", "0")
+          end
+
+          instance_double(SystemCommand::Result, success?: true, stdout: "", assert_success!: nil)
+        end.at_least(:once)
+
+        strategy.fetch
+      end
+    end
+
     context "when a redirect crosses to another host" do
       let(:specs) { { headers: ["PRIVATE-TOKEN: glpat-secret"] } }
 
@@ -254,6 +281,62 @@ RSpec.describe CurlDownloadStrategy do
             .and_return(SystemCommand::Result.new(["curl"], [[:stdout, ""]], status, secrets: []))
 
           strategy.fetch
+        end
+
+        context "when the artifact domain already contains a /v2 path" do
+          let(:artifact_domain) { "https://mirror.example.com/v2/oci" }
+
+          it "does not duplicate the /v2/ API path" do
+            expect(strategy).to receive(:system_command)
+              .with(
+                /curl/,
+                hash_including(args: array_including_cons("https://mirror.example.com/v2/oci/homebrew/core/spec/manifests/0.0")),
+              )
+              .at_least(:once)
+              .and_return(SystemCommand::Result.new(["curl"], [[:stdout, ""]], status, secrets: []))
+
+            strategy.fetch
+          end
+
+          context "with a trailing slash" do
+            let(:artifact_domain) { "https://mirror.example.com/v2/oci/" }
+
+            it "does not duplicate the /v2/ API path" do
+              expect(strategy).to receive(:system_command)
+                .with(
+                  /curl/,
+                  hash_including(args: array_including_cons("https://mirror.example.com/v2/oci/homebrew/core/spec/manifests/0.0")),
+                )
+                .at_least(:once)
+                .and_return(SystemCommand::Result.new(["curl"], [[:stdout, ""]], status, secrets: []))
+
+              strategy.fetch
+            end
+          end
+
+          context "when the artifact domain is unreachable" do
+            let(:failed_status) { instance_double(Process::Status, success?: false, exitstatus: 6, termsig: nil) }
+
+            it "falls back to the original ghcr.io URL" do
+              artifact_url = "https://mirror.example.com/v2/oci/homebrew/core/spec/manifests/0.0"
+
+              # First call: artifact domain URL fails
+              expect(strategy).to receive(:_fetch)
+                .with(url: artifact_url, resolved_url: artifact_url,
+                      timeout: anything)
+                .once
+                .and_raise(ErrorDuringExecution.new(["curl", artifact_url], status: failed_status))
+
+              # Second call: original ghcr.io URL succeeds
+              expect(strategy).to receive(:_fetch)
+                .with(url: url, resolved_url: url,
+                      timeout: anything)
+                .once
+                .and_return(nil)
+
+              strategy.fetch
+            end
+          end
         end
 
         context "when the artifact domain is unreachable" do
@@ -370,7 +453,7 @@ RSpec.describe CurlDownloadStrategy do
     end
 
     context "when content-range has invalid format" do
-      ["invalid-format", "bytes 0-1023", "bytes 0-1023/abc", "bytes 0-1023/", ""].each do |invalid_value|
+      test_each(["invalid-format", "bytes 0-1023", "bytes 0-1023/abc", "bytes 0-1023/", ""]) do |invalid_value|
         context "with value #{invalid_value.inspect}" do
           let(:headers) do
             {

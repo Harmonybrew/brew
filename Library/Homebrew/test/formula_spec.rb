@@ -17,6 +17,7 @@ RSpec.describe Formula do
   alias_matcher :have_changed_alias, :be_alias_changed
 
   alias_matcher :have_option_defined, :be_option_defined
+  alias_matcher :have_fetch_defined, :be_fetch_defined
   alias_matcher :have_post_install_defined, :be_post_install_defined
   alias_matcher :have_test_defined, :be_test_defined
   alias_matcher :pour_bottle, :be_pour_bottle
@@ -147,6 +148,15 @@ RSpec.describe Formula do
     end
   end
 
+  describe ".python_major_minor_version" do
+    it "delegates to Language::Python.major_minor_version" do
+      version = instance_double(Version, "version")
+      expect(Language::Python).to receive(:major_minor_version).with("python3").and_return(version)
+
+      expect(described_class.python_major_minor_version("python3")).to be(version)
+    end
+  end
+
   describe "#versioned_formulae" do
     let(:f) do
       formula "foo" do
@@ -180,9 +190,11 @@ RSpec.describe Formula do
       # don't try to load/fetch gcc/glibc
       allow(DevelopmentTools).to receive_messages(needs_libc_formula?: false, needs_compiler_formula?: false)
 
-      allow(Formulary).to receive(:load_formula_from_path).with(f2.name, f2.path).and_return(f2)
+      allow(Formulary).to receive(:load_formula_from_path)
+        .with(f2.name, f2.path, flags: [], ignore_errors: false).and_return(f2)
       allow(Formulary).to receive(:factory).with(f2.name).and_return(f2)
-      allow(Formulary).to receive(:load_formula_from_path).with(f_full2.name, f_full2.path).and_return(f_full2)
+      allow(Formulary).to receive(:load_formula_from_path)
+        .with(f_full2.name, f_full2.path, flags: [], ignore_errors: false).and_return(f_full2)
       allow(Formulary).to receive(:factory).with(f_full2.name).and_return(f_full2)
       allow(f).to receive(:versioned_formulae_names).and_return([f2.name])
     end
@@ -356,7 +368,8 @@ RSpec.describe Formula do
 
     before do
       [f, f_full, f_versioned, f_versioned_full].each do |formula|
-        allow(Formulary).to receive(:load_formula_from_path).with(formula.name, formula.path).and_return(formula)
+        allow(Formulary).to receive(:load_formula_from_path)
+          .with(formula.name, formula.path, flags: [], ignore_errors: false).and_return(formula)
         allow(Formulary).to receive(:factory).with(formula.name).and_return(formula)
         FileUtils.touch formula.path
       end
@@ -634,8 +647,8 @@ RSpec.describe Formula do
 
   specify "#migration_needed" do
     f = Testball.new("newname")
-    f.instance_variable_set(:@oldnames, ["oldname"])
-    f.instance_variable_set(:@tap, CoreTap.instance)
+    f.oldnames = ["oldname"]
+    f.tap = CoreTap.instance
 
     oldname_prefix = (HOMEBREW_CELLAR/"oldname/2.20")
     newname_prefix = (HOMEBREW_CELLAR/"newname/2.10")
@@ -656,6 +669,17 @@ RSpec.describe Formula do
     newname_prefix.mkpath
 
     expect(f).not_to need_migration
+  end
+
+  specify "#oldnames ignores same-name cask-to-formula migrations" do
+    tap = Tap.fetch("homebrew", "foo")
+    allow(Tap).to receive(:tap_migration_oldnames).with(tap, "same-name-cask")
+                                                  .and_return(["same-name-cask"])
+
+    expect(formula("same-name-cask", tap:) do
+      T.bind(self, T.class_of(Formula))
+      url "https://brew.sh/same-name-cask-1.0.tar.gz"
+    end.oldnames).to be_empty
   end
 
   describe "#latest_version_installed?" do
@@ -911,6 +935,25 @@ RSpec.describe Formula do
     expect(f.class.url).to eq("foo-1.0")
   end
 
+  specify ".homepage with a human browser check" do
+    f = formula do
+      T.bind(self, T.class_of(Formula))
+      homepage "https://brew.sh", browsed: "2026-07-26"
+      url "https://brew.sh/test-1.0.tar.gz"
+    end
+
+    expect(f.homepage_browsed).to eq(Date.new(2026, 7, 26))
+  end
+
+  specify ".homepage requires a URL with a human browser check" do
+    expect do
+      formula do
+        T.bind(self, T.class_of(Formula))
+        homepage browsed: "2026-07-26"
+      end
+    end.to raise_error(ArgumentError, "`browsed` requires a homepage URL")
+  end
+
   specify "spec integration" do
     f = formula do
       T.bind(self, T.class_of(Formula))
@@ -940,7 +983,7 @@ RSpec.describe Formula do
     end
 
     expect(f.active_spec_sym).to eq(:stable)
-    expect(f.send(:active_spec)).to eq(f.stable)
+    expect(f.active_spec).to eq(f.stable)
     expect(f.pkg_version.to_s).to eq("1.0_1")
 
     expect { f.active_spec = :head }.to raise_error(FormulaSpecificationError)
@@ -1118,6 +1161,25 @@ RSpec.describe Formula do
     expect(f2).not_to have_post_install_defined
   end
 
+  specify "#fetch_defined?" do
+    f1 = formula do
+      T.bind(self, T.class_of(Formula))
+      url "foo-1.0"
+
+      def fetch
+        # do nothing
+      end
+    end
+
+    f2 = formula do
+      T.bind(self, T.class_of(Formula))
+      url "foo-1.0"
+    end
+
+    expect(f1).to have_fetch_defined
+    expect(f2).not_to have_fetch_defined
+  end
+
   specify "#run_post_install prevents build tools from reading user configuration" do
     env = {}
     f = formula do
@@ -1127,6 +1189,7 @@ RSpec.describe Formula do
 
     allow(Tab).to receive(:for_formula).with(f).and_return(f.build)
     allow(f).to receive(:post_install) { env = ENV.to_hash }
+    expect(Dir).to receive(:mktmpdir).with("#{f.name}-postinstall-", HOMEBREW_TEMP).and_call_original
 
     f.run_post_install
 
@@ -1140,17 +1203,31 @@ RSpec.describe Formula do
     )
   end
 
+  specify "#run_post_install runs install steps before the remaining hook" do
+    f = formula do
+      T.bind(self, T.class_of(Formula))
+      url "foo-1.0"
+    end
+
+    allow(Tab).to receive(:for_formula).with(f).and_return(f.build)
+    allow(f).to receive_messages(post_install_steps_defined?: true, post_install_defined?: true)
+    expect(f).to receive(:run_post_install_steps).ordered
+    expect(f).to receive(:post_install).ordered
+
+    f.run_post_install
+  end
+
   specify "#post_install_steps" do
     f = formula do
       T.bind(self, T.class_of(Formula))
       url "foo-1.0"
 
       post_install_steps do
-        mkdir_p "log/foo"
-        touch "foo/marker"
-        mv "move-source", "move-target"
-        move_children "children-source", "children-target"
-        ln_s "move-target", "linked-target", source_base: :relative, uninstall: true
+        mkdir_p "log/foo", base: :var
+        touch "foo/marker", base: :var
+        move "move-source", "move-target"
+        move_contents "children-source", "children-target"
+        symlink "move-target", "linked-target", source_base: :relative, remove_on_uninstall: true
       end
     end
 
@@ -1158,12 +1235,13 @@ RSpec.describe Formula do
       { "type" => "mkdir_p", "path" => { "base" => "var", "path" => "log/foo" } },
       { "type" => "touch", "path" => { "base" => "var", "path" => "foo/marker" } },
       {
-        "type"   => "move",
-        "source" => { "base" => "prefix", "path" => "move-source" },
-        "target" => { "base" => "prefix", "path" => "move-target" },
+        "type"      => "move",
+        "source"    => { "base" => "prefix", "path" => "move-source" },
+        "target"    => { "base" => "prefix", "path" => "move-target" },
+        "overwrite" => true,
       },
       {
-        "type"   => "move_children",
+        "type"   => "move_contents",
         "source" => { "base" => "prefix", "path" => "children-source" },
         "target" => { "base" => "prefix", "path" => "children-target" },
       },
@@ -1176,6 +1254,21 @@ RSpec.describe Formula do
     ])
     expect(f.post_install_steps_defined?).to be(true)
     expect(f.to_hash["post_install_steps"]).to eq(f.post_install_steps)
+  end
+
+  specify "#post_install_steps does not default paths to var" do
+    f = formula do
+      T.bind(self, T.class_of(Formula))
+      url "foo-1.0"
+
+      post_install_steps do
+        touch "foo/marker"
+      end
+    end
+
+    expect(f.post_install_steps).to eq([
+      { "type" => "touch", "path" => { "path" => "foo/marker" } },
+    ])
   end
 
   specify "#post_install_steps_defined? with an empty block" do
@@ -1194,12 +1287,12 @@ RSpec.describe Formula do
     expect(f.post_install_steps_defined?).to be(true)
   end
 
-  specify "#post_install_steps_conflict?" do
+  specify "#post_install_steps can coexist with #post_install" do
     f = formula do
       T.bind(self, T.class_of(Formula))
       url "foo-1.0"
 
-      # This intentionally declares no steps to test conflict tracking.
+      # This intentionally declares no steps to test definition tracking.
       # rubocop:disable Lint/EmptyBlock
       post_install_steps do
       end
@@ -1208,15 +1301,17 @@ RSpec.describe Formula do
       def post_install; end
     end
 
-    expect(f.post_install_steps_conflict?).to be(true)
+    expect(f.post_install_steps_defined?).to be(true)
+    expect(f.post_install_defined?).to be(true)
   end
 
   specify "#run_post_install_steps uses the versioned prefix" do
     f = formula "post-install-steps-prefix" do
+      T.bind(self, T.class_of(Formula))
       url "foo-1.0"
 
       post_install_steps do
-        ln_s "source", "linked", source_base: :prefix, target_base: :prefix
+        symlink "source", "linked"
       end
     end
 
@@ -1756,6 +1851,7 @@ RSpec.describe Formula do
 
     it "serialises type and explicit resolves on an external patch" do
       f = formula "foo" do
+        T.bind(self, T.class_of(Formula))
         url "foo-1.0"
         patch do
           url "https://example.com/foo.diff"
@@ -1781,6 +1877,7 @@ RSpec.describe Formula do
 
     it "serialises resolves inferred from url and apply paths" do
       f = formula "foo" do
+        T.bind(self, T.class_of(Formula))
         url "foo-1.0"
         patch do
           url "https://example.com/debian.tar.xz"
@@ -1797,6 +1894,7 @@ RSpec.describe Formula do
 
     it "serialises non-CVE resolves entries with the appropriate issue type" do
       f = formula "foo" do
+        T.bind(self, T.class_of(Formula))
         url "foo-1.0"
         patch do
           url "https://example.com/foo.diff"
@@ -1814,6 +1912,7 @@ RSpec.describe Formula do
 
     it "serialises type on a local file patch" do
       f = formula "foo" do
+        T.bind(self, T.class_of(Formula))
         url "foo-1.0"
         patch do
           file "Patches/foo.diff"
@@ -2008,6 +2107,27 @@ RSpec.describe Formula do
 
       eligible_kegs = f.installed_kegs - [Keg.new(f.prefix("HEAD-111111_1")), Keg.new(f.prefix("0.1"))]
       expect(f.eligible_kegs_for_cleanup.sort_by(&:version)).to eq(eligible_kegs.sort_by(&:version))
+    end
+  end
+
+  describe "#bottle" do
+    it "selects a padded bottle using its tab metadata" do
+      tag = Utils::Bottles.tag
+      f = formula "padded-bottle" do
+        T.bind(self, T.class_of(Formula))
+        url "padded-bottle-1.0"
+
+        bottle do
+          sha256 tag.to_sym => "deadbeef" * 8
+        end
+      end
+      bottle = f.bottle_for_tag(tag)
+      stub_const("HOMEBREW_PREFIX", Pathname("/short"))
+      stub_const("HOMEBREW_CELLAR", HOMEBREW_PREFIX/"Cellar")
+      allow(f).to receive(:bottle_for_tag).with(tag).and_return(bottle)
+      allow(bottle).to receive(:compatible_locations?).and_return(true)
+
+      expect([f.bottle, f.bottled?]).to eq([bottle, true])
     end
   end
 
@@ -2276,7 +2396,7 @@ RSpec.describe Formula do
     end
 
     example "greater same tap installed" do
-      f.instance_variable_set(:@tap, CoreTap.instance)
+      f.tap = CoreTap.instance
       setup_tab_for_prefix(greater_prefix, tap: "homebrew/core")
       expect(f.outdated_kegs).to be_empty
     end
@@ -2287,7 +2407,7 @@ RSpec.describe Formula do
     end
 
     example "outdated same tap installed" do
-      f.instance_variable_set(:@tap, CoreTap.instance)
+      f.tap = CoreTap.instance
       setup_tab_for_prefix(outdated_prefix, tap: "homebrew/core")
       expect(f.outdated_kegs).not_to be_empty
     end
@@ -2373,19 +2493,19 @@ RSpec.describe Formula do
     end
 
     example "outdated same head installed" do
-      f.instance_variable_set(:@tap, CoreTap.instance)
+      f.tap = CoreTap.instance
       setup_tab_for_prefix(head_prefix, tap: "homebrew/core")
       expect(f.outdated_kegs).to be_empty
     end
 
     example "outdated different head installed" do
-      f.instance_variable_set(:@tap, CoreTap.instance)
+      f.tap = CoreTap.instance
       setup_tab_for_prefix(head_prefix, tap: "user/repo")
       expect(f.outdated_kegs).to be_empty
     end
 
     example "outdated mixed taps greater version installed" do
-      f.instance_variable_set(:@tap, CoreTap.instance)
+      f.tap = CoreTap.instance
       setup_tab_for_prefix(outdated_prefix, tap: "homebrew/core")
       setup_tab_for_prefix(greater_prefix, tap: "user/repo")
 
@@ -2398,7 +2518,7 @@ RSpec.describe Formula do
     end
 
     example "outdated mixed taps outdated version installed" do
-      f.instance_variable_set(:@tap, CoreTap.instance)
+      f.tap = CoreTap.instance
 
       extra_outdated_prefix = HOMEBREW_CELLAR/f.name/"1.0"
 
@@ -2415,7 +2535,7 @@ RSpec.describe Formula do
     end
 
     example "outdated same version tap installed" do
-      f.instance_variable_set(:@tap, CoreTap.instance)
+      f.tap = CoreTap.instance
       setup_tab_for_prefix(same_prefix, tap: "homebrew/core")
 
       expect(f.outdated_kegs).to be_empty
@@ -2936,7 +3056,7 @@ RSpec.describe Formula do
       actions.each do |action|
         it "can #{action} network access for #{phase}" do
           f = Class.new(Testball) do
-            send(:"#{action}_network_access!", phase)
+            public_send(:"#{action}_network_access!", phase)
           end
 
           expect(f.network_access_allowed?(phase)).to be(action == "allow")
@@ -2944,16 +3064,32 @@ RSpec.describe Formula do
       end
     end
 
-    actions.each do |action|
+    test_each(actions) do |action|
       it "can #{action} network access for all phases" do
         f = Class.new(Testball) do
-          send(:"#{action}_network_access!")
+          public_send(:"#{action}_network_access!")
         end
 
         PHASES.each do |phase|
           expect(f.network_access_allowed?(phase)).to be(action == "allow")
         end
       end
+    end
+
+    it "denies network access for phases not explicitly allowed" do
+      f = Class.new(Testball) do
+        allow_network_access! [:build, :test]
+      end
+
+      expect(PHASES.to_h { |phase| [phase, f.network_access_allowed?(phase)] })
+        .to eq(build: true, postinstall: false, test: true)
+    end
+
+    it "does not change network access when allowing an invalid phase" do
+      f = Class.new(Testball)
+
+      expect { f.allow_network_access! [:build, :foo] }.to raise_error(ArgumentError)
+      expect(PHASES).to all(satisfy { |phase| f.network_access_allowed?(phase) })
     end
   end
 
@@ -3186,6 +3322,123 @@ RSpec.describe Formula do
     end
   end
 
+  describe "#std_cabal_v2_args" do
+    let(:f) do
+      formula do
+        T.bind(self, T.class_of(Formula))
+        url "foo-1.0"
+      end
+    end
+
+    it "allows changing the installation directory" do
+      expect(f.std_cabal_v2_args(installdir: "/tmp/foo")).to include("--installdir=/tmp/foo")
+    end
+
+    it "excludes installation arguments when `installdir: false`" do
+      expect(f.std_cabal_v2_args(installdir: false)).not_to include(a_string_starting_with("--install"))
+    end
+
+    context "when running on Linux", :needs_linux do
+      it "includes flag for PIE on arm" do
+        allow(Hardware::CPU).to receive(:arm?).and_return(true)
+        expect(f.std_cabal_v2_args).to include("--ghc-option=-pie")
+      end
+
+      it "excludes flag for PIE on non-arm" do
+        allow(Hardware::CPU).to receive(:arm?).and_return(false)
+        expect(f.std_cabal_v2_args).not_to include("--ghc-option=-pie")
+      end
+    end
+  end
+
+  describe "#std_go_args" do
+    let(:f) do
+      formula do
+        T.bind(self, T.class_of(Formula))
+        url "foo-1.0"
+      end
+    end
+
+    it "defaults to stripping binaries" do
+      expect(f.std_go_args).to include("-ldflags=-s -w")
+
+      ldflags = "-X main.version=1.0.0"
+      expect(f.std_go_args(ldflags:)).to include("-ldflags=-s -w #{ldflags}")
+    end
+
+    it "does not strip binaries when building with debug symbols" do
+      allow(ENV).to receive(:debug_symbols?).and_return(true)
+      expect(f.std_go_args).not_to include(a_string_starting_with("-ldflags"))
+
+      ldflags = "-X main.version=1.0.0"
+      expect(f.std_go_args(ldflags:)).to include("-ldflags=#{ldflags}")
+    end
+
+    it "raises an error when provided an invalid ldflags symbol" do
+      expect { f.std_go_args(ldflags: :foo) }.to raise_error(ArgumentError, "Invalid ldflags: :foo")
+    end
+
+    context "with `ldflags: :goreleaser`" do
+      subject(:std_go_args) { f.std_go_args(ldflags: :goreleaser) }
+
+      let(:built_by) { "Homebrew" }
+      let(:commit) { built_by }
+      let(:date) { "2026-01-01T12:00:00Z" }
+      let(:expected_ldflags) do
+        "-s -w " \
+          "-X 'main.version=1.0' " \
+          "-X 'main.commit=#{commit}' " \
+          "-X 'main.date=#{date}' " \
+          "-X 'main.builtBy=#{built_by}'"
+      end
+
+      before { allow(f).to receive(:time).and_return(Time.parse(date)) }
+
+      context "when in a git repository" do
+        let(:buildpath) { mktmpdir }
+        let(:commit) { Utils.popen_read("git", "-C", buildpath, "rev-parse", "HEAD").chomp }
+
+        before { allow(f).to receive(:buildpath).and_return(buildpath) }
+
+        around do |example|
+          buildpath.cd do
+            FileUtils.touch "LICENSE"
+            system "git", "init"
+            system "git", "add", "--all"
+            system "git", "commit", "-m", "Initial commit"
+            example.run
+          end
+        end
+
+        it "uses git commit for main.commit" do
+          expect(std_go_args).to include("-ldflags=#{expected_ldflags}")
+        end
+      end
+
+      context "when not in a git repository and tap is available" do
+        let(:built_by) { "someone" }
+
+        before { allow(f).to receive(:tap).and_return(Tap.fetch(built_by, "repo")) }
+
+        it "uses tap user for main.commit" do
+          expect(std_go_args).to include("-ldflags=#{expected_ldflags}")
+        end
+      end
+
+      context "when not in a git repository and tap is not available" do
+        before { allow(f).to receive(:tap).and_return(nil) }
+
+        it "uses Homebrew for main.commit" do
+          expect(std_go_args).to include("-ldflags=#{expected_ldflags}")
+        end
+      end
+    end
+
+    it "includes a comma-separated list of input tags" do
+      expect(f.std_go_args(tags: %w[foo bar baz])).to include("-tags=foo,bar,baz")
+    end
+  end
+
   describe "#std_pip_args" do
     let(:f) do
       formula do
@@ -3195,15 +3448,36 @@ RSpec.describe Formula do
     end
 
     it "filters packages uploaded within the last day" do
-      allow(Time).to receive(:now).and_return(Time.utc(2026, 4, 4, 12, 0, 0))
+      expect(f.std_pip_args).to include("--uploaded-prior-to=P1D")
+    end
+  end
 
-      expect(f.std_pip_args).to include("--uploaded-prior-to=2026-04-03T12:00:00Z")
+  describe "#std_swift_args" do
+    let(:f) do
+      formula do
+        T.bind(self, T.class_of(Formula))
+        url "foo-1.0"
+      end
+    end
+
+    it "allows controlling parallel jobs" do
+      allow(ENV).to receive(:make_jobs).and_return(5)
+      expect(f.std_swift_args.join(" ")).to include("--jobs 5")
+    end
+
+    it "disables non-writable sandbox path on macOS", :needs_macos do
+      expect(f.std_swift_args).to include("--disable-sandbox")
+    end
+
+    it "includes override for ld shim on Linux", :needs_linux do
+      expect(f.std_swift_args).to include("-use-ld=ld")
     end
   end
 
   describe "#std_zig_args" do
     let(:f) do
       formula do
+        T.bind(self, T.class_of(Formula))
         url "foo-1.0"
       end
     end
@@ -3225,18 +3499,27 @@ RSpec.describe Formula do
   describe "#common_sandbox_env" do
     let(:f) do
       formula do
+        T.bind(self, T.class_of(Formula))
         url "foo-1.0"
       end
     end
 
     it "sets Bundler cooldown for RubyGems dependencies" do
-      expect(f.send(:common_sandbox_env, mktmpdir)[:BUNDLE_COOLDOWN]).to eq("1")
+      expect(f.common_sandbox_env(mktmpdir)[:BUNDLE_COOLDOWN]).to eq("1")
+    end
+
+    it "does not configure Cargo cooldown before stable support" do
+      expect(f.common_sandbox_env(mktmpdir).keys & [
+        :CARGO_REGISTRY_GLOBAL_MIN_PUBLISH_AGE,
+        :CARGO_UNSTABLE_MIN_PUBLISH_AGE,
+        :RUSTC_BOOTSTRAP,
+      ]).to be_empty
     end
 
     it "prevents build tools from reading user configuration" do
       home = mktmpdir
 
-      expect(f.send(:common_sandbox_env, home)).to include(
+      expect(f.common_sandbox_env(home)).to include(
         GIT_CONFIG_GLOBAL:     Utils::Git.no_global_config_file,
         GIT_TERMINAL_PROMPT:   "0",
         GOENV:                 "off",

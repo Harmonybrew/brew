@@ -142,6 +142,11 @@ module Utils
         tab
       end
 
+      sig { returns(String) }
+      def missing_all_bottle_publish_note
+        "publishing without one anyway"
+      end
+
       private
 
       sig { params(bottle_file: Pathname).returns(T::Array[String]) }
@@ -290,6 +295,18 @@ module Utils
         end
       end
 
+      sig { returns(T.nilable(String)) }
+      def padded_prefix
+        if linux?
+          case standardized_arch
+          when :arm64 then Homebrew::LINUX_ARM64_BOTTLE_PREFIX
+          when :x86_64 then Homebrew::LINUX_X86_64_BOTTLE_PREFIX
+          end
+        elsif macos? && standardized_arch == :arm64
+          Homebrew::MACOS_ARM64_BOTTLE_PREFIX
+        end
+      end
+
       private
 
       sig { params(arch: Symbol).returns(Symbol) }
@@ -381,13 +398,6 @@ module Utils
         @tag_specs[tag] if tag
       end
 
-      protected
-
-      sig { returns(T::Hash[Utils::Bottles::Tag, Utils::Bottles::TagSpecification]) }
-      attr_reader :tag_specs
-
-      private
-
       sig { params(tag: Utils::Bottles::Tag, no_older_versions: T::Boolean).returns(T.nilable(Utils::Bottles::Tag)) }
       def find_matching_tag(tag, no_older_versions: false)
         if @tag_specs.key?(tag)
@@ -397,6 +407,11 @@ module Utils
           all if @tag_specs.key?(all)
         end
       end
+
+      protected
+
+      sig { returns(T::Hash[Utils::Bottles::Tag, Utils::Bottles::TagSpecification]) }
+      attr_reader :tag_specs
     end
   end
 end

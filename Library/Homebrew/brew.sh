@@ -3,85 +3,9 @@
 ##### to be able to `source` in shell configurations run quickly.
 #####
 
-case "${MACHTYPE}" in
-  arm64-* | aarch64-*)
-    HOMEBREW_PROCESSOR="arm64"
-    ;;
-  x86_64-*)
-    HOMEBREW_PROCESSOR="x86_64"
-    ;;
-  *)
-    HOMEBREW_PROCESSOR="$(uname -m)"
-    ;;
-esac
-
-case "${OSTYPE}" in
-  darwin*)
-    HOMEBREW_SYSTEM="Darwin"
-    HOMEBREW_MACOS="1"
-    ;;
-  linux*)
-    HOMEBREW_SYSTEM="Linux"
-    HOMEBREW_LINUX="1"
-    ;;
-  *)
-    HOMEBREW_SYSTEM="$(uname -s)"
-    ;;
-esac
-
-# use musl libc check ohos
-OHOS_MUSL_LIBC="/lib/ld-musl-aarch64.so.1"
-if [[ -f "${OHOS_MUSL_LIBC}" ]] && strings ${OHOS_MUSL_LIBC} 2>/dev/null | grep -q "OHOS" &>/dev/null
-then
-  HOMEBREW_PROCESSOR="arm64"
-  HOMEBREW_SYSTEM="Linux"
-  HOMEBREW_OHOS_SYSTEM="ohos"
-  HOMEBREW_LINUX="1"
-  HOMEBREW_OHOS=1
-else
-  echo "not support yet !!!"
-  exit 1 
-fi
-
-HOMEBREW_PHYSICAL_PROCESSOR="${HOMEBREW_PROCESSOR}"
-
-HOMEBREW_MACOS_ARM_DEFAULT_PREFIX="/opt/homebrew"
-HOMEBREW_MACOS_ARM_DEFAULT_REPOSITORY="${HOMEBREW_MACOS_ARM_DEFAULT_PREFIX}"
-HOMEBREW_OHOS_DEFAULT_PREFIX="/storage/Users/currentUser/.harmonybrew"
-HOMEBREW_OHOS_DEFAULT_REPOSITORY="${HOMEBREW_OHOS_DEFAULT_PREFIX}/Homebrew"
-HOMEBREW_LINUX_DEFAULT_PREFIX="/home/linuxbrew/.linuxbrew"
-HOMEBREW_LINUX_DEFAULT_REPOSITORY="${HOMEBREW_LINUX_DEFAULT_PREFIX}/Homebrew"
-HOMEBREW_GENERIC_DEFAULT_PREFIX="/usr/local"
-HOMEBREW_GENERIC_DEFAULT_REPOSITORY="${HOMEBREW_GENERIC_DEFAULT_PREFIX}/Homebrew"
-if [[ -n "${HOMEBREW_MACOS}" && "${HOMEBREW_PROCESSOR}" == "arm64" ]]
-then
-  HOMEBREW_DEFAULT_PREFIX="${HOMEBREW_MACOS_ARM_DEFAULT_PREFIX}"
-  HOMEBREW_DEFAULT_REPOSITORY="${HOMEBREW_MACOS_ARM_DEFAULT_REPOSITORY}"
-elif [[ -n "${HOMEBREW_LINUX}" ]]
-then
-  HOMEBREW_DEFAULT_PREFIX="${HOMEBREW_LINUX_DEFAULT_PREFIX}"
-  HOMEBREW_DEFAULT_REPOSITORY="${HOMEBREW_LINUX_DEFAULT_REPOSITORY}"
-    if [[ -n "${HOMEBREW_OHOS}" ]]
-    then
-      HOMEBREW_DEFAULT_PREFIX="${HOMEBREW_OHOS_DEFAULT_PREFIX}"
-      HOMEBREW_DEFAULT_REPOSITORY="${HOMEBREW_OHOS_DEFAULT_REPOSITORY}"
-    fi
-else
-  HOMEBREW_DEFAULT_PREFIX="${HOMEBREW_GENERIC_DEFAULT_PREFIX}"
-  HOMEBREW_DEFAULT_REPOSITORY="${HOMEBREW_GENERIC_DEFAULT_REPOSITORY}"
-fi
-
-if [[ -n "${HOMEBREW_MACOS}" ]]
-then
-  HOMEBREW_DEFAULT_CACHE="${HOME}/Library/Caches/Homebrew"
-  HOMEBREW_DEFAULT_LOGS="${HOME}/Library/Logs/Homebrew"
-  HOMEBREW_DEFAULT_TEMP="/private/tmp"
-else
-  CACHE_HOME="${HOMEBREW_XDG_CACHE_HOME:-${HOME}/.cache}"
-  HOMEBREW_DEFAULT_CACHE="${CACHE_HOME}/Homebrew"
-  HOMEBREW_DEFAULT_LOGS="${CACHE_HOME}/Homebrew/Logs"
-  HOMEBREW_DEFAULT_TEMP="/storage/Users/currentUser/.tmp"
-fi
+# HOMEBREW_LIBRARY is set by bin/brew
+# shellcheck disable=SC2154
+source "${HOMEBREW_LIBRARY}/Homebrew/utils/os.sh"
 
 realpath() {
   (cd "$1" &>/dev/null && pwd -P)
@@ -135,17 +59,6 @@ fi
 if [[ ! -d "${HOMEBREW_TEMP}" ]]
 then
   mkdir -p "${HOMEBREW_TEMP}"
-fi
-
-# brew shellenv needs HOMEBREW_MACOS_VERSION_NUMERIC
-if [[ -n "${HOMEBREW_MACOS}" ]]
-then
-  HOMEBREW_MACOS_VERSION="$(/usr/bin/sw_vers -productVersion)"
-
-  IFS=. read -r -A MACOS_VERSION_ARRAY < <(printf '%s' "${HOMEBREW_MACOS_VERSION}")
-  printf -v HOMEBREW_MACOS_VERSION_NUMERIC "%02d%02d%02d" "${MACOS_VERSION_ARRAY[@]}"
-
-  unset MACOS_VERSION_ARRAY
 fi
 
 # commands that take a single or no arguments.
@@ -323,146 +236,7 @@ EOS
   fi
 }
 
-# NOTE: The members of the array in the second arg must not have spaces!
-check-array-membership() {
-  local item=$1
-  shift
-
-  if [[ " ${*} " == *" ${item} "* ]]
-  then
-    return 0
-  else
-    return 1
-  fi
-}
-
-# These variables are set from various Homebrew scripts.
-# shellcheck disable=SC2154
-auto-update() {
-  [[ -z "${HOMEBREW_HELP}" ]] || return
-  [[ -z "${HOMEBREW_NO_AUTO_UPDATE}" ]] || return
-  [[ -z "${HOMEBREW_AUTO_UPDATING}" ]] || return
-  [[ -z "${HOMEBREW_UPDATE_AUTO}" ]] || return
-  [[ -z "${HOMEBREW_AUTO_UPDATE_CHECKED}" ]] || return
-  # Worktrees may share Git metadata with another checkout, so skip background updates.
-  [[ ! -f "${HOMEBREW_REPOSITORY}/.git" ]] || return
-
-  # If we've checked for updates, we don't need to check again.
-  export HOMEBREW_AUTO_UPDATE_CHECKED="1"
-
-  if [[ -n "${HOMEBREW_AUTO_UPDATE_COMMAND}" ]]
-  then
-    export HOMEBREW_AUTO_UPDATING="1"
-
-    # Look for commands that may be referring to a formula/cask in a specific
-    # 3rd-party tap so they can be auto-updated more often (as they do not get
-    # their data from the API).
-    AUTO_UPDATE_TAP_COMMANDS=(
-      install
-      outdated
-      upgrade
-    )
-    if check-array-membership "${HOMEBREW_COMMAND}" "${AUTO_UPDATE_TAP_COMMANDS[@]}"
-    then
-      for arg in "$@"
-      do
-        if [[ "${arg}" == */*/* ]] && [[ "${arg}" != Homebrew/* ]] && [[ "${arg}" != homebrew/* ]]
-        then
-
-          HOMEBREW_AUTO_UPDATE_TAP="1"
-          break
-        fi
-      done
-    fi
-
-    # When auto-updating before a zero-argument `brew upgrade` or `brew outdated`,
-    # that command lists the outdated packages itself so skip doing so here too.
-    # Two-way sync: `dump` in `Library/Homebrew/cmd/update_report/reporter_hub.rb`.
-    if [[ "${HOMEBREW_COMMAND}" == "upgrade" || "${HOMEBREW_COMMAND}" == "outdated" ]]
-    then
-      HOMEBREW_AUTO_UPDATE_SKIP_OUTDATED="1"
-      for arg in "${@:2}"
-      do
-        [[ "${arg}" == -* ]] && continue
-        HOMEBREW_AUTO_UPDATE_SKIP_OUTDATED=""
-        break
-      done
-      [[ -n "${HOMEBREW_AUTO_UPDATE_SKIP_OUTDATED}" ]] && export HOMEBREW_AUTO_UPDATE_SKIP_OUTDATED
-    fi
-
-    if [[ -z "${HOMEBREW_AUTO_UPDATE_SECS}" ]]
-    then
-      if [[ -n "${HOMEBREW_NO_INSTALL_FROM_API}" || -n "${HOMEBREW_AUTO_UPDATE_TAP}" ]]
-      then
-        # 5 minutes
-        HOMEBREW_AUTO_UPDATE_SECS="300"
-      elif [[ -n "${HOMEBREW_DEV_CMD_RUN}" ]]
-      then
-        # 1 hour
-        HOMEBREW_AUTO_UPDATE_SECS="3600"
-      else
-        # 24 hours
-        HOMEBREW_AUTO_UPDATE_SECS="86400"
-      fi
-    fi
-
-    repo_fetch_heads=("${HOMEBREW_REPOSITORY}/.git/FETCH_HEAD")
-    # We might have done an auto-update recently, but not a core/cask clone auto-update.
-    # So we check the core/cask clone FETCH_HEAD too.
-    if [[ -n "${HOMEBREW_AUTO_UPDATE_CORE_TAP}" && -d "${HOMEBREW_CORE_REPOSITORY}/.git" ]]
-    then
-      repo_fetch_heads+=("${HOMEBREW_CORE_REPOSITORY}/.git/FETCH_HEAD")
-    fi
-    if [[ -n "${HOMEBREW_AUTO_UPDATE_CASK_TAP}" && -d "${HOMEBREW_CASK_REPOSITORY}/.git" ]]
-    then
-      repo_fetch_heads+=("${HOMEBREW_CASK_REPOSITORY}/.git/FETCH_HEAD")
-    fi
-
-    # Skip auto-update if all of the selected repositories have been checked in the
-    # last $HOMEBREW_AUTO_UPDATE_SECS.
-    needs_auto_update=
-    now="$(date +%s)"
-    for repo_fetch_head in "${repo_fetch_heads[@]}"
-    do
-      if [[ ! -f "${repo_fetch_head}" ]]
-      then
-        needs_auto_update=1
-        break
-      fi
-      repo_fetch_head_mtime="$(stat -c %Y "${repo_fetch_head}" 2>/dev/null)"
-      if [[ -z "${repo_fetch_head_mtime}" ]] ||
-         [[ "${repo_fetch_head_mtime}" -gt "${now}" ]] ||
-         (( (now - repo_fetch_head_mtime) >= HOMEBREW_AUTO_UPDATE_SECS ))
-      then
-        needs_auto_update=1
-        break
-      fi
-    done
-    if [[ -z "${needs_auto_update}" ]]
-    then
-      unset HOMEBREW_AUTO_UPDATE_SKIP_OUTDATED
-      return
-    fi
-
-    brew update --auto-update
-
-    unset HOMEBREW_AUTO_UPDATING
-    unset HOMEBREW_AUTO_UPDATE_TAP
-    unset HOMEBREW_AUTO_UPDATE_SKIP_OUTDATED
-
-    if [[ $# -gt 0 ]]
-    then
-      # exec a new process to set any new environment variables.
-      exec "${HOMEBREW_BREW_FILE}" "$@"
-    fi
-  fi
-
-  unset AUTO_UPDATE_COMMANDS
-  unset AUTO_UPDATE_CORE_TAP_COMMANDS
-  unset AUTO_UPDATE_CASK_TAP_COMMANDS
-  unset HOMEBREW_AUTO_UPDATE_CORE_TAP
-  unset HOMEBREW_AUTO_UPDATE_CASK_TAP
-}
+source "${HOMEBREW_LIBRARY}/Homebrew/utils/auto-update.sh"
 
 # Only `brew update-if-needed` should be handled here.
 # We want it as fast as possible but it needs auto-update() defined above.
@@ -492,34 +266,7 @@ then
   export HOMEBREW_COLOR="1"
 fi
 
-# Force UTF-8 to avoid encoding issues for users with broken locale settings.
-if [[ -n "${HOMEBREW_MACOS}" ]]
-then
-  if [[ "$(locale charmap)" != "UTF-8" ]]
-  then
-    export LC_ALL="en_US.UTF-8"
-  fi
-elif [[ -n "${HOMEBREW_OHOS}" ]]
-then
-  export LC_ALL="en_US.UTF-8"
-else
-  if ! command -v locale >/dev/null
-  then
-    export LC_ALL=C
-  elif [[ "$(locale charmap)" != "UTF-8" ]]
-  then
-    locales="$(locale -a)"
-    c_utf_regex='\bC\.(utf8|UTF-8)\b'
-    en_us_regex='\ben_US\.(utf8|UTF-8)\b'
-    utf_regex='\b[a-z][a-z]_[A-Z][A-Z]\.(utf8|UTF-8)\b'
-    if [[ ${locales} =~ ${c_utf_regex} || ${locales} =~ ${en_us_regex} || ${locales} =~ ${utf_regex} ]]
-    then
-      export LC_ALL="${BASH_REMATCH[0]}"
-    else
-      export LC_ALL=C
-    fi
-  fi
-fi
+setup-locale
 
 #####
 ##### odie as quickly as possible.
@@ -554,86 +301,12 @@ export USER="${USER:-$(id -un)}"
 # Higher depths mean this command was invoked by another Homebrew command.
 export HOMEBREW_COMMAND_DEPTH="$((HOMEBREW_COMMAND_DEPTH + 1))"
 
-setup_curl() {
-  # This is set by the user environment.
-  # shellcheck disable=SC2154
-  HOMEBREW_BREWED_CURL_PATH="${HOMEBREW_PREFIX}/opt/curl/bin/curl"
-  if [[ -n "${HOMEBREW_FORCE_BREWED_CURL}" && -x "${HOMEBREW_BREWED_CURL_PATH}" ]] &&
-     "${HOMEBREW_BREWED_CURL_PATH}" --version &>/dev/null
-  then
-    HOMEBREW_CURL="${HOMEBREW_BREWED_CURL_PATH}"
-  elif [[ -n "${HOMEBREW_CURL_PATH}" ]]
-  then
-    HOMEBREW_CURL="${HOMEBREW_CURL_PATH}"
-  else
-    HOMEBREW_CURL="curl"
-  fi
-}
-
-setup_git() {
-  # This is set by the user environment.
-  # shellcheck disable=SC2154
-  if [[ -n "${HOMEBREW_FORCE_BREWED_GIT}" && -x "${HOMEBREW_PREFIX}/opt/git/bin/git" ]] &&
-     "${HOMEBREW_PREFIX}/opt/git/bin/git" --version &>/dev/null
-  then
-    HOMEBREW_GIT="${HOMEBREW_PREFIX}/opt/git/bin/git"
-  elif [[ -n "${HOMEBREW_GIT_PATH}" ]]
-  then
-    HOMEBREW_GIT="${HOMEBREW_GIT_PATH}"
-  else
-    HOMEBREW_GIT="${HOMEBREW_VENDOR_GIT_PATH:-git}"
-  fi
-}
+source "${HOMEBREW_LIBRARY}/Homebrew/utils/curl.sh"
+source "${HOMEBREW_LIBRARY}/Homebrew/utils/git.sh"
 
 setup_git
-
-GIT_DESCRIBE_CACHE="${HOMEBREW_REPOSITORY}/.git/describe-cache"
-GIT_REVISION=$("${HOMEBREW_GIT}" -C "${HOMEBREW_REPOSITORY}" rev-parse HEAD 2>/dev/null)
-
-# safe fallback in case git rev-parse fails e.g. if this is not considered a safe git directory
-if [[ -z "${GIT_REVISION}" ]]
-then
-  read -r GIT_HEAD 2>/dev/null <"${HOMEBREW_REPOSITORY}/.git/HEAD"
-  if [[ "${GIT_HEAD}" == "ref: refs/heads/main" ]]
-  then
-    read -r GIT_REVISION 2>/dev/null <"${HOMEBREW_REPOSITORY}/.git/refs/heads/main"
-  elif [[ "${GIT_HEAD}" == "ref: refs/heads/stable" ]]
-  then
-    read -r GIT_REVISION 2>/dev/null <"${HOMEBREW_REPOSITORY}/.git/refs/heads/stable"
-  fi
-  unset GIT_HEAD
-fi
-
-if [[ -n "${GIT_REVISION}" ]]
-then
-  GIT_DESCRIBE_CACHE_FILE="${GIT_DESCRIBE_CACHE}/${GIT_REVISION}"
-  if [[ -r "${GIT_DESCRIBE_CACHE_FILE}" ]] && "${HOMEBREW_GIT}" -C "${HOMEBREW_REPOSITORY}" diff --quiet --no-ext-diff 2>/dev/null
-  then
-    read -r GIT_DESCRIBE_CACHE_HOMEBREW_VERSION <"${GIT_DESCRIBE_CACHE_FILE}"
-    if [[ -n "${GIT_DESCRIBE_CACHE_HOMEBREW_VERSION}" && "${GIT_DESCRIBE_CACHE_HOMEBREW_VERSION}" != *"-dirty" ]]
-    then
-      HOMEBREW_VERSION="${GIT_DESCRIBE_CACHE_HOMEBREW_VERSION}"
-    fi
-    unset GIT_DESCRIBE_CACHE_HOMEBREW_VERSION
-  fi
-
-  if [[ -z "${HOMEBREW_VERSION}" ]]
-  then
-    HOMEBREW_VERSION="$("${HOMEBREW_GIT}" -C "${HOMEBREW_REPOSITORY}" describe --tags --dirty --abbrev=7 2>/dev/null)"
-    # Don't output any permissions errors here. The user may not have write
-    # permissions to the cache but we don't care because it's an optional
-    # performance improvement.
-    rm -rf "${GIT_DESCRIBE_CACHE}" 2>/dev/null
-    mkdir -p "${GIT_DESCRIBE_CACHE}" 2>/dev/null
-    echo "${HOMEBREW_VERSION}" | tee "${GIT_DESCRIBE_CACHE_FILE}" &>/dev/null
-  fi
-  unset GIT_DESCRIBE_CACHE_FILE
-else
-  # Don't care about permission errors here either.
-  rm -rf "${GIT_DESCRIBE_CACHE}" 2>/dev/null
-fi
-unset GIT_REVISION
-unset GIT_DESCRIBE_CACHE
+read-homebrew-git-config
+set-homebrew-version-from-git
 
 HOMEBREW_USER_AGENT_VERSION="${HOMEBREW_VERSION}"
 if [[ -z "${HOMEBREW_VERSION}" ]]
@@ -693,139 +366,10 @@ HOMEBREW_MACOS_NEWEST_SUPPORTED="26"
 HOMEBREW_MACOS_OLDEST_SUPPORTED="14"
 HOMEBREW_MACOS_OLDEST_ALLOWED="10.15"
 
-if [[ -n "${HOMEBREW_MACOS}" ]]
-then
-  HOMEBREW_PRODUCT="Homebrew"
-  HOMEBREW_SYSTEM="Macintosh"
-  [[ "${HOMEBREW_PROCESSOR}" == "x86_64" ]] && HOMEBREW_PROCESSOR="Intel"
-  # Don't change this from Mac OS X to match what macOS itself does in Safari
-  HOMEBREW_OS_USER_AGENT_VERSION="Mac OS X ${HOMEBREW_MACOS_VERSION}"
+setup-os-details
+check-curl-version
+check-git-version
 
-  if [[ "$(sysctl -n hw.optional.arm64 2>/dev/null)" == "1" ]]
-  then
-    # used in vendor-install.sh and update.sh
-    # shellcheck disable=SC2034
-    HOMEBREW_PHYSICAL_PROCESSOR="arm64"
-  fi
-
-  IFS=. read -r -A MACOS_VERSION_ARRAY < <(printf '%s' "${HOMEBREW_MACOS_OLDEST_ALLOWED}")
-  printf -v HOMEBREW_MACOS_OLDEST_ALLOWED_NUMERIC "%02d%02d%02d" "${MACOS_VERSION_ARRAY[@]}"
-
-  unset MACOS_VERSION_ARRAY
-
-  # Don't include minor versions for Big Sur and later.
-  if [[ "${HOMEBREW_MACOS_VERSION_NUMERIC}" -gt "110000" ]]
-  then
-    HOMEBREW_OS_VERSION="macOS ${HOMEBREW_MACOS_VERSION%.*}"
-  else
-    HOMEBREW_OS_VERSION="macOS ${HOMEBREW_MACOS_VERSION}"
-  fi
-
-  # Refuse to run on pre-Catalina
-  # odisabled: remove support for Catalina September (or later) 2026
-  if [[ "${HOMEBREW_MACOS_VERSION_NUMERIC}" -lt "${HOMEBREW_MACOS_OLDEST_ALLOWED_NUMERIC}" ]]
-  then
-    printf "ERROR: Your version of macOS (%s) is too old to run Homebrew!\\n" "${HOMEBREW_MACOS_VERSION}" >&2
-    if [[ "${HOMEBREW_MACOS_VERSION_NUMERIC}" -lt "100700" ]]
-    then
-      printf "         For 10.4 - 10.6 support see: https://github.com/mistydemeo/tigerbrew\\n" >&2
-    else
-      printf "         For 10.5 - %s support see: https://www.macports.org\\n" "${HOMEBREW_MACOS_VERSION}" >&2
-    fi
-    printf "\\n" >&2
-  fi
-
-  # The system libressl has a bug before macOS 10.15.6 where it incorrectly handles expired roots.
-  if [[ -z "${HOMEBREW_SYSTEM_CURL_TOO_OLD}" && "${HOMEBREW_MACOS_VERSION_NUMERIC}" -lt "101506" ]]
-  then
-    HOMEBREW_SYSTEM_CA_CERTIFICATES_TOO_OLD="1"
-    HOMEBREW_FORCE_BREWED_CA_CERTIFICATES="1"
-  fi
-
-  # Some Git versions are too old for some Homebrew functionality we rely on.
-  HOMEBREW_MINIMUM_GIT_VERSION="2.14.3"
-else
-  if [[ -r "/proc/cpuinfo" ]] &&
-     [[ "${HOMEBREW_PROCESSOR}" == "x86_64" ]]
-  then
-    if ! grep -qE '^(flags|Features).*\bssse3\b' /proc/cpuinfo
-    then
-      odie "Homebrew's x86_64 support on Linux requires a CPU with SSSE3 support!"
-    fi
-  fi
-
-  HOMEBREW_PRODUCT="${HOMEBREW_SYSTEM}brew"
-  # Don't try to follow /etc/os-release
-  # shellcheck disable=SC1091,SC2154
-  [[ -n "${HOMEBREW_LINUX}" ]] && [[ -z "${HOMEBREW_OHOS}" ]] && HOMEBREW_OS_VERSION="$(source /etc/os-release && echo "${PRETTY_NAME}")"
-  : "${HOMEBREW_OS_VERSION:=$(uname -r)}"
-  HOMEBREW_OS_USER_AGENT_VERSION="${HOMEBREW_OS_VERSION}"
-
-  # Ensure the system Curl is a version that supports modern HTTPS certificates.
-  HOMEBREW_MINIMUM_CURL_VERSION="7.41.0"
-
-  curl_version_output="$(${HOMEBREW_CURL} --version 2>/dev/null)"
-  curl_name_and_version="${curl_version_output%% \(*}"
-  curl_version="${curl_name_and_version#curl }"
-  if [[ "$(numeric "${curl_version}")" -lt "$(numeric "${HOMEBREW_MINIMUM_CURL_VERSION}")" ]]
-  then
-    message="Please update your system curl or set HOMEBREW_CURL_PATH to a newer version.
-Minimum required version: ${HOMEBREW_MINIMUM_CURL_VERSION}
-Your curl version: ${curl_version}
-Your curl executable: $(whence -p "${HOMEBREW_CURL}")"
-
-    if [[ -z ${HOMEBREW_CURL_PATH} ]]
-    then
-      HOMEBREW_SYSTEM_CURL_TOO_OLD=1
-      HOMEBREW_FORCE_BREWED_CURL=1
-      if [[ -z ${HOMEBREW_CURL_WARNING} ]]
-      then
-        onoe "${message}"
-        HOMEBREW_CURL_WARNING=1
-      fi
-    else
-      odie "${message}"
-    fi
-  fi
-
-  # Ensure the system Git is at or newer than the minimum required version.
-  # Git 2.7.4 is the version of git on Ubuntu 16.04 LTS (Xenial Xerus).
-  HOMEBREW_MINIMUM_GIT_VERSION="2.7.0"
-  git_version_output="$(${HOMEBREW_GIT} --version 2>/dev/null)"
-
-  # $extra is intentionally discarded.
-  # shellcheck disable=SC2034
-  IFS='.' read -r major minor micro build extra < <(printf '%s' "${git_version_output##* }")
-  if [[ "$(numeric "${major}.${minor}.${micro}.${build}")" -lt "$(numeric "${HOMEBREW_MINIMUM_GIT_VERSION}")" ]]
-  then
-    message="Please update your system Git or set HOMEBREW_GIT_PATH to a newer version.
-Minimum required version: ${HOMEBREW_MINIMUM_GIT_VERSION}
-        Your Git version: ${major}.${minor}.${micro}.${build}
-     Your Git executable: $(unset git && type -p "${HOMEBREW_GIT}")"
-    if [[ -z ${HOMEBREW_GIT_PATH} ]]
-    then
-      HOMEBREW_FORCE_BREWED_GIT="1"
-      if [[ -z ${HOMEBREW_GIT_WARNING} ]]
-      then
-        onoe "${message}"
-        HOMEBREW_GIT_WARNING=1
-      fi
-    else
-      odie "${message}"
-    fi
-  fi
-
-  HOMEBREW_LINUX_MINIMUM_GLIBC_VERSION="2.13"
-fi
-
-setup_ca_certificates() {
-  if [[ -n "${HOMEBREW_FORCE_BREWED_CA_CERTIFICATES}" && -f "${HOMEBREW_PREFIX}/etc/ca-certificates/cert.pem" ]]
-  then
-    export SSL_CERT_FILE="${HOMEBREW_PREFIX}/etc/ca-certificates/cert.pem"
-    export GIT_SSL_CAINFO="${HOMEBREW_PREFIX}/etc/ca-certificates/cert.pem"
-    export GIT_SSL_CAPATH="${HOMEBREW_PREFIX}/etc/ca-certificates"
-  fi
-}
 setup_ca_certificates
 
 # Redetermine curl and git paths as we may have forced some options above.
@@ -846,15 +390,7 @@ then
   unset HOMEBREW_BOTTLE_DOMAIN
 fi
 
-HOMEBREW_USER_AGENT="${HOMEBREW_PRODUCT}/${HOMEBREW_USER_AGENT_VERSION} (${HOMEBREW_SYSTEM}; ${HOMEBREW_PROCESSOR} ${HOMEBREW_OS_USER_AGENT_VERSION})"
-curl_version_output="$(curl --version 2>/dev/null)"
-curl_name_and_version="${curl_version_output%% \(*}"
-HOMEBREW_USER_AGENT_CURL="${HOMEBREW_USER_AGENT} ${curl_name_and_version// //}"
-
-# Timeout values to check for dead connections
-# We don't use --max-time to support slow connections
-HOMEBREW_CURL_SPEED_LIMIT=100
-HOMEBREW_CURL_SPEED_TIME=5
+setup-user-agents
 
 export HOMEBREW_HELP_MESSAGE
 export HOMEBREW_VERSION
@@ -862,9 +398,6 @@ export HOMEBREW_MACOS_ARM_DEFAULT_PREFIX
 export HOMEBREW_LINUX_DEFAULT_PREFIX
 export HOMEBREW_GENERIC_DEFAULT_PREFIX
 export HOMEBREW_DEFAULT_PREFIX
-export HOMEBREW_MACOS_ARM_DEFAULT_REPOSITORY
-export HOMEBREW_LINUX_DEFAULT_REPOSITORY
-export HOMEBREW_GENERIC_DEFAULT_REPOSITORY
 export HOMEBREW_DEFAULT_REPOSITORY
 export HOMEBREW_DEFAULT_CACHE
 export HOMEBREW_CACHE
@@ -887,7 +420,6 @@ export HOMEBREW_MINIMUM_GIT_VERSION
 export HOMEBREW_LINUX_MINIMUM_GLIBC_VERSION
 export HOMEBREW_PHYSICAL_PROCESSOR
 export HOMEBREW_PROCESSOR
-export HOMEBREW_PRODUCT
 export HOMEBREW_OS_VERSION
 export HOMEBREW_MACOS_VERSION
 export HOMEBREW_MACOS_VERSION_NUMERIC
@@ -1006,9 +538,8 @@ fi
 # This makes them behave like HOMEBREW_DEVELOPERs for brew update.
 if [[ -z "${HOMEBREW_DEVELOPER}" ]]
 then
-  export HOMEBREW_GIT_CONFIG_FILE="${HOMEBREW_REPOSITORY}/.git/config"
-  HOMEBREW_GIT_CONFIG_DEVELOPERMODE="$(git config --file="${HOMEBREW_GIT_CONFIG_FILE}" --get homebrew.devcmdrun 2>/dev/null)"
-  if [[ "${HOMEBREW_GIT_CONFIG_DEVELOPERMODE}" == "true" ]]
+  export HOMEBREW_GIT_CONFIG_FILE
+  if [[ "${HOMEBREW_GIT_CONFIG_DEVCMDRUN}" == "true" ]]
   then
     export HOMEBREW_DEV_CMD_RUN="1"
   fi
@@ -1017,50 +548,7 @@ then
   unset HOMEBREW_RUBY_WARNINGS
 fi
 
-unset HOMEBREW_AUTO_UPDATE_COMMAND
-
-# Check for commands that should call `brew update --auto-update` first.
-AUTO_UPDATE_COMMANDS=(
-  install
-  outdated
-  upgrade
-  bundle
-  release
-)
-if check-array-membership "${HOMEBREW_COMMAND}" "${AUTO_UPDATE_COMMANDS[@]}" ||
-   [[ "${HOMEBREW_COMMAND}" == "tap" && "${HOMEBREW_ARG_COUNT}" -gt 1 ]]
-then
-  export HOMEBREW_AUTO_UPDATE_COMMAND="1"
-fi
-
-# Check for commands that should auto-update the homebrew-core tap.
-AUTO_UPDATE_CORE_TAP_COMMANDS=(
-  bump
-  bump-formula-pr
-)
-if check-array-membership "${HOMEBREW_COMMAND}" "${AUTO_UPDATE_CORE_TAP_COMMANDS[@]}"
-then
-  export HOMEBREW_AUTO_UPDATE_COMMAND="1"
-  export HOMEBREW_AUTO_UPDATE_CORE_TAP="1"
-elif [[ -z "${HOMEBREW_AUTO_UPDATING}" ]]
-then
-  unset HOMEBREW_AUTO_UPDATE_CORE_TAP
-fi
-
-# Check for commands that should auto-update the homebrew-cask tap.
-AUTO_UPDATE_CASK_TAP_COMMANDS=(
-  bump
-  bump-cask-pr
-  bump-unversioned-casks
-)
-if check-array-membership "${HOMEBREW_COMMAND}" "${AUTO_UPDATE_CASK_TAP_COMMANDS[@]}"
-then
-  export HOMEBREW_AUTO_UPDATE_COMMAND="1"
-  export HOMEBREW_AUTO_UPDATE_CASK_TAP="1"
-elif [[ -z "${HOMEBREW_AUTO_UPDATING}" ]]
-then
-  unset HOMEBREW_AUTO_UPDATE_CASK_TAP
-fi
+setup-auto-update
 
 if [[ -z "${HOMEBREW_RUBY_WARNINGS}" ]]
 then
@@ -1115,10 +603,14 @@ then
   :
 fi
 
+# Keep in sync with `Homebrew::DevCmd::Tests#setup_environment!`.
+if [[ -n "${HOMEBREW_TESTS_NO_SORBET_RUNTIME}" ]]
+then
+  unset HOMEBREW_SORBET_RUNTIME HOMEBREW_SORBET_RECURSIVE
 # Only enable runtime typechecking for commands where correctness matters more
 # than performance.
-if [[ "${HOMEBREW_COMMAND}" == "test" || "${HOMEBREW_COMMAND}" == "test-bot" ||
-      "${HOMEBREW_COMMAND}" == "tests" ]]
+elif [[ "${HOMEBREW_COMMAND}" == "test" || "${HOMEBREW_COMMAND}" == "test-bot" ||
+        "${HOMEBREW_COMMAND}" == "tests" ]]
 then
   export HOMEBREW_SORBET_RUNTIME="1"
 fi

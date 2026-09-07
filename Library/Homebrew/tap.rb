@@ -18,10 +18,7 @@ class Tap
   extend Utils::Output::Mixin
   include Utils::Output::Mixin
 
-  # Sorbet type members are mutable by design and cannot be frozen.
-  # rubocop:disable Style/MutableConstant
   Cache = type_template { { fixed: T::Hash[T.any(String, Symbol), T.untyped] } }
-  # rubocop:enable Style/MutableConstant
 
   HOMEBREW_TAP_CASK_RENAMES_FILE = "cask_renames.json"
   private_constant :HOMEBREW_TAP_CASK_RENAMES_FILE
@@ -40,7 +37,7 @@ class Tap
   HOMEBREW_TAP_STYLE_EXCEPTIONS_DIR = "style_exceptions"
   private_constant :HOMEBREW_TAP_STYLE_EXCEPTIONS_DIR
 
-  HOMEBREW_TAP_JSON_FILES = T.let(%W[
+  HOMEBREW_TAP_JSON_FILES = %W[
     #{HOMEBREW_TAP_FORMULA_RENAMES_FILE}
     #{HOMEBREW_TAP_CASK_RENAMES_FILE}
     #{HOMEBREW_TAP_MIGRATIONS_FILE}
@@ -48,15 +45,15 @@ class Tap
     #{HOMEBREW_TAP_DISABLED_NEW_USR_LOCAL_RELOCATION_FORMULAE_FILE}
     #{HOMEBREW_TAP_AUDIT_EXCEPTIONS_DIR}/*.json
     #{HOMEBREW_TAP_STYLE_EXCEPTIONS_DIR}/*.json
-  ].freeze, T::Array[String])
+  ].freeze
 
   class InvalidNameError < ArgumentError; end
 
   # Fetch a {Tap} by name.
   #
   # @api public
-  sig { params(user: String, repository: String).returns(Tap) }
-  def self.fetch(user, repository = T.unsafe(nil))
+  sig { params(user: String, repository: T.nilable(String)).returns(Tap) }
+  def self.fetch(user, repository = nil)
     user, repository = user.split("/", 2) if repository.nil?
 
     if [user, repository].any? { |part| part.nil? || part.include?("/") }
@@ -64,6 +61,7 @@ class Tap
     end
 
     user = T.must(user)
+    repository = T.must(repository)
 
     # We special case homebrew and linuxbrew so that users don't have to shift in a terminal.
     user = user.capitalize if ["harmonybrew", "linuxbrew"].include?(user)
@@ -144,8 +142,9 @@ class Tap
 
   # Hosts where a `.git` suffix and trailing slashes are known not to change which repository a
   # remote identifies, so we can safely strip them. We don't assume this for arbitrary hosts
-  # (including self-hosted GitLab and GitHub Enterprise) where `repo.git` and `repo` may differ.
-  NORMALIZE_REMOTE_HOSTS = %w[github.com gitlab.com].freeze
+  # (including self-hosted GitLab, Forgejo, and GitHub Enterprise) where `repo.git` and `repo`
+  # may differ.
+  NORMALIZE_REMOTE_HOSTS = %w[codeberg.org github.com gitlab.com].freeze
 
   # An optional RFC 3986-ish `scheme://` (e.g. `https://`, `ssh://` or `git+https://`) followed by
   # optional `user@` userinfo: the part of a remote URL that can precede the host.
@@ -591,8 +590,7 @@ class Tap
       clear_cache
     end
 
-    # `--` guards against a redirect value that begins with `-` being treated as a `git` option.
-    safe_system "git", "-C", path, "remote", "set-url", "origin", "--", redirected_remote
+    safe_system "git", "-C", path, "remote", "set-url", "origin", "--end-of-options", redirected_remote
     clear_cache
     Tap.clear_cache
 
@@ -615,9 +613,12 @@ class Tap
   def git_command!(args, chdir: nil)
     require "system_command"
 
+    # Disable Git hooks (e.g. a `core.hooksPath` set by `git lfs install`),
+    # which can break tap Git operations.
+    # Keep in sync with the `git` wrappers in cmd/update.sh and cmd/update-reset.sh.
+    args = ["-c", "core.hooksPath=#{File::NULL}", *args]
     SystemCommand.run!("git", args:, chdir:, env: { "GIT_TERMINAL_PROMPT" => "0" }, print_stderr: true)
   end
-  private :git_command!
 
   # Install this {Tap}.
   #
@@ -706,7 +707,7 @@ class Tap
     Tap.clear_cache
 
     $stderr.ohai "Tapping #{name}" unless quiet
-    args = %W[clone #{requested_remote} #{path}]
+    args = %w[clone]
 
     # Override possible user configs like:
     #   git config --global clone.defaultRemoteName notorigin
@@ -717,13 +718,32 @@ class Tap
     args << "--template="
     # Prevent `fsmonitor` from watching this repository.
     args << "--config" << "core.fsmonitor=false"
+    args << "--end-of-options" << requested_remote << path.to_s
 
     begin
       if worktree_source_tap_path
         # Keep core and cask taps connected to the same local source checkout as brew.
-        worktree_args = ["-C", worktree_source_tap_path, "worktree", "add"]
+        # Disable Git hooks as in `git_command!`.
+        require "system_command"
+        worktree_head = "HEAD"
+        if SystemCommand.run(
+          "git",
+          args:         ["-c", "core.hooksPath=#{File::NULL}", "-C", worktree_source_tap_path, "fetch",
+                         *(quiet ? ["--quiet"] : []), "origin", "HEAD"],
+          env:          { "GIT_TERMINAL_PROMPT" => "0" },
+          print_stderr: false,
+        ).success?
+          result = SystemCommand.run(
+            "git", args:         ["-C", worktree_source_tap_path, "rev-parse", "--verify", "FETCH_HEAD^{commit}"],
+                   print_stderr: false
+          )
+          if result.success? && (fetched_head = result.stdout.chomp.presence)
+            worktree_head = fetched_head
+          end
+        end
+        worktree_args = ["-c", "core.hooksPath=#{File::NULL}", "-C", worktree_source_tap_path, "worktree", "add"]
         worktree_args << "--quiet" if quiet
-        worktree_args += ["--detach", path, "HEAD"]
+        worktree_args += ["--detach", path, worktree_head]
         safe_system "git", *worktree_args
       else
         result = git_command!(args)
@@ -810,7 +830,7 @@ class Tap
   def fix_remote_configuration(requested_remote: nil, quiet: false)
     if requested_remote.present?
       path.cd do
-        safe_system "git", "remote", "set-url", "origin", requested_remote
+        safe_system "git", "remote", "set-url", "origin", "--end-of-options", requested_remote
         safe_system "git", "config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"
       end
       $stderr.ohai "#{name}: changed remote from #{remote} to #{requested_remote}" unless quiet
@@ -1165,6 +1185,8 @@ class Tap
 
   sig { returns(T::Hash[String, T.untyped]) }
   def to_hash
+    require "trust"
+
     hash = {
       "name"          => name,
       "user"          => user,

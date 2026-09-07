@@ -17,6 +17,21 @@ RSpec.describe Homebrew::DevCmd::BumpFormulaPr do
 
   it_behaves_like "parseable arguments"
 
+  it "updates a Formula without creating a pull request", :integration_test do
+    formula_path = setup_test_formula "testball"
+    CoreTap.instance.path.cd do
+      system "git", "init"
+      system "git", "remote", "add", "origin", "https://github.com/Homebrew/homebrew-core"
+    end
+    tarball = TEST_FIXTURE_DIR/"tarballs/testball2-0.1.tbz"
+
+    expect do
+      brew "bump-formula-pr", "--write-only", "--no-audit", "--version=0.2",
+           "--url=file://#{tarball}", "--sha256=#{tarball.sha256}", "testball"
+    end.to be_a_success
+    expect(formula_path.read).to include("version \"0.2\"")
+  end
+
   describe "#run" do
     it "adds updated mirrors as string literals" do
       formula_path = CoreTap.instance.new_formula_path("couchdb")
@@ -108,7 +123,7 @@ RSpec.describe Homebrew::DevCmd::BumpFormulaPr do
       it "outputs nothing" do
         allow(f).to receive(:tap).and_return(nil)
 
-        expect { bump_formula_pr.send(:check_throttle, f, "1.2.4") }.not_to output.to_stderr
+        expect { bump_formula_pr.check_throttle(f, "1.2.4") }.not_to output.to_stderr
       end
     end
 
@@ -116,7 +131,7 @@ RSpec.describe Homebrew::DevCmd::BumpFormulaPr do
       it "does not throttle" do
         allow(f).to receive(:tap).and_return(tap)
 
-        expect { bump_formula_pr.send(:check_throttle, f, "1.2.4") }.not_to output.to_stderr
+        expect { bump_formula_pr.check_throttle(f, "1.2.4") }.not_to output.to_stderr
       end
     end
 
@@ -124,7 +139,7 @@ RSpec.describe Homebrew::DevCmd::BumpFormulaPr do
       it "does not throttle" do
         allow(f_throttle).to receive(:tap).and_return(tap)
 
-        expect { bump_formula_pr.send(:check_throttle, f_throttle, "1.2.5") }.not_to output.to_stderr
+        expect { bump_formula_pr.check_throttle(f_throttle, "1.2.5") }.not_to output.to_stderr
       end
     end
 
@@ -133,7 +148,7 @@ RSpec.describe Homebrew::DevCmd::BumpFormulaPr do
         allow(f_throttle).to receive(:tap).and_return(tap)
 
         expect do
-          bump_formula_pr.send(:check_throttle, f_throttle, "1.2.4")
+          bump_formula_pr.check_throttle(f_throttle, "1.2.4")
         rescue SystemExit
           nil
         end.to output(throttle_error).to_stderr
@@ -149,7 +164,7 @@ RSpec.describe Homebrew::DevCmd::BumpFormulaPr do
         allow(Homebrew::Livecheck).to receive(:throttle_interval_elapsed?).and_return(false)
 
         expect do
-          bump_formula_pr.send(:check_throttle, f_throttle_rate_and_days, "1.2.4")
+          bump_formula_pr.check_throttle(f_throttle_rate_and_days, "1.2.4")
         rescue SystemExit
           nil
         end.to output(throttle_rate_days_error).to_stderr
@@ -158,7 +173,7 @@ RSpec.describe Homebrew::DevCmd::BumpFormulaPr do
       it "does not throttle when throttle interval has elapsed" do
         allow(Homebrew::Livecheck).to receive(:throttle_interval_elapsed?).and_return(true)
 
-        expect { bump_formula_pr.send(:check_throttle, f_throttle_rate_and_days, "1.2.4") }.not_to output.to_stderr
+        expect { bump_formula_pr.check_throttle(f_throttle_rate_and_days, "1.2.4") }.not_to output.to_stderr
       end
     end
 
@@ -171,7 +186,7 @@ RSpec.describe Homebrew::DevCmd::BumpFormulaPr do
         allow(Homebrew::Livecheck).to receive(:throttle_interval_elapsed?).and_return(false)
 
         expect do
-          bump_formula_pr.send(:check_throttle, f_throttle_days, "1.2.4")
+          bump_formula_pr.check_throttle(f_throttle_days, "1.2.4")
         rescue SystemExit
           next
         end.to output(throttle_days_error).to_stderr
@@ -181,9 +196,77 @@ RSpec.describe Homebrew::DevCmd::BumpFormulaPr do
         allow(Homebrew::Livecheck).to receive(:throttle_interval_elapsed?).and_return(true)
 
         expect do
-          bump_formula_pr.send(:check_throttle, f_throttle_days, "1.2.4")
+          bump_formula_pr.check_throttle(f_throttle_days, "1.2.4")
         end.not_to output.to_stderr
       end
+    end
+  end
+
+  describe "::update_matching_version_resources!" do
+    let(:f) do
+      formula("test") do
+        T.bind(self, T.class_of(Formula))
+        url "https://brew.sh/test-1.2.3.tgz"
+
+        resource "parent" do
+          url "https://brew.sh/parent-1.2.3.tar.gz"
+          livecheck do
+            formula :parent
+          end
+        end
+
+        resource "no-parent" do
+          url "https://brew.sh/no-parent-1.2.3.tar.gz"
+        end
+      end
+    end
+    let(:resource) { f.resource("parent") }
+    let(:version) { "1.2.4" }
+
+    it "only updates `:parent` resource" do
+      expect(bump_formula_pr).to receive(:update_resource_block!).with(f, resource, version).and_return(:success)
+      expect(bump_formula_pr.update_matching_version_resources!(f, version:)).to eq({ "parent" => :success })
+    end
+
+    it "does not update `:parent` resource if set in `--resource-versions`" do
+      resource_versions = { "parent" => { current_version: "1.2.3", latest_version: version } }
+      expect(bump_formula_pr).not_to receive(:update_resource_block!)
+      expect(bump_formula_pr.update_matching_version_resources!(f, version:, resource_versions:)).to eq({})
+    end
+  end
+
+  describe "::update_resources!" do
+    let(:f) do
+      formula("test") do
+        T.bind(self, T.class_of(Formula))
+        url "https://brew.sh/test-1.0.0.tgz"
+
+        resource "foo" do
+          url "https://brew.sh/foo-1.2.3.tar.gz"
+        end
+      end
+    end
+    let(:r) { f.resource("foo") }
+
+    it "updates to requested version" do
+      version = "2.1.0"
+      resource_versions = { "foo" => { current_version: "1.2.3", latest_version: version } }
+      expect(bump_formula_pr).to receive(:update_resource_block!).with(f, r, version).and_return(:success)
+      expect(bump_formula_pr.update_resources!(f, resource_versions:)).to eq({ "foo" => :success })
+    end
+
+    it "downgrades to requested version" do
+      version = "0.1.2"
+      resource_versions = { "foo" => { current_version: "1.2.3", latest_version: version } }
+      expect(bump_formula_pr).to receive(:update_resource_block!).with(f, r, version).and_return(:success)
+      expect(bump_formula_pr.update_resources!(f, resource_versions:)).to eq({ "foo" => :downgraded })
+    end
+
+    it "returns update failures" do
+      version = "0.1.2"
+      resource_versions = { "foo" => { current_version: "1.2.3", latest_version: version } }
+      expect(bump_formula_pr).to receive(:update_resource_block!).with(f, r, version).and_return(:url_unchanged)
+      expect(bump_formula_pr.update_resources!(f, resource_versions:)).to eq({ "foo" => :url_unchanged })
     end
   end
 end

@@ -36,6 +36,26 @@ RSpec.describe SharedAudits do
     allow(Utils::Curl).to receive(:curl_output).and_return curl_output
   end
 
+  describe "::homepage_browsed_recently?" do
+    before { allow(Date).to receive(:today).and_return(Date.new(2026, 7, 26)) }
+
+    it "returns true for a date less than a year ago" do
+      expect(described_class.homepage_browsed_recently?(Date.new(2025, 7, 27))).to be(true)
+    end
+
+    it "returns false for a date a year ago" do
+      expect(described_class.homepage_browsed_recently?(Date.new(2025, 7, 26))).to be(false)
+    end
+
+    it "returns false for a future date" do
+      expect(described_class.homepage_browsed_recently?(Date.new(2026, 7, 27))).to be(false)
+    end
+
+    it "returns false without a date" do
+      expect(described_class.homepage_browsed_recently?(nil)).to be(false)
+    end
+  end
+
   describe "::eol_data" do
     it "returns a parsed JSON object if the product is found" do
       mock_curl_output stdout: eol_json_text
@@ -51,6 +71,86 @@ RSpec.describe SharedAudits do
     it "returns nil if api call fails" do
       mock_curl_output success: false
       expect(described_class.eol_data("", "")).to be_nil
+    end
+  end
+
+  describe "::new_domain_problem" do
+    let(:whois_output) do
+      <<~WHOIS
+        % IANA WHOIS server
+        domain:       SH
+        created:      1997-09-23
+
+        Domain Name: brew.sh
+        Creation Date: 2026-07-01T15:50:45Z
+      WHOIS
+    end
+
+    before do
+      allow(Date).to receive(:today).and_return(Date.new(2026, 7, 26))
+      allow(described_class).to receive(:which).with("whois").and_return(Pathname("/usr/bin/whois"))
+    end
+
+    def mock_whois(stdout:, success: true)
+      status = instance_double(Process::Status, success?: success)
+      result = instance_double(SystemCommand::Result, stdout:, status:)
+      allow(SystemCommand).to receive(:run).and_return(result)
+    end
+
+    # The IANA record for the TLD is always ancient, so parsing must use the newest date.
+    it "reports domains registered less than 30 days ago, ignoring the IANA record for the TLD" do
+      mock_whois stdout: whois_output
+
+      expect(described_class.new_domain_problem("https://www.brew.sh/foo"))
+        .to include("`homepage` domain `brew.sh` was registered on 2026-07-01")
+    end
+
+    it "ignores domains registered at least 30 days ago" do
+      mock_whois stdout: whois_output.sub("2026-07-01T15:50:45Z", "2026-06-26T15:50:45Z")
+
+      expect(described_class.new_domain_problem("https://brew.sh")).to be_nil
+    end
+
+    it "ignores domains with no parseable creation date" do
+      mock_whois stdout: "No match for domain \"NOPE.INVALID\".\n"
+
+      expect(described_class.new_domain_problem("https://nope.invalid")).to be_nil
+    end
+
+    it "ignores domains when `whois` fails" do
+      mock_whois stdout: "", success: false
+
+      expect(described_class.new_domain_problem("https://fails.example")).to be_nil
+    end
+
+    it "ignores domains when `whois` times out" do
+      allow(SystemCommand).to receive(:run).and_raise(Timeout::Error)
+
+      expect(described_class.new_domain_problem("https://slow.example")).to be_nil
+    end
+
+    it "ignores domains when `whois` is unavailable" do
+      allow(described_class).to receive(:which).with("whois").and_return(nil)
+
+      expect(described_class.new_domain_problem("https://missing.example")).to be_nil
+    end
+
+    it "ignores unparseable homepages" do
+      expect(described_class.new_domain_problem("not a url")).to be_nil
+    end
+
+    test_each(%w[
+      https://github.com/foo/bar
+      https://gitlab.com/foo/bar
+      https://bitbucket.org/foo/bar
+      https://codeberg.org/foo/bar
+      https://foo.github.io/bar
+      https://sr.ht/~foo/bar
+    ]) do |homepage|
+      it "does not run `whois` for the git forge homepage #{homepage}" do
+        expect(SystemCommand).not_to receive(:run)
+        expect(described_class.new_domain_problem(homepage)).to be_nil
+      end
     end
   end
 

@@ -30,6 +30,23 @@ module OS
         sig { returns(Symbol) }
         def default_compiler = :clang
 
+        sig { returns(String) }
+        def installation_instructions
+          <<~EOS
+            Install a system C compiler and the standard development tools for
+            your Linux distribution. See:
+              https://docs.brew.sh/Homebrew-on-Linux#requirements
+          EOS
+        end
+
+        sig { returns(String) }
+        def custom_installation_instructions
+          <<~EOS
+            Install GNU's GCC:
+              brew install gcc
+          EOS
+        end
+
         sig { returns(T::Boolean) }
         def needs_libc_formula?
           return false
@@ -71,6 +88,15 @@ module OS
             "glibc_version"     => OS::Linux::Glibc.version.to_s.presence,
             "oldest_cpu_family" => ::Hardware.oldest_cpu.to_s,
           })
+        end
+
+        # Generic clang (e.g. the OHOS SDK toolchain) does not report an Apple-style build number.
+        sig { returns(Version) }
+        def clang_build_version
+          v = super
+          return v unless v.null?
+
+          clang_version
         end
       end
     end

@@ -12,12 +12,12 @@ RSpec.describe Keg do
 
   include FileUtils
 
-  def setup_test_keg(name, version)
+  def setup_test_keg(name, version, suffix: nil)
     path = HOMEBREW_CELLAR/name/version
     (path/"bin").mkpath
 
     %w[hiworld helloworld goodbye_cruel_world].each do |file|
-      touch path/"bin"/file
+      touch path/"bin"/"#{file}#{suffix}"
     end
 
     keg = Keg.new(path)
@@ -181,6 +181,14 @@ RSpec.describe Keg do
       expect(link.lstat).to be_a_directory
     end
 
+    specify "share/pwsh directory is created" do
+      link = HOMEBREW_PREFIX/"share"/"pwsh"
+      (keg/"share"/"pwsh"/"completions").mkpath
+      FileUtils.touch keg/"share"/"pwsh"/"completions"/"_test.ps1"
+      keg.link
+      expect(link.lstat).to be_a_directory
+    end
+
     specify "symlinks are linked directly" do
       link = HOMEBREW_PREFIX/"lib"/"pkgconfig"
 
@@ -190,6 +198,36 @@ RSpec.describe Keg do
 
       expect(link.resolved_path).to be_a_symlink
       expect(link.lstat).to be_a_symlink
+    end
+
+    context "when keg symlinks to another keg" do
+      let(:other_keg) { setup_test_keg("bar", "1.0", suffix: "-bar") }
+      let(:filename) { "libtest.dylib" }
+      let(:file) { other_keg/"lib"/filename }
+
+      before do
+        file.dirname.mkpath
+        touch file
+        other_keg.link
+      end
+
+      it "ignores symlinks that have same relative path" do
+        (keg/"lib"/filename).make_relative_symlink other_keg.opt_record/"lib"/filename
+        keg.link
+        expect((HOMEBREW_PREFIX/"lib"/filename).resolved_path).to eq file
+      end
+
+      it "links symlinks that have different relative path" do
+        filename2 = "libtest2.dylib"
+        (keg/"lib"/filename2).make_relative_symlink other_keg.opt_record/"lib"/filename
+        keg.link
+        expect((HOMEBREW_PREFIX/"lib"/filename2).resolved_path).to eq keg/"lib"/filename2
+      end
+
+      it "fails linking symlinks that use Cellar path" do
+        (keg/"lib"/filename).make_relative_symlink other_keg/"lib"/filename
+        expect { keg.link }.to raise_error(Keg::ConflictError)
+      end
     end
   end
 
@@ -301,6 +339,25 @@ RSpec.describe Keg do
   end
 
   describe "#optlink" do
+    it "removes a stale versioned alias link" do
+      setup_test_keg("foo", "0.9")
+      stale_alias = HOMEBREW_PREFIX/"opt/foo@0"
+      stale_alias.make_relative_symlink(HOMEBREW_CELLAR/"foo/0.9")
+
+      keg.optlink
+
+      expect(stale_alias).not_to exist
+    end
+
+    it "preserves the opt link for a versioned Formula" do
+      versioned_keg = setup_test_keg("foo@1", "1.0")
+      versioned_keg.optlink
+
+      keg.optlink
+
+      expect(versioned_keg).to be_optlinked
+    end
+
     it "creates an opt link" do
       oldname_opt_record = HOMEBREW_PREFIX/"opt/oldfoo"
       oldname_opt_record.make_relative_symlink(HOMEBREW_CELLAR/"foo/1.0")
@@ -330,6 +387,86 @@ RSpec.describe Keg do
       keg.opt_record.write("foo")
       keg.optlink
       expect(keg).to be_optlinked
+    end
+  end
+
+  describe "#relativize_prefix_symlinks!" do
+    let(:keg_path) { HOMEBREW_CELLAR/"foo/1.0" }
+
+    it "rewrites absolute symlinks into the prefix and cellar as relative ones" do
+      (HOMEBREW_PREFIX/"opt/bar/lib").mkpath
+      touch keg_path/"bin/hiworld"
+      ln_s keg_path/"bin/hiworld", keg_path/"bin/self"
+      ln_s HOMEBREW_PREFIX/"opt/bar/lib", keg_path/"bin/other"
+      ln_s "/usr/bin/true", keg_path/"bin/system"
+
+      keg.relativize_prefix_symlinks!
+
+      expect((keg_path/"bin/self").readlink).to eq Pathname("hiworld")
+      expect((keg_path/"bin/other").readlink).to eq Pathname("../../../../opt/bar/lib")
+      expect((keg_path/"bin/system").readlink).to eq Pathname("/usr/bin/true")
+    end
+
+    it "retargets symlinks from the prefix a bottle was built for" do
+      ln_s "/build/prefix/Cellar/foo/1.0/bin/hiworld", keg_path/"bin/built"
+
+      keg.relativize_prefix_symlinks!(prefix: "/build/prefix", cellar: "/build/prefix/Cellar")
+
+      expect((keg_path/"bin/built").readlink).to eq Pathname("hiworld")
+    end
+  end
+
+  describe "#delete_node_gyp_debris!" do
+    it "deletes intermediate node-gyp objects but keeps addons and other objects" do
+      keg_path = HOMEBREW_CELLAR/"foo/1.0"
+      build_dir = keg_path/"libexec/lib/node_modules/foo/build/Release"
+      (build_dir/"obj.target/foo").mkpath
+      touch build_dir/"obj.target/foo/binding.o"
+      touch build_dir/"addon.node"
+      touch build_dir/"binding.d"
+      touch build_dir/"leveldb.a"
+      (keg_path/"libexec/lib/node_modules/foo/lib").mkpath
+      touch keg_path/"libexec/lib/node_modules/foo/lib/shipped.a"
+      (keg_path/"lib").mkpath
+      touch keg_path/"lib/crt1.o"
+
+      keg.delete_node_gyp_debris!
+
+      expect(build_dir/"obj.target").not_to exist
+      expect(build_dir/"binding.d").not_to exist
+      expect(build_dir/"leveldb.a").not_to exist
+      expect(build_dir/"addon.node").to exist
+      expect(keg_path/"libexec/lib/node_modules/foo/lib/shipped.a").to exist
+      expect(keg_path/"lib/crt1.o").to exist
+    end
+  end
+
+  describe "#strip_node_gyp_addons!" do
+    let(:addon) { HOMEBREW_CELLAR/"foo/1.0/libexec/lib/node_modules/foo/build/Release/addon.node" }
+
+    before do
+      addon.dirname.mkpath
+      addon.write "unstripped"
+      allow(keg).to receive(:which).with("strip").and_return(Pathname("/usr/bin/strip"))
+    end
+
+    it "replaces addons under node_modules when strip succeeds" do
+      allow(keg).to receive(:quiet_system) do |*command|
+        File.write(command.fetch(3), "stripped")
+        true
+      end
+
+      keg.strip_node_gyp_addons!
+
+      expect(addon.read).to eq "stripped"
+    end
+
+    it "leaves addons untouched when strip fails" do
+      allow(keg).to receive(:quiet_system).and_return(false)
+
+      keg.strip_node_gyp_addons!
+
+      expect(addon.read).to eq "unstripped"
     end
   end
 

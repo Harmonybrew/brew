@@ -1,6 +1,7 @@
 # typed: strict
 # frozen_string_literal: true
 
+require "package_manager_cache"
 require "trust"
 
 module Homebrew
@@ -11,6 +12,9 @@ module Homebrew
 
       sig { returns(Pathname) }
       attr_reader :artifact_cache
+
+      sig { returns(T::Hash[String, T::Array[String]]) }
+      attr_reader :downloaded_artifacts
 
       sig {
         params(
@@ -31,6 +35,94 @@ module Homebrew
         @downloaded_artifacts = T.let(Hash.new { |h, k| h[k] = [] }, T::Hash[String, T::Array[String]])
         @testing_formulae = T.let([], T::Array[String])
         @tested_formulae = T.let([], T::Array[String])
+      end
+
+      sig { params(artifact_pattern: String, dry_run: T::Boolean).void }
+      def download_artifacts_from_previous_run!(artifact_pattern, dry_run:)
+        return if dry_run
+        return if GitHub::API.credentials_type == :none
+        return if (sha = previous_github_sha).blank?
+
+        pull_number = github_event_payload&.dig("pull_request", "number")
+        return if pull_number.blank?
+
+        github_repository = ENV.fetch("GITHUB_REPOSITORY")
+        owner, repo = *github_repository.split("/")
+        raise "github_repository #{github_repository} is invalid" if owner.nil? || repo.nil?
+
+        pr_labels = GitHub.pull_request_labels(owner, repo, pull_number)
+        # Also disable bottle cache for PRs modifying workflows to avoid cache poisoning.
+        return if pr_labels.include?("CI-no-bottle-cache") || pr_labels.include?("workflows")
+
+        variables = {
+          owner:,
+          repo:,
+          commit: sha,
+        }
+
+        response = GitHub::API.open_graphql(GRAPHQL_QUERY, variables:)
+        check_suite_nodes = response.dig("repository", "object", "checkSuites", "nodes")
+        return if check_suite_nodes.blank?
+
+        wanted_artifacts = artifact_metadata(check_suite_nodes, github_repository, "pull_request",
+                                             "CI", "conclusion", artifact_pattern)
+        wanted_artifacts_pattern = artifact_pattern
+        if wanted_artifacts.empty?
+          # If we didn't find the artifacts that we wanted, fall back to the `event_payload` artifact.
+          wanted_artifacts = artifact_metadata(check_suite_nodes, github_repository, "pull_request_target",
+                                               "Triage tasks", "upload-metadata", "event_payload")
+          wanted_artifacts_pattern = "event_payload"
+        end
+        return if wanted_artifacts.empty?
+
+        if (attempted_artifact = wanted_artifacts.find do |artifact|
+              # Hash value must exist due to the hash having a default value of an empty array.
+              T.must(@downloaded_artifacts[sha]).include?(artifact.fetch("name"))
+            end)
+          opoo "Already tried #{attempted_artifact.fetch("name")} from #{sha}, giving up"
+          return
+        end
+
+        cached_event_json&.unlink if File.fnmatch?(wanted_artifacts_pattern, "event_payload", File::FNM_EXTGLOB)
+
+        require "utils/github/artifacts"
+
+        ohai "Downloading artifacts matching pattern #{wanted_artifacts_pattern} from #{sha}"
+        artifact_cache.mkpath
+        artifact_cache.cd do
+          wanted_artifacts.each do |artifact|
+            name = artifact.fetch("name")
+            ohai "Downloading artifact #{name} from #{sha}"
+            # Hash value must exist due to the hash having a default value of an empty array.
+            T.must(@downloaded_artifacts[sha]) << name
+
+            download_url = artifact.fetch("archive_download_url")
+            artifact_id = artifact.fetch("id")
+            GitHub.download_artifact(download_url, artifact_id.to_s)
+          end
+        end
+
+        return if wanted_artifacts_pattern == artifact_pattern
+
+        # If we made it here, then we downloaded an `event_payload` artifact.
+        # We can now use this `event_payload` artifact to attempt to download the artifact we wanted.
+        download_artifacts_from_previous_run!(artifact_pattern, dry_run:)
+      rescue GitHub::API::AuthenticationFailedError => e
+        opoo e
+      end
+
+      # A build could poison the package manager caches for the builds after
+      # it, so start each one with only the caches that verify their contents.
+      sig { void }
+      def cleanup_package_manager_caches
+        return if ENV["HOMEBREW_GITHUB_ACTIONS"].blank?
+
+        paths = Homebrew::PackageManagerCache.paths.select(&:exist?).reject do |path|
+          Homebrew::PackageManagerCache::CONTENT_ADDRESSED_DIRECTORIES.include?(path.basename.to_s)
+        end
+        # Go makes its module cache read-only.
+        paths.each { |path| FileUtils.chmod_R("u+w", path, force: true) }
+        FileUtils.rm_rf paths
       end
 
       protected
@@ -67,7 +159,8 @@ module Homebrew
 
         # If we have a cached event payload, then we failed to get the artifact we wanted
         # from `GITHUB_EVENT_PATH`, so use the cached payload to check for a SHA1.
-        event_payload = JSON.parse(T.must(cached_event_json).read) if cached_event_json.present?
+        cached_json = cached_event_json
+        event_payload = JSON.parse(cached_json.read) if cached_json
         event_payload ||= payload
 
         event_payload.fetch("before", nil)
@@ -145,80 +238,6 @@ module Homebrew
         }
       GRAPHQL
 
-      sig { params(artifact_pattern: String, dry_run: T::Boolean).void }
-      def download_artifacts_from_previous_run!(artifact_pattern, dry_run:)
-        return if dry_run
-        return if GitHub::API.credentials_type == :none
-        return if (sha = previous_github_sha).blank?
-
-        pull_number = github_event_payload&.dig("pull_request", "number")
-        return if pull_number.blank?
-
-        github_repository = ENV.fetch("GITHUB_REPOSITORY")
-        owner, repo = *github_repository.split("/")
-        raise "github_repository #{github_repository} is invalid" if owner.nil? || repo.nil?
-
-        pr_labels = GitHub.pull_request_labels(owner, repo, pull_number)
-        # Also disable bottle cache for PRs modifying workflows to avoid cache poisoning.
-        return if pr_labels.include?("CI-no-bottle-cache") || pr_labels.include?("workflows")
-
-        variables = {
-          owner:,
-          repo:,
-          commit: sha,
-        }
-
-        response = GitHub::API.open_graphql(GRAPHQL_QUERY, variables:)
-        check_suite_nodes = response.dig("repository", "object", "checkSuites", "nodes")
-        return if check_suite_nodes.blank?
-
-        wanted_artifacts = artifact_metadata(check_suite_nodes, github_repository, "pull_request",
-                                             "CI", "conclusion", artifact_pattern)
-        wanted_artifacts_pattern = artifact_pattern
-        if wanted_artifacts.empty?
-          # If we didn't find the artifacts that we wanted, fall back to the `event_payload` artifact.
-          wanted_artifacts = artifact_metadata(check_suite_nodes, github_repository, "pull_request_target",
-                                               "Triage tasks", "upload-metadata", "event_payload")
-          wanted_artifacts_pattern = "event_payload"
-        end
-        return if wanted_artifacts.empty?
-
-        if (attempted_artifact = wanted_artifacts.find do |artifact|
-              # Hash value must exist due to the hash having a default value of an empty array.
-              T.must(@downloaded_artifacts[sha]).include?(artifact.fetch("name"))
-            end)
-          opoo "Already tried #{attempted_artifact.fetch("name")} from #{sha}, giving up"
-          return
-        end
-
-        cached_event_json&.unlink if File.fnmatch?(wanted_artifacts_pattern, "event_payload", File::FNM_EXTGLOB)
-
-        require "utils/github/artifacts"
-
-        ohai "Downloading artifacts matching pattern #{wanted_artifacts_pattern} from #{sha}"
-        artifact_cache.mkpath
-        artifact_cache.cd do
-          wanted_artifacts.each do |artifact|
-            name = artifact.fetch("name")
-            ohai "Downloading artifact #{name} from #{sha}"
-            # Hash value must exist due to the hash having a default value of an empty array.
-            T.must(@downloaded_artifacts[sha]) << name
-
-            download_url = artifact.fetch("archive_download_url")
-            artifact_id = artifact.fetch("id")
-            GitHub.download_artifact(download_url, artifact_id.to_s)
-          end
-        end
-
-        return if wanted_artifacts_pattern == artifact_pattern
-
-        # If we made it here, then we downloaded an `event_payload` artifact.
-        # We can now use this `event_payload` artifact to attempt to download the artifact we wanted.
-        download_artifacts_from_previous_run!(artifact_pattern, dry_run:)
-      rescue GitHub::API::AuthenticationFailedError => e
-        opoo e
-      end
-
       sig { params(formula: Formula, git_ref: String).returns(T::Boolean) }
       def no_diff?(formula, git_ref)
         return false unless repository.directory?
@@ -229,14 +248,15 @@ module Homebrew
           @fetched_refs << git_ref if steps.fetch(-1).passed?
         end
 
-        relative_formula_path = formula.path.relative_path_from(repository)
+        relative_paths = [formula.path.relative_path_from(repository).to_s]
+        relative_paths.concat(formula.patchlist.grep(LocalPatch).map { |patch| patch.file.to_s })
         !!system(git.to_s, "-C", repository.to_s, "diff", "--no-ext-diff", "--quiet", git_ref, "--",
-                 relative_formula_path.to_s)
+                 *relative_paths)
       end
 
       sig { params(formula: String, bottle_dir: Pathname).returns(T.nilable(T::Hash[String, T.untyped])) }
       def local_bottle_hash(formula, bottle_dir:)
-        return if (local_bottle_json = bottle_glob(formula, bottle_dir, ".json").first).blank?
+        return unless (local_bottle_json = bottle_glob(formula, bottle_dir, ".json").first)
 
         JSON.parse(local_bottle_json.read)
       end
@@ -364,7 +384,7 @@ module Homebrew
       sig { params(formula: Formula).returns(T::Boolean) }
       def downloads_using_homebrew_curl?(formula)
         [:stable, :head].any? do |spec_name|
-          next false unless (spec = formula.send(spec_name))
+          next false unless (spec = formula.public_send(spec_name))
 
           spec.using == :homebrew_curl || spec.resources.values.any? { |r| r.using == :homebrew_curl }
         end

@@ -56,15 +56,6 @@ RSpec.describe Homebrew::Cmd::Bundle do
     expect(context.ask).to be(true)
   end
 
-  it "lets HOMEBREW_BUNDLE_NO_JOBS disable env-driven parallel jobs" do
-    with_env(HOMEBREW_BUNDLE_JOBS: "auto", HOMEBREW_BUNDLE_NO_JOBS: "1") do
-      args = described_class.new([]).args
-      context = described_class.context(args, extensions: Homebrew::Cmd::Bundle::BUNDLE_EXTENSIONS)
-
-      expect(context.jobs).to eq(1)
-    end
-  end
-
   it "disables ask mode for subcommands" do
     with_env(HOMEBREW_ASK: nil, HOMEBREW_NO_ASK: nil) do
       args = described_class.new(%w[cleanup]).args
@@ -100,6 +91,8 @@ RSpec.describe Homebrew::Cmd::Bundle do
     expect(subcommand_options.call("cleanup")["--no-mas"])
       .to include("`cleanup` without Mac App Store dependencies.")
     expect(subcommand_options.call("cleanup")["--all"]).to eq("Clean up all supported dependencies.")
+    expect(subcommand_options.call("cleanup")["--force"])
+      .to eq("Actually perform cleanup operations and reset Homebrew's global trust store to the `Brewfile` values.")
     expect(subcommand_options.call("dump")["--no-describe"]).to include("Description comments are the default")
     expect(subcommand_options.call("add")["--no-describe"]).to include("Description comments are the default")
     expect(subcommand_options.call("add")["--vscode"])

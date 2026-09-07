@@ -106,6 +106,8 @@ module Homebrew
         lines += option_manpage_lines(root_options)
 
         cmd_parser.subcommands.each do |subcommand|
+          next if subcommand.hidden
+
           usage_banner = subcommand.usage_banner
           next if usage_banner.blank?
 
@@ -196,8 +198,7 @@ module Homebrew
         next if Homebrew::EnvConfig.hidden?(hash)
 
         entry = "`#{env}`\n\n: #{hash[:description]}\n"
-        default = hash[:default_text]
-        default ||= "`#{hash[:default]}`." if hash[:default]
+        default = Homebrew::EnvConfig.default_description(env)
         entry += "\n\n    *Default:* #{default}\n" if default
 
         entry

@@ -8,10 +8,7 @@ require "utils/output"
 class MacOSRequirement < Requirement
   extend Utils::Output::Mixin
 
-  # Sorbet type members are mutable by design and cannot be frozen.
-  # rubocop:disable Style/MutableConstant
   Cache = type_template { { fixed: T::Hash[String, T.untyped] } }
-  # rubocop:enable Style/MutableConstant
 
   fatal true
 
@@ -23,12 +20,12 @@ class MacOSRequirement < Requirement
 
   # Keep these around as empty arrays so we can keep the deprecation/disabling code the same.
   # Treat these like odeprecated/odisabled in terms of deprecation/disabling.
-  DISABLED_MACOS_VERSIONS = T.let([
+  DISABLED_MACOS_VERSIONS = [
     :mojave,
     :high_sierra,
     :sierra,
     :el_capitan,
-  ].freeze, T::Array[Symbol])
+  ].freeze
   DEPRECATED_MACOS_VERSIONS = T.let([].freeze, T::Array[Symbol])
 
   sig { params(args: T::Array[T.any(String, Symbol)], comparator: String).returns(MacOSRequirement) }
@@ -88,7 +85,7 @@ class MacOSRequirement < Requirement
       MacOSVersion.new(HOMEBREW_MACOS_OLDEST_ALLOWED) if comparator == ">="
     end, T.nilable(T.any(MacOSVersion, T::Array[MacOSVersion])))
 
-    @comparator = T.let(comparator, String)
+    @comparator = comparator
     super(tags.drop(1))
   end
 
@@ -99,12 +96,11 @@ class MacOSRequirement < Requirement
 
   satisfy(build_env: false) do
     T.bind(self, MacOSRequirement)
-    next Array(version).any? { |v| OS::Mac.version.compare(comparator, v) } if OS.mac? && version_specified?
-    next true if OS.mac?
-    next true if version
-
-    false
+    macos_version_satisfied?
   end
+
+  sig { returns(T::Boolean) }
+  def macos_version_satisfied? = false
 
   sig { returns(T.nilable(MacOSVersion)) }
   def minimum_version
@@ -140,33 +136,7 @@ class MacOSRequirement < Requirement
   sig { override.params(type: Symbol).returns(String) }
   def message(type: :formula)
     subject = (type == :cask) ? "This cask" : "This formula"
-
-    return "#{subject} requires macOS." unless version_specified?
-
-    version = @version
-    case @comparator
-    when ">="
-      "#{subject} does not run on macOS versions older than #{T.cast(version, MacOSVersion).pretty_name}."
-    when "<="
-      case type
-      when :formula
-        <<~EOS
-          #{subject} either does not compile or function as expected on macOS
-          versions newer than #{T.cast(version, MacOSVersion).pretty_name} due to an upstream incompatibility.
-        EOS
-      when :cask
-        "#{subject} does not run on macOS versions newer than #{T.cast(version, MacOSVersion).pretty_name}."
-      else
-        ""
-      end
-    else
-      if version.respond_to?(:to_ary) || version.is_a?(Array)
-        *versions, last = T.unsafe(version).map(&:pretty_name)
-        return "#{subject} does not run on macOS versions other than #{versions.join(", ")} and #{last}."
-      end
-
-      "#{subject} does not run on macOS versions other than #{T.cast(version, MacOSVersion).pretty_name}."
-    end
+    "#{subject} requires macOS."
   end
 
   sig { override.params(other: T.untyped).returns(T::Boolean) }
@@ -189,9 +159,9 @@ class MacOSRequirement < Requirement
   def display_s
     if version_specified?
       if @version.respond_to?(:to_ary) || @version.is_a?(Array)
-        "macOS #{@comparator} #{T.unsafe(@version).join(" / ")} (or Linux)"
+        "macOS #{@comparator} #{T.unsafe(@version).join(" / ")}"
       else
-        "macOS #{@comparator} #{@version} (or Linux)"
+        "macOS #{@comparator} #{@version}"
       end
     else
       "macOS"
@@ -213,3 +183,5 @@ class MacOSRequirement < Requirement
     to_h.to_json(options)
   end
 end
+
+require "extend/os/requirements/macos_requirement"

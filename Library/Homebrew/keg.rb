@@ -14,10 +14,7 @@ class Keg
   extend Cachable
   include Utils::Output::Mixin
 
-  # Sorbet type members are mutable by design and cannot be frozen.
-  # rubocop:disable Style/MutableConstant
   Cache = type_template { { fixed: T::Hash[Symbol, T.untyped] } }
-  # rubocop:enable Style/MutableConstant
 
   # Error for when a keg is already linked.
   class AlreadyLinkedError < RuntimeError
@@ -288,14 +285,7 @@ class Keg
     opt = opt_record.parent
     linkedkegs = linked_keg_record.parent
 
-    tap = begin
-      to_formula.tap
-    rescue
-      # If the formula can't be found, just ignore aliases for now.
-      nil
-    end
-
-    if tap
+    if (tap = tab.tap)
       bad_tap_opt = opt/tap.user
       FileUtils.rm_rf bad_tap_opt if !bad_tap_opt.symlink? && bad_tap_opt.directory?
     end
@@ -312,8 +302,8 @@ class Keg
       a = a.basename.to_s
       next if aliases.include?(a)
 
-      remove_alias_symlink(opt/a, rack)
-      remove_alias_symlink(linkedkegs/a, rack)
+      remove_alias_symlink(opt/a, rack, match_parent: true)
+      remove_alias_symlink(linkedkegs/a, rack, match_parent: true)
     end
   end
 
@@ -522,6 +512,7 @@ class Keg
            %r{^icons/}, # all icons subfolders should also mkpath
            /^zsh/,
            /^fish/,
+           /^pwsh/,
            %r{^lua/}, #  Lua, Lua51, Lua53 all need the same handling.
            %r{^guile/},
            /^postgresql@\d+/,
@@ -616,6 +607,7 @@ class Keg
 
   sig { params(verbose: T::Boolean, dry_run: T::Boolean, overwrite: T::Boolean).void }
   def optlink(verbose: false, dry_run: false, overwrite: false)
+    remove_old_aliases
     opt_record.delete if opt_record.symlink? || opt_record.exist?
     make_relative_symlink(opt_record, path, verbose:, dry_run:, overwrite:)
     aliases.each do |a|
@@ -634,6 +626,49 @@ class Keg
   def delete_pyc_files!
     path.find { |pn| pn.delete if PYC_EXTENSIONS.include?(pn.extname) }
     path.find { |pn| FileUtils.rm_rf pn if pn.basename.to_s == "__pycache__" }
+  end
+
+  sig { void }
+  def delete_node_gyp_debris!
+    # node-gyp compiles native addons inside the keg at install time and
+    # leaves its intermediate objects and static archives behind; they embed
+    # build paths that pin bottles and are never needed at run time (addons
+    # load the linked `.node` files, not the objects they were linked from).
+    path.find do |pn|
+      next unless pn.to_s.include?("/node_modules/")
+
+      if pn.directory? && pn.basename.to_s == "obj.target"
+        FileUtils.rm_rf pn
+        Find.prune
+      elsif %w[.o .d].include?(pn.extname) ||
+            (pn.extname == ".a" && pn.to_s.include?("/build/"))
+        pn.delete
+      end
+    end
+  end
+
+  sig { void }
+  def strip_node_gyp_addons!
+    strip = which("strip")
+    return if strip.nil?
+
+    path.find do |pn|
+      next if pn.symlink? || pn.extname != ".node" || pn.to_s.exclude?("/node_modules/")
+
+      # node-gyp addons' `N_OSO`/`N_SO` stab strings embed keg build paths,
+      # which pin bottles; stripping debug entries removes them and Apple
+      # `strip` re-signs ad hoc, so no separate codesign step is needed.
+      # Strip to a temporary file so a failure (e.g. an addon `strip` cannot
+      # parse) leaves the addon untouched.
+      stripped = Pathname("#{pn}.stripped")
+      if quiet_system(strip.to_s, "-S", "-o", stripped.to_s, pn.to_s)
+        mode = pn.stat.mode
+        FileUtils.mv stripped, pn
+        pn.chmod mode
+      else
+        FileUtils.rm_f stripped
+      end
+    end
   end
 
   sig { void }
@@ -702,6 +737,9 @@ class Keg
 
   sig { params(file: String).void }
   def codesign_patched_binary(file); end
+
+  sig { params(files: T::Array[Pathname]).void }
+  def codesign_patched_binaries(files); end
 
   private
 
@@ -782,10 +820,12 @@ class Keg
     raise LinkError.new(self, src.relative_path_from(path), dst, e)
   end
 
-  sig { params(alias_symlink: Pathname, alias_match_path: Pathname).void }
-  def remove_alias_symlink(alias_symlink, alias_match_path)
+  sig { params(alias_symlink: Pathname, alias_match_path: Pathname, match_parent: T::Boolean).void }
+  def remove_alias_symlink(alias_symlink, alias_match_path, match_parent: false)
     if alias_symlink.symlink? && alias_symlink.exist?
-      alias_symlink.delete if alias_match_path.exist? && alias_symlink.realpath == alias_match_path.realpath
+      alias_path = alias_symlink.realpath
+      alias_path = alias_path.parent if match_parent
+      alias_symlink.delete if alias_match_path.exist? && alias_path == alias_match_path.realpath
     elsif alias_symlink.symlink? || alias_symlink.exist?
       alias_symlink.delete
     end
@@ -810,12 +850,18 @@ class Keg
     root.find do |src|
       next if src == root
 
-      dst = HOMEBREW_PREFIX + src.relative_path_from(path)
+      relative_src = src.relative_path_from(path)
+      dst = HOMEBREW_PREFIX + relative_src
       dst.extend ObserverPathnameExtension
 
       if src.symlink? || src.file?
         Find.prune if File.basename(src) == ".DS_Store"
-        Find.prune if src.resolved_path == dst
+        resolved_src = src.resolved_path
+        Find.prune if resolved_src == dst
+        # Skip symlinks where the source is located in another keg at the same
+        # relative path. Split formulae (e.g. llvm + flang) can use these when
+        # their binaries need to find files at a specific relative path.
+        Find.prune if resolved_src.fnmatch?("#{HOMEBREW_PREFIX}/opt/*/#{relative_src}", File::FNM_PATHNAME)
         # Don't link pyc or pyo files because Python overwrites these
         # cached object files and next time brew wants to link, the
         # file is in the way.

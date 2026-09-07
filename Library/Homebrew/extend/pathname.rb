@@ -20,7 +20,7 @@ module ELFShim; end
 # @api private
 module BinaryPathname
   sig { params(path: T.any(Pathname, String, MachOShim, ELFShim)).returns(T.any(MachOShim, ELFShim)) }
-  def self.wrap(path) = raise NotImplementedError
+  def self.wrap(path) = raise(NotImplementedError)
 end
 
 # Homebrew extends Ruby's `Pathname` to make our code more readable.
@@ -220,6 +220,9 @@ class Pathname
   sig { returns(String) }
   def sha256
     require "digest/sha2"
+    # In integration tests only, raise when an unchanged file is rehashed
+    # without the digest cache being involved.
+    ::Downloadable::VerificationCache.check_repeated_hashing(self) if defined?(::Downloadable::VerificationCache)
     Digest::SHA256.file(self).hexdigest
   end
 
@@ -350,12 +353,13 @@ class Pathname
       #!/bin/sh
       #{env_export}exec "#{target}" #{args} "$@"
     SH
+    chmod 0555
   end
 
   # Writes a wrapper env script and moves all files to the dst.
   #
   # @api public
-  sig { params(dst: Pathname, env: T::Hash[Symbol, T.any(String, Pathname)]).void }
+  sig { params(dst: Pathname, env: T::Hash[T.any(String, Symbol), T.any(String, Pathname)]).void }
   def env_script_all_files(dst, env)
     dst.mkpath
     Pathname.glob("#{self}/*") do |file|

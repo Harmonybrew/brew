@@ -4,6 +4,7 @@
 require "json"
 require "tsort"
 require "utils"
+require "utils/topological_hash"
 require "utils/output"
 require "bundle/package_type"
 require "trust"
@@ -41,6 +42,12 @@ module Homebrew
           @formula_aliases = T.let(nil, T.nilable(T::Hash[String, String]))
           @formula_oldnames = T.let(nil, T.nilable(T::Hash[String, String]))
         end
+
+        sig {
+          params(formulae_by_name: T.nilable(T::Hash[String, T::Hash[Symbol, T.untyped]]))
+            .returns(T.nilable(T::Hash[String, T::Hash[Symbol, T.untyped]]))
+        }
+        attr_writer :formulae_by_name
 
         sig { override.params(name: String, no_upgrade: T::Boolean, verbose: T::Boolean, options: T.untyped).returns(T::Boolean) }
         def preinstall!(name, no_upgrade: false, verbose: false, **options)
@@ -188,20 +195,6 @@ module Homebrew
           formula.presence || formulae_by_name(name)
         end
 
-        sig { params(name: String).returns(T::Array[String]) }
-        def formula_dep_names(name)
-          find_formula(name)&.fetch(:dependencies, []) || []
-        end
-
-        # Returns recursive dependency names for lock conflict detection.
-        sig { params(name: String).returns(T::Set[String]) }
-        def recursive_dep_names(name)
-          require "formula"
-          Formula[name].recursive_dependencies.to_set(&:name)
-        rescue FormulaUnavailableError
-          Set.new
-        end
-
         sig { returns(T::Array[T::Hash[Symbol, T.untyped]]) }
         def formulae
           return @formulae if @formulae
@@ -274,15 +267,6 @@ module Homebrew
         sig { override.params(describe: T::Boolean, no_restart: T::Boolean).returns(String) }
         def dump_output(describe: false, no_restart: false)
           dump(describe:, no_restart:)
-        end
-
-        sig { override.params(name: String, options: T::Hash[Symbol, T.untyped], no_upgrade: T::Boolean).returns(T.nilable(String)) }
-        def fetchable_name(name, options = {}, no_upgrade: false)
-          _ = options
-
-          return if formula_installed_and_up_to_date?(name, no_upgrade:)
-
-          name
         end
 
         sig { returns(T::Hash[String, String]) }
@@ -426,24 +410,27 @@ module Homebrew
           raise "formulae_by_full_name is nil" if @formulae_by_full_name.nil?
           raise "formulae_by_name is nil" if @formulae_by_name.nil?
 
-          @formulae = topo.tsort
-                          .map { |name| @formulae_by_full_name[name] || @formulae_by_name[name] }
-                          .uniq { |f| f[:full_name] }
-        rescue TSort::Cyclic => e
-          e.message =~ /\["([^"]*)".*"([^"]*)"\]/
-          cycle_first = Regexp.last_match(1)
-          cycle_last = Regexp.last_match(2)
-          odie e.message if !cycle_first || !cycle_last
+          # Stale keg-tab dependency data can form a cycle the live graph does not
+          # have (Homebrew/homebrew-bundle#1513), so warn and continue rather than
+          # aborting the whole bundle.
+          sorted = topo.tsort_with_cycles do |cycles|
+            cyclic = cycles.flatten
+                           .filter_map { |name| @formulae_by_full_name[name] || @formulae_by_name[name] }
+                           .uniq { |f| f[:full_name] }
+                           .map { |f| f[:full_name] }
+            opoo <<~EOS
+              Formulae dependency graph sorting found a circular dependency:
+                #{cyclic.join(", ")}
+              This is usually caused by stale dependency data in installed keg tabs.
+              If it persists, run the following commands and try again:
+                brew update
+                brew uninstall --ignore-dependencies --force #{cyclic.join(" ")}
+                brew install #{cyclic.join(" ")}
+            EOS
+          end
 
-          odie <<~EOS
-            Formulae dependency graph sorting failed (likely due to a circular dependency):
-            #{cycle_first}: #{topo[cycle_first] if topo}
-            #{cycle_last}: #{topo[cycle_last] if topo}
-            Please run the following commands and try again:
-              brew update
-              brew uninstall --ignore-dependencies --force #{cycle_first} #{cycle_last}
-              brew install #{cycle_first} #{cycle_last}
-          EOS
+          @formulae = sorted.filter_map { |name| @formulae_by_full_name[name] || @formulae_by_name[name] }
+                            .uniq { |f| f[:full_name] }
         end
       end
 
@@ -773,6 +760,7 @@ module Homebrew
       class Topo < Hash
         extend T::Generic
         include TSort
+        include Utils::CycleTolerantTSort
 
         K = type_member { { fixed: String } }
         V = type_member { { fixed: T::Array[String] } }

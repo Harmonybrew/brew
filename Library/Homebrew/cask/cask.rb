@@ -2,6 +2,7 @@
 # frozen_string_literal: true
 
 require "bundle_version"
+require "cask/cask_base"
 require "cask/cask_loader"
 require "cask/config"
 require "cask/dsl"
@@ -14,7 +15,6 @@ require "trust"
 module Cask
   # An instance of a cask.
   class Cask
-    extend Forwardable
     extend APIHashable
     extend ::Utils::Output::Mixin
     include Metadata
@@ -112,6 +112,7 @@ module Cask
       @loaded_from_api = loaded_from_api
       @loaded_from_internal_api = loaded_from_internal_api
       @api_source = api_source
+      @language_evaluator = T.let(nil, T.nilable(T.proc.params(languages: T::Array[String]).returns(T.nilable(String))))
       @loader = loader
       # Sorbet has trouble with bound procs assigned to instance variables:
       # https://github.com/sorbet/sorbet/issues/6843
@@ -119,11 +120,14 @@ module Cask
 
       @default_config = T.let(config || Config.new, Config)
 
-      @config = T.let(if config_path.exist?
-                        Config.from_json(File.read(config_path), ignore_invalid_keys: true)
-                      else
-                        @default_config
-      end, Config)
+      @config = T.let(
+        if config_path.exist?
+          Config.from_json(File.read(config_path), ignore_invalid_keys: true)
+        else
+          @default_config
+        end,
+        Config,
+      )
       refresh
     end
 
@@ -193,7 +197,20 @@ module Cask
       nil
     end
 
-    def_delegators :@dsl, *::Cask::DSL::DSL_METHODS
+    def_delegators :@dsl, *(::Cask::DSL::DSL_METHODS - [:language])
+
+    sig {
+      params(
+        args:    String,
+        default: T::Boolean,
+        block:   T.nilable(T.proc.returns(String)),
+      ).returns(T.nilable(String))
+    }
+    def language(*args, default: false, &block)
+      return @language_evaluator.call(config.languages) if args.empty? && block.nil? && @language_evaluator
+
+      dsl!.language(*args, default:, &block)
+    end
 
     sig { returns(DSL::Caveats) }
     def caveats_object = dsl!.caveats_object
@@ -239,6 +256,13 @@ module Cask
     end
 
     sig { returns(T::Boolean) }
+    def installable_artifact?
+      artifacts.any? do |artifact|
+        artifact.respond_to?(:install_phase) || artifact.is_a?(Artifact::StageOnly)
+      end
+    end
+
+    sig { returns(T::Boolean) }
     def supports_linux?
       return true if depends_on.requires_linux?
 
@@ -248,13 +272,6 @@ module Cask
     sig { returns(T::Boolean) }
     def supports_macos?
       !depends_on.requires_linux?
-    end
-
-    # The caskfile is needed during installation when there are
-    # `*flight` blocks or the cask has multiple languages
-    sig { returns(T::Boolean) }
-    def caskfile_only?
-      languages.any? || artifacts.any?(Artifact::AbstractFlightBlock)
     end
 
     sig { returns(T::Boolean) }
@@ -351,7 +368,7 @@ module Cask
 
     sig { returns(T::Boolean) }
     def checksumable?
-      return false if (url = self.url).nil?
+      return false if (url = self.url).nil? || url.to_s.blank?
 
       DownloadStrategyDetector.detect(url.to_s, url.using) <= AbstractFileDownloadStrategy || false
     end
@@ -496,6 +513,7 @@ module Cask
       raise ArgumentError, "Expected cask to be loaded from the API" unless loaded_from_api?
 
       @languages = cask_struct.languages
+      @language_evaluator = ->(languages) { cask_struct.language(languages) }
       @tap_git_head = tap_git_head
       @ruby_source_path = cask_struct.ruby_source_path
       @ruby_source_checksum = cask_struct.ruby_source_checksum
@@ -574,7 +592,7 @@ module Cask
       }
     end
 
-    HASH_KEYS_TO_SKIP = T.let(%w[outdated installed pinned pinned_version versions].freeze, T::Array[String])
+    HASH_KEYS_TO_SKIP = %w[outdated installed pinned pinned_version versions].freeze
     private_constant :HASH_KEYS_TO_SKIP
 
     AUTO_UPDATES_BAD_BUNDLE_VERSIONS = %w[0 0.0].freeze
@@ -590,22 +608,27 @@ module Cask
         return api_to_local_hash(json_cask.dup)
       end
 
-      hash = to_h
+      hash = to_h_with_language_variations
       variations = {}
+      supported_platforms = []
+      on_system_blocks_exist = dsl!.on_system_blocks_exist?
 
-      if dsl!.on_system_blocks_exist?
+      if on_system_blocks_exist
         begin
           OnSystem::VALID_OS_ARCH_TAGS.each do |bottle_tag|
-            next if bottle_tag.linux? && dsl!.os.nil? && !dsl!.sha256_set_for_linux?
-
             macos_requirements = [depends_on.macos, depends_on.maximum_macos].compact
             next if bottle_tag.macos? &&
                     macos_requirements.present? &&
                     !dsl!.depends_on_set_in_block? &&
-                    macos_requirements.any? { |requirement| !requirement.allows?(bottle_tag.to_macos_version) }
+                    macos_requirements.any? do |requirement|
+                      # Avoid recursive equality between cached version-comparison keys across casks.
+                      !requirement.allows?(MacOSVersion.from_symbol(bottle_tag.system))
+                    end
 
             refresh_for_tag(bottle_tag) do
-              to_h.each do |key, value|
+              supported_platforms << bottle_tag.to_sym if platform_supported?(bottle_tag)
+
+              to_h_with_language_variations.each do |key, value|
                 next if HASH_KEYS_TO_SKIP.include? key
                 next if value.to_s == hash[key].to_s
 
@@ -617,10 +640,59 @@ module Cask
         ensure
           refresh
         end
+      else
+        supported_platforms = OnSystem::VALID_OS_ARCH_TAGS.filter_map do |bottle_tag|
+          bottle_tag.to_sym if platform_supported?(bottle_tag)
+        end
       end
 
       hash["variations"] = variations
+      hash["supported_platforms"] = supported_platforms
       hash
+    end
+
+    sig { returns(T::Hash[String, T.untyped]) }
+    def to_h_with_language_variations
+      language_groups = dsl!.language_groups
+      return to_h if language_groups.empty?
+
+      default_language_group = dsl!.default_language_group
+      raise CaskInvalidError.new(self, "No default language specified.") if default_language_group.nil?
+
+      original_config = config
+      language_hashes = language_groups.to_h do |languages|
+        localised_config = original_config.dup
+        localised_config.explicit = original_config.explicit.dup
+        localised_config.languages = [languages.fetch(0)]
+        self.config = localised_config
+        [languages, [to_h, dsl!.language_eval]]
+      end
+      hash = language_hashes.fetch(default_language_group).first
+      hash["language_variations"] = language_hashes.map do |languages, (language_hash, value)|
+        variation = {
+          "languages" => languages,
+          "default"   => languages == default_language_group,
+          "value"     => value,
+        }
+        language_hash.each do |key, language_value|
+          next if HASH_KEYS_TO_SKIP.include? key
+          next if language_value.to_s == hash[key].to_s
+
+          variation[key] = language_value
+        end
+        variation
+      end
+      hash
+    ensure
+      self.config = original_config if original_config
+    end
+
+    sig { returns(T::Hash[String, T.untyped]) }
+    def to_installed_json_hash
+      cask_url = url
+      return {} if cask_url.nil? || cask_url.only_path.blank?
+
+      { "url_specs" => { "only_path" => cask_url.only_path } }
     end
 
     sig { params(uninstall_only: T::Boolean).returns(T::Array[T::Hash[Symbol, T.untyped]]) }
@@ -657,6 +729,26 @@ module Cask
     end
 
     private
+
+    sig { params(bottle_tag: ::Utils::Bottles::Tag).returns(T::Boolean) }
+    def platform_supported?(bottle_tag)
+      return false if bottle_tag.linux? && !supports_linux?
+      return false if bottle_tag.macos? && !supports_macos?
+      return false if version.blank? || sha256.blank? || url.blank?
+      return false unless installable_artifact?
+
+      arch_supported = depends_on.arch&.any? do |arch|
+        required_arch = ::Utils::Bottles::Tag.new(system: bottle_tag.system, arch: arch[:type]).standardized_arch
+        required_arch == bottle_tag.standardized_arch
+      end
+      return false if arch_supported == false
+
+      return true unless bottle_tag.macos?
+
+      [depends_on.macos, depends_on.maximum_macos].compact.all? do |requirement|
+        requirement.allows?(bottle_tag.to_macos_version)
+      end
+    end
 
     # Returns caveats text for API serialization, excluding conditional
     # built-in caveats that depend on the current machine's state.
@@ -735,6 +827,8 @@ module Cask
         end
         return false if combined_version_comparisons.include?(0)
         return false if combined_version_comparisons.present? && combined_version_comparisons.exclude?(-1)
+        return false if combined_version_comparisons.empty? &&
+                        installed_short_version == tap_short_version.rpartition("-").first
       end
 
       return false if [installed_short_version, installed_bundle_version].any? do |installed_plist_version|

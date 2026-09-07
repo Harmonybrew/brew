@@ -24,6 +24,7 @@ AllCops:
   # otherwise taps will be prompted to use newer Ruby syntax too early.
   TargetRubyVersion: 4.0
   NewCops: enable
+  UseProjectIndex: true
   Include:
     - "**/*.rbi"
   Exclude:
@@ -71,6 +72,19 @@ Homebrew/CompactBlank:
     # `blank?` is not necessarily available here:
     - "Homebrew/extend/enumerable.rb"
 
+Homebrew/InstallStepsSourceIndependence:
+  Include:
+    - "Homebrew/install_steps.rb"
+    - "Homebrew/install_steps/**/*.rb"
+
+Homebrew/NoBase64:
+  Description: "Use `String#unpack1` or `Array#pack` instead of the `base64` gem."
+  Include:
+    - "/**/{Formula,Casks}/**/*.rb"
+    - "**/{Formula,Casks}/**/*.rb"
+  Exclude:
+    - "Homebrew/test/**/*.rb"
+
 Homebrew/NoFileutilsRmrf:
   Include:
     - "/**/{Formula,Casks}/**/*.rb"
@@ -93,6 +107,20 @@ Homebrew/NegateInclude:
     - "Homebrew/standalone/init.rb"
     - "Homebrew/rubocops/**/*"
     - "Homebrew/sorbet/tapioca/**/*"
+
+Homebrew/NoInstanceVariableAccessInTests:
+  Description: "Use public `attr_*` accessors instead of `instance_variable_get`/`instance_variable_set` in tests."
+  Include:
+    - "Homebrew/test/**/*.rb"
+  Exclude:
+    - "Homebrew/test/support/fixtures/**/*"
+
+Homebrew/NoSendInTests:
+  Description: "Make the target method public and call it directly instead of using `send` in tests."
+  Include:
+    - "Homebrew/test/**/*.rb"
+  Exclude:
+    - "Homebrew/test/support/fixtures/**/*"
 
 Homebrew/UnreferencedLet:
   Description: "Removes a lazy `let` whose name is never referenced (its block never runs)."
@@ -160,7 +188,6 @@ Layout/LineLength:
       '"~/Library/Caches/',
       '"~/Library/Containers',
       '"~/Application Support',
-      " was verified as official when first introduced to the cask",
     ]
 
 # conflicts with DSL-style path concatenation with `/`
@@ -184,6 +211,35 @@ Lint/DuplicateBranch:
     - "Taps/*/*/*.rb"
     - "/**/{Formula,Casks}/**/*.rb"
     - "**/{Formula,Casks}/**/*.rb"
+
+# Formula files are loaded independently, so constants with the same names do
+# not reassign each other. RBI constants declare their Ruby definitions.
+Lint/ConstantReassignment:
+  Exclude:
+    - "**/*.rbi"
+    - "Taps/*/*/*.rb"
+    - "/**/Formula/**/*.rb"
+    - "**/Formula/**/*.rb"
+
+# Detect references to project APIs marked with a YARD `@deprecated` tag.
+Lint/DeprecatedReference:
+  Enabled: true
+
+# Formula files from separate taps can define the same class without being
+# loaded together. RBI methods declare their Ruby implementations.
+Lint/DuplicateMethods:
+  Exclude:
+    - "**/*.rbi"
+    - "Taps/*/*/*.rb"
+    - "/**/Formula/**/*.rb"
+    - "**/Formula/**/*.rb"
+
+# The project-only index does not include Ruby core or gem APIs.
+Lint/NameTypo:
+  AllowedNames:
+    - "IfNode" # Defined by rubocop-ast.
+    - "instance_method" # Defined by Ruby core.
+    - "send" # Defined by Ruby core.
 
 # so many of these in formulae and can't be autocorrected
 Lint/ParenthesesAsGroupedExpression:
@@ -311,7 +367,6 @@ Sorbet/StrictSigil:
     - "/**/{Formula,Casks}/**/*.rb"
     - "**/{Formula,Casks}/**/*.rb"
     - "Homebrew/bundle/{formula_dumper,checker,commands/exec}.rb" # These aren't typed: true yet.
-    - "Homebrew/formula-analytics/pycall-setup.rbi" # Type stubs for external PyCall/InfluxDB dependencies.
     - "Homebrew/ignorable.rbi" # Workaround for Sorbet to allow aliasing `raise`.
     - "Homebrew/{standalone,startup}/*.rb" # These are loaded before sorbet-runtime
     - "Homebrew/test/**/*.rb"
@@ -420,6 +475,11 @@ Style/HashAsLastArrayItem:
     - "/**/Formula/**/*.rb"
     - "**/Formula/**/*.rb"
 
+# Restore when the fix for https://github.com/rubocop/rubocop/issues/15531
+# is released.
+Style/IfUnlessModifier:
+  Enabled: false
+
 Style/InverseMethods:
   InverseMethods:
     :blank?: :present?
@@ -464,6 +524,12 @@ Style/OptionalBooleanParameter:
 # Rescuing `StandardError` is an understood default.
 Style/RescueStandardError:
   EnforcedStyle: implicit
+
+# The project index compares lexical resolution but Ruby also searches class
+# ancestors, including formula subclasses. Removing `::` can therefore resolve
+# a different constant.
+Style/RedundantConstantBase:
+  Enabled: false
 
 # Returning `nil` is unnecessary.
 Style/ReturnNil:

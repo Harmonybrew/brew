@@ -32,7 +32,7 @@ RSpec.describe Homebrew::DevCmd::Test do
       .and be_a_success
   end
 
-  it "blocks network access when test phase is offline", :integration_test do
+  it "blocks network access when test phase is offline", :integration_test, :needs_sandbox do
     skip "Sandbox not available." unless Sandbox.available?
     skip "Nested sandboxing is not supported." if Sandbox.nested_sandbox?
 
@@ -47,7 +47,7 @@ RSpec.describe Homebrew::DevCmd::Test do
     (HOMEBREW_LINKED_KEGS/formula_name).make_relative_symlink(Formula[formula_name].prefix)
 
     expect { brew "test", "--verbose", formula_name, "HOMEBREW_NO_INSTALL_FROM_API" => "1" }
-      .to output(/curl: \(6\) Could not resolve host: example\.org/).to_stdout
+      .to output(/curl: \((?:6\) Could not resolve host:|7\) Failed to connect to) example\.org/).to_stdout
       .and be_a_failure
   end
 end

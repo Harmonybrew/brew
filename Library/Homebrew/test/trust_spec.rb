@@ -192,6 +192,36 @@ RSpec.describe Homebrew::Trust, :trust_store do
     trust_file.unlink if trust_file&.exist?
   end
 
+  it "uses the provided home when the trust file path is home-based" do
+    root_home = Pathname(TEST_TMPDIR)/"root-home"
+    sudo_home = Pathname(TEST_TMPDIR)/"sudo-home"
+    allow(Dir).to receive(:home).with(ENV.fetch("USER")).and_return(root_home.to_s)
+
+    with_env(HOMEBREW_USER_CONFIG_HOME: root_home/".homebrew") do
+      expect(described_class.trust_file(home: sudo_home)).to eq(sudo_home/".homebrew/trust.json")
+    end
+  end
+
+  it "keeps the configured trust file path when it is not home-based" do
+    root_home = Pathname(TEST_TMPDIR)/"root-home"
+    sudo_home = Pathname(TEST_TMPDIR)/"sudo-home"
+    config_home = Pathname(TEST_TMPDIR)/"xdg-config/homebrew"
+    allow(Dir).to receive(:home).with(ENV.fetch("USER")).and_return(root_home.to_s)
+
+    with_env(HOMEBREW_USER_CONFIG_HOME: config_home) do
+      expect(described_class.trust_file(home: sudo_home)).to eq(config_home/"trust.json")
+    end
+  end
+
+  it "falls back to the current home when USER cannot be looked up" do
+    home = Pathname(TEST_TMPDIR)/"home"
+
+    with_env(USER: "nonexistent_user_zzz", HOME: home, HOMEBREW_USER_CONFIG_HOME: home/".homebrew") do
+      expect { expect(described_class.trust_file).to eq(home/".homebrew/trust.json") }
+        .to output(/Could not determine home directory for `\$USER` \(nonexistent_user_zzz\)/).to_stderr
+    end
+  end
+
   it "trusts a GitHub SSH-remote tap by its name" do
     tap = Tap.fetch("thirdparty", "foo")
     tap.path.mkpath
@@ -387,6 +417,158 @@ RSpec.describe Homebrew::Trust, :trust_store do
     expect(described_class.trusted?(:tap, "thirdparty/foo")).to be(false)
   ensure
     described_class.clear!(:tap)
+    FileUtils.rm_rf HOMEBREW_TAP_DIRECTORY/"thirdparty"
+  end
+
+  it "requires trust for a symlink outside the tap directory that resolves into an untrusted tap" do
+    tap = Tap.fetch("thirdparty", "linked-source")
+    formula_path = tap.formula_dir/"linked-formula.rb"
+    formula_path.dirname.mkpath
+    formula_path.write("class LinkedFormula < Formula; end\n")
+    linked_path = Pathname(TEST_TMPDIR)/"linked-formula.rb"
+    FileUtils.ln_s formula_path, linked_path
+
+    with_env(HOMEBREW_REQUIRE_TAP_TRUST: "1") do
+      expect { described_class.require_trusted_formula!("linked-formula", linked_path) }
+        .to raise_error(Homebrew::UntrustedTapError)
+    end
+  ensure
+    FileUtils.rm_f linked_path if linked_path
+    FileUtils.rm_rf HOMEBREW_TAP_DIRECTORY/"thirdparty"
+  end
+
+  it "uses the canonical tap identity when a symlink crosses between taps" do
+    trusted_tap = Tap.fetch("thirdparty", "trusted-links")
+    untrusted_tap = Tap.fetch("thirdparty", "untrusted-targets")
+    target_path = untrusted_tap.formula_dir/"linked-formula.rb"
+    target_path.dirname.mkpath
+    target_path.write("class LinkedFormula < Formula; end\n")
+    linked_path = trusted_tap.formula_dir/"linked-formula.rb"
+    linked_path.dirname.mkpath
+    FileUtils.ln_s target_path, linked_path
+    described_class.trust!(:tap, trusted_tap)
+
+    with_env(HOMEBREW_REQUIRE_TAP_TRUST: "1") do
+      expect { described_class.require_trusted_formula!("linked-formula", linked_path) }
+        .to raise_error(Homebrew::UntrustedTapError)
+    end
+  ensure
+    described_class.clear!(:tap)
+    FileUtils.rm_rf HOMEBREW_TAP_DIRECTORY/"thirdparty"
+  end
+
+  it "preserves the nominal tap identity for a symlinked whole-tap root" do
+    tap = Tap.fetch("thirdparty", "linked-root")
+    real_tap_path = mktmpdir/"linked-root"
+    (real_tap_path/"Formula").mkpath
+    tap.path.parent.mkpath
+    FileUtils.ln_s real_tap_path, tap.path
+    formula_path = tap.formula_dir/"linked-formula.rb"
+    formula_path.write("class LinkedFormula < Formula; end\n")
+    described_class.trust!(:tap, tap)
+
+    with_env(HOMEBREW_REQUIRE_TAP_TRUST: "1") do
+      expect { described_class.require_trusted_formula!("linked-formula", formula_path) }.not_to raise_error
+    end
+  ensure
+    described_class.clear!(:tap)
+    FileUtils.rm_rf HOMEBREW_TAP_DIRECTORY/"thirdparty"
+  end
+
+  it "falls back to the nominal tap identity for a symlink loop" do
+    tap = Tap.fetch("thirdparty", "looping-link")
+    formula_path = tap.formula_dir/"looping-formula.rb"
+    formula_path.dirname.mkpath
+    FileUtils.ln_s formula_path.basename, formula_path
+
+    with_env(HOMEBREW_REQUIRE_TAP_TRUST: "1") do
+      expect { described_class.require_trusted_formula!("looping-formula", formula_path) }
+        .to raise_error(Homebrew::UntrustedTapError)
+    end
+  ensure
+    FileUtils.rm_rf HOMEBREW_TAP_DIRECTORY/"thirdparty"
+  end
+
+  it "reads the invoking user's trust store for sudoed services" do
+    root_home = Pathname(TEST_TMPDIR)/"root-home"
+    sudo_home = Pathname(TEST_TMPDIR)/"sudo-home"
+    (sudo_home/".homebrew").mkpath
+    (sudo_home/".homebrew/trust.json").write(JSON.generate({ trustedtaps: ["thirdparty/foo"] }))
+    tap = Tap.fetch("thirdparty", "foo")
+    formula_path = tap.formula_dir/"default-trust.rb"
+    formula_path.dirname.mkpath
+
+    allow(Homebrew).to receive(:running_as_root?).and_return(true)
+    allow(Dir).to receive(:home).with(ENV.fetch("USER")).and_return(root_home.to_s)
+    allow(Etc).to receive(:getpwnam).with("brewuser").and_return(double(dir: sudo_home.to_s))
+
+    with_env(HOME: root_home, HOMEBREW_SUDO_USER: "brewuser", HOMEBREW_USER_CONFIG_HOME: root_home/".homebrew") do
+      expect { described_class.require_trusted_formula!("default-trust", formula_path) }.not_to raise_error
+    end
+  ensure
+    FileUtils.rm_rf root_home if root_home
+    FileUtils.rm_rf sudo_home if sudo_home
+    FileUtils.rm_rf HOMEBREW_TAP_DIRECTORY/"thirdparty"
+  end
+
+  it "reads the invoking user's XDG trust store under sudo" do
+    xdg_config_home = Pathname(TEST_TMPDIR)/"sudo-xdg-config"
+    (xdg_config_home/"homebrew").mkpath
+    (xdg_config_home/"homebrew/trust.json").write(JSON.generate({ trustedtaps: ["thirdparty/foo"] }))
+    tap = Tap.fetch("thirdparty", "foo")
+    formula_path = tap.formula_dir/"default-trust.rb"
+    formula_path.dirname.mkpath
+
+    allow(Homebrew).to receive(:running_as_root?).and_return(true)
+    allow(Etc).to receive(:getpwnam).with("brewuser").and_return(double(dir: "/nonexistent"))
+
+    with_env(HOMEBREW_SUDO_USER:        "brewuser",
+             HOMEBREW_USER_CONFIG_HOME: xdg_config_home/"homebrew",
+             XDG_CONFIG_HOME:           xdg_config_home) do
+      expect { described_class.require_trusted_formula!("default-trust", formula_path) }.not_to raise_error
+    end
+  ensure
+    FileUtils.rm_rf xdg_config_home if xdg_config_home
+    FileUtils.rm_rf HOMEBREW_TAP_DIRECTORY/"thirdparty"
+  end
+
+  it "reads the invoking user's Homebrew XDG trust store under sudo" do
+    xdg_config_home = Pathname(TEST_TMPDIR)/"sudo-homebrew-xdg-config"
+    (xdg_config_home/"homebrew").mkpath
+    (xdg_config_home/"homebrew/trust.json").write(JSON.generate({ trustedtaps: ["thirdparty/foo"] }))
+    tap = Tap.fetch("thirdparty", "foo")
+    formula_path = tap.formula_dir/"default-trust.rb"
+    formula_path.dirname.mkpath
+
+    allow(Homebrew).to receive(:running_as_root?).and_return(true)
+    allow(Etc).to receive(:getpwnam).with("brewuser").and_return(double(dir: "/nonexistent"))
+
+    with_env(HOMEBREW_SUDO_USER:        "brewuser",
+             HOMEBREW_USER_CONFIG_HOME: xdg_config_home/"homebrew",
+             XDG_CONFIG_HOME:           nil,
+             HOMEBREW_XDG_CONFIG_HOME:  xdg_config_home) do
+      expect { described_class.require_trusted_formula!("default-trust", formula_path) }.not_to raise_error
+    end
+  ensure
+    FileUtils.rm_rf xdg_config_home if xdg_config_home
+    FileUtils.rm_rf HOMEBREW_TAP_DIRECTORY/"thirdparty"
+  end
+
+  it "warns when the sudo user cannot be looked up" do
+    allow(Homebrew).to receive(:running_as_root?).and_return(true)
+    allow(Etc).to receive(:getpwnam).with("brewuser").and_raise(ArgumentError)
+
+    with_env(HOMEBREW_SUDO_USER: "brewuser") do
+      expect { expect(described_class.trusted?(:tap, "thirdparty/foo")).to be(false) }
+        .to output(
+          Regexp.new(
+            "Could not determine home directory for `\\$HOMEBREW_SUDO_USER` " \
+            "\\(brewuser\\); falling back to " \
+            "#{Regexp.escape(described_class.trust_file.to_s)}\\.",
+          ),
+        ).to_stderr
+    end
+  ensure
     FileUtils.rm_rf HOMEBREW_TAP_DIRECTORY/"thirdparty"
   end
 

@@ -1,6 +1,7 @@
 # typed: strict
 # frozen_string_literal: true
 
+require "system_command"
 require "utils/curl"
 require "utils/github/api"
 
@@ -12,9 +13,67 @@ module SharedAudits
   GITLAB_NOTABILITY_THRESHOLDS = T.let({ forks: 30, stars: 75 }.freeze, T::Hash[Symbol, Integer])
   BITBUCKET_NOTABILITY_THRESHOLDS = T.let({ forks: 30, watchers: 75 }.freeze, T::Hash[Symbol, Integer])
   FORGEJO_NOTABILITY_THRESHOLDS = T.let({ forks: 30, watchers: 30, stars: 75 }.freeze, T::Hash[Symbol, Integer])
+  NEW_DOMAIN_THRESHOLD_DAYS = 30
+  GIT_FORGE_DOMAINS = %w[
+    bitbucket.org
+    codeberg.org
+    github.com
+    github.io
+    gitlab.com
+    gitlab.io
+    sr.ht
+  ].freeze
+  WHOIS_TIMEOUT_SECONDS = 5
+  WHOIS_CREATION_DATE_REGEX = /^\s*(?:creation\s+date|created(?:\s+on)?|registered(?:\s+on)?|
+                                registration\s+(?:date|time))\s*:\s*(\S+)/ix
   @pull_request_author = T.let(nil, T.nilable(String))
   @pull_request_author_computed = T.let(false, T::Boolean)
   @self_submission_cache = T.let({}, T::Hash[String, T::Boolean])
+
+  sig { params(browsed: T.nilable(Date)).returns(T::Boolean) }
+  def self.homepage_browsed_recently?(browsed)
+    return false unless browsed
+
+    today = Date.today
+    browsed <= today && browsed.next_year > today
+  end
+
+  sig { params(homepage: String).returns(T.nilable(String)) }
+  def self.new_domain_problem(homepage)
+    host = begin
+      URI(homepage).host
+    rescue URI::InvalidURIError
+      nil
+    end
+    return if host.blank?
+
+    domain = host.delete_prefix("www.")
+    return if GIT_FORGE_DOMAINS.any? { |forge| domain == forge || domain.end_with?(".#{forge}") }
+    return if which("whois").nil?
+
+    result = begin
+      SystemCommand.run("whois", args: [domain], print_stderr: false, timeout: WHOIS_TIMEOUT_SECONDS)
+    rescue Timeout::Error
+      nil
+    end
+    return if result.nil? || !result.status.success?
+
+    # `whois` may concatenate the IANA record for the TLD (whose creation date is
+    # always ancient) with the registry record for the domain, so use the newest date.
+    registered_on = result.stdout.lines.filter_map do |line|
+      value = line[WHOIS_CREATION_DATE_REGEX, 1]
+      next if value.nil?
+
+      Date.parse(value)
+    rescue Date::Error
+      nil
+    end.max
+    return if registered_on.nil?
+    return if (Date.today - registered_on) >= NEW_DOMAIN_THRESHOLD_DAYS
+
+    "`homepage` domain `#{domain}` was registered on #{registered_on}: " \
+      "homepages should exist for at least #{NEW_DOMAIN_THRESHOLD_DAYS} days before inclusion"
+  end
 
   sig { returns(T.nilable(String)) }
   def self.pull_request_author
@@ -143,7 +202,7 @@ module SharedAudits
   def self.forgejo_repo_data(user, repo)
     @forgejo_repo_data ||= T.let({}, T.nilable(T::Hash[String, T.untyped]))
     @forgejo_repo_data["#{user}/#{repo}"] ||= begin
-      result = Utils::Curl.curl_output("https://codeberg.org/api/v1/repos/#{user}/#{repo}")
+      result = Utils::Curl.curl_output("https://codeberg.org/api/v1/repos/#{user}/#{repo}", "--fail")
 
       JSON.parse(result.stdout) if result.status.success?
     end
@@ -240,9 +299,10 @@ module SharedAudits
              "<#{notability_thresholds.fetch(:stars)} stars)"
     end
 
-    return if Date.parse(metadata["created_at"]) <= (Date.today - 30)
+    age_days = (Date.today - Date.parse(metadata["created_at"])).to_i
+    return if age_days >= 30
 
-    "GitHub repository too new (<30 days old)"
+    "GitHub repository too new (#{age_days} days old, 30 days required)"
   end
 
   sig { params(user: String, repo: String, self_submission: T::Boolean).returns(T.nilable(String)) }
@@ -265,9 +325,10 @@ module SharedAudits
              "<#{notability_thresholds.fetch(:stars)} stars)"
     end
 
-    return if Date.parse(metadata["created_at"]) <= (Date.today - 30)
+    age_days = (Date.today - Date.parse(metadata["created_at"])).to_i
+    return if age_days >= 30
 
-    "GitLab repository too new (<30 days old)"
+    "GitLab repository too new (#{age_days} days old, 30 days required)"
   end
 
   sig { params(user: String, repo: String, self_submission: T::Boolean).returns(T.nilable(String)) }
@@ -283,7 +344,8 @@ module SharedAudits
 
     return "Bitbucket fork (not canonical repository)" unless metadata["parent"].nil?
 
-    return "Bitbucket repository too new (<30 days old)" if Date.parse(metadata["created_on"]) >= (Date.today - 30)
+    age_days = (Date.today - Date.parse(metadata["created_on"])).to_i
+    return "Bitbucket repository too new (#{age_days} days old, 30 days required)" if age_days < 30
 
     forks_result = Utils::Curl.curl_output("--request", "GET", "#{api_url}/forks")
     return unless forks_result.status.success?
@@ -331,9 +393,10 @@ module SharedAudits
              "<#{notability_thresholds.fetch(:stars)} stars)"
     end
 
-    return if Date.parse(metadata["created_at"]) <= (Date.today - 30)
+    age_days = (Date.today - Date.parse(metadata["created_at"])).to_i
+    return if age_days >= 30
 
-    "Forgejo repository too new (<30 days old)"
+    "Forgejo repository too new (#{age_days} days old, 30 days required)"
   end
 
   sig { params(url: String).returns(T.nilable(String)) }

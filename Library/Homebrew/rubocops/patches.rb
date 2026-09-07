@@ -11,7 +11,7 @@ module RuboCop
         extend AutoCorrector
 
         # Keep in sync with `Patch::TYPES` in `Library/Homebrew/patch.rb`.
-        PATCH_TYPES = T.let([:unofficial, :backport, :cherry_pick].freeze, T::Array[Symbol])
+        PATCH_TYPES = [:unofficial, :backport, :cherry_pick].freeze
 
         sig { override.params(formula_nodes: FormulaNodes).void }
         def audit_formula(formula_nodes)
@@ -143,13 +143,14 @@ module RuboCop
         def resolves_problems(node)
           unless node.str_type?
             offending_node(node)
-            problem "`resolves` should be passed identifier strings (CVE/GHSA id or issue URL)"
+            problem "`resolves` should be passed identifier strings (CVE/GHSA/OSV id or issue URL)"
             return
           end
 
           value = string_content(node)
           return if value.match?(/\ACVE-\d{4}-\d{4,}\z/)
           return if value.match?(/\AGHSA(-[23456789cfghjmpqrvwx]{4}){3}\z/)
+          return if value.match?(/\AOSV-\d{4}-\d+\z/)
           return if value.match?(%r{\Ahttps?://})
 
           offending_node(node)
@@ -159,7 +160,7 @@ module RuboCop
               corrector.replace(node.source_range, corrected.inspect)
             end
           else
-            problem "`resolves` should be a CVE/GHSA identifier or issue URL, got: #{value.inspect}"
+            problem "`resolves` should be a CVE/GHSA/OSV identifier or issue URL, got: #{value.inspect}"
           end
         end
 

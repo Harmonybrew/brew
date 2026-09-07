@@ -1,7 +1,6 @@
 # typed: strict
 # frozen_string_literal: true
 
-require "install"
 require "utils/output"
 
 module OS
@@ -23,6 +22,8 @@ module OS
             return
           end
 
+          require "install"
+
           pkgconf = ::Formula["pkgconf"]
 
           context = T.unsafe(self).build_install_context(pkgconf, flags: [])
@@ -32,7 +33,7 @@ module OS
             T.unsafe(self).reinstall_formula(context)
             ohai "Reinstalled pkgconf due to macOS version mismatch"
           rescue
-            ofail Homebrew::Pkgconf.mismatch_warning_message(mismatch)
+            ofail Homebrew::Pkgconf.mismatch_warning_message(mismatch).to_s
           end
         end
       end

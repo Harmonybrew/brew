@@ -46,13 +46,14 @@ RSpec.describe "ENV" do
       end
 
       it "does not mutate the interface" do
-        expected = subject.methods
+        # Lazy-loaded gems may add methods to Hash without extending this object.
+        expected = subject.singleton_methods
 
         subject.with_build_environment do
-          expect(subject.methods).to eq(expected)
+          expect(subject.singleton_methods).to eq(expected)
         end
 
-        expect(subject.methods).to eq(expected)
+        expect(subject.singleton_methods).to eq(expected)
       end
     end
 
@@ -272,6 +273,47 @@ RSpec.describe "ENV" do
       it "sets the debug symbols flag" do
         env.set_debug_symbols
         expect(env["HOMEBREW_CCCFG"]).to include("D")
+      end
+    end
+
+    describe "#llvm_clang" do
+      before { env.llvm_clang }
+
+      it "sets HOMEBREW_CC to shim name" do
+        expect(env["HOMEBREW_CC"]).to eq "llvm_clang"
+      end
+
+      it "sets CC/CXX to real names" do
+        expect(env["CC"]).to eq "clang"
+        expect(env["CXX"]).to eq "clang++"
+        expect(env["OBJC"]).to eq "clang"
+        expect(env["OBJCXX"]).to eq "clang++"
+      end
+    end
+
+    describe "when using versioned GCC" do
+      let(:gcc) { "gcc-#{CompilerConstants::GNU_GCC_VERSIONS.last}" }
+
+      before { env.method(gcc).call }
+
+      it "sets versioned HOMEBREW_CC" do
+        expect(env["HOMEBREW_CC"]).to eq gcc
+      end
+
+      it "sets unversioned CC/CXX on Linux", :needs_linux do
+        expect(env["CC"]).to eq "gcc"
+        expect(env["CXX"]).to eq "g++"
+        expect(env["OBJC"]).to eq "gcc"
+        expect(env["OBJCXX"]).to eq "g++"
+      end
+
+      # We keep versioned name on macOS as /usr/bin/gcc is Clang which may not
+      # be compatible with binaries created with GCC, e.g. if using libstdc++.
+      it "sets versioned CC/CXX on macOS", :needs_macos do
+        expect(env["CC"]).to eq gcc
+        expect(env["CXX"]).to eq gcc.sub("gcc", "g++")
+        expect(env["OBJC"]).to eq gcc
+        expect(env["OBJCXX"]).to eq gcc.sub("gcc", "g++")
       end
     end
   end

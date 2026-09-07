@@ -1,6 +1,8 @@
 # typed: strict
 # frozen_string_literal: true
 
+require "unpack_strategy"
+
 class Bottle
   include Downloadable
 
@@ -142,6 +144,10 @@ class Bottle
     retry
   end
 
+  # Whether the cached bottle can be reused without downloading it again. An
+  # immutable GitHub Packages blob is named after its own digest, so matching
+  # that name is enough to skip the download — but it says nothing about the
+  # file's contents, which every consumer must still verify before extracting.
   sig { override.returns(T::Boolean) }
   def downloaded_and_valid?
     return false unless cached_download.file?
@@ -154,6 +160,45 @@ class Bottle
     return false unless downloader.immutable_bottle_blob?
 
     downloader.bottle_blob_sha256 == resource_checksum.hexdigest
+  end
+
+  # Callers verify the cached download before consuming it. On failure, discard
+  # the cached file only when it is genuinely corrupt and retry once with a
+  # fresh download; a file that matches its checksum is kept and the original
+  # error re-raised.
+  sig { params(quiet: T::Boolean, _block: T.proc.void).void }
+  def with_corrupt_download_retry(quiet: false, &_block)
+    yield
+  rescue => e
+    # A checksum mismatch has already hashed the file and proven it
+    # corrupt; only other failures, e.g. during extraction, need a fresh
+    # hash to decide whether the file can be kept.
+    discard_corrupt_cached_download(known_corrupt: e.is_a?(ChecksumMismatchError))
+    raise if cached_download.exist?
+
+    downloading!
+    fetch(quiet:)
+    extracting!
+    yield
+  end
+
+  sig { params(known_corrupt: T::Boolean).void }
+  def discard_corrupt_cached_download(known_corrupt: false)
+    expected_checksum = resource.checksum
+    return if expected_checksum.nil?
+    return unless cached_download.file?
+
+    unless known_corrupt
+      # The remembered digest cannot be trusted here: the failed extraction
+      # may mean the file was corrupted in place without changing the
+      # metadata that keys the digest cache, so forget it and hash afresh.
+      verification_cache = Downloadable.verification_cache
+      verification_cache.invalidate!(cached_download)
+      return if verification_cache.sha256(cached_download) == expected_checksum.hexdigest
+    end
+
+    opoo "Removing corrupt cached download: #{cached_download.basename}"
+    clear_cache
   end
 
   sig { override.returns(T.nilable(Integer)) }
@@ -170,30 +215,53 @@ class Bottle
 
   sig { returns(T::Boolean) }
   def compatible_locations?
-    @spec.compatible_locations?(tag: @tag)
+    return true if compatible_locations_from_tab?
+
+    fetch_tab(quiet: true)
+    compatible_locations_from_tab?
+  rescue DownloadError, Resource::BottleManifest::Error
+    false
+  end
+
+  sig { returns(T.any(Symbol, String)) }
+  def built_cellar
+    tab = tab_attributes
+    if tab["padded_prefix"] == true && (built_prefix = tab["built_prefix"])
+      "#{built_prefix}/Cellar"
+    else
+      @spec.tag_to_cellar(@tag)
+    end
   end
 
   # Does the bottle need to be relocated?
   sig { returns(T::Boolean) }
   def skip_relocation?
     attrs = tab_attributes
-    tab = Tab.new(attrs) unless attrs.empty?
+    tab = Tab.new(**attrs.transform_keys(&:to_sym)) unless attrs.empty?
     @spec.skip_relocation?(tag: @tag, tab:)
   end
 
   sig { void }
-  def stage = downloader.stage
+  def stage
+    with_corrupt_download_retry do
+      verify_download_integrity(cached_download)
+      downloader.stage
+    end
+  rescue ChecksumMismatchError
+    # The retry's fresh download can itself fail verification, raising from
+    # inside the rescue clause above: remove the known-bad download so the
+    # next attempt fetches it again.
+    clear_cache
+    raise
+  end
 
   sig { params(timeout: T.nilable(T.any(Integer, Float)), quiet: T::Boolean).void }
   def fetch_tab(timeout: nil, quiet: false)
     return unless (resource = github_packages_manifest_resource)
 
     begin
+      # `$HOMEBREW_BOTTLE_DOMAIN` fallback is configured on the resource below.
       resource.fetch(timeout:, quiet:)
-    rescue DownloadError
-      raise unless fallback_on_error?
-
-      retry
     rescue Resource::BottleManifest::Error
       raise if @fetch_tab_retried
 
@@ -236,11 +304,75 @@ class Bottle
     resource.path_exec_files
   end
 
+  sig { returns(T.nilable(T::Hash[String, Object])) }
+  def sbom_supplement
+    resource = github_packages_manifest_resource
+    return unless resource&.downloaded_and_valid?
+
+    resource.sbom_supplement
+  end
+
   sig { returns(Filename) }
   def filename = Filename.new(@name, @pkg_version, @tag, @spec.rebuild)
 
+  sig { override.returns(Pathname) }
+  def staged_path_from_download_queue
+    bottle_filename = filename
+    HOMEBREW_TEMP_CELLAR/bottle_filename.name/bottle_filename.version.to_s
+  end
+
+  sig { returns(Pathname) }
+  def staged_path_from_download_queue_marker
+    Pathname("#{staged_path_from_download_queue}.poured")
+  end
+
+  sig { override.params(_download: Pathname, pour: T::Boolean).returns(T::Boolean) }
+  def stage_from_download_queue?(_download, pour:)
+    pour
+  end
+
+  sig { override.params(download: Pathname, pour: T::Boolean).void }
+  def stage_from_download_queue(download, pour:)
+    return unless pour
+
+    bottle_tmp_keg = staged_path_from_download_queue
+    bottle_poured_file = staged_path_from_download_queue_marker
+
+    # Stay quiet on the retry: the download queue is redrawing its own
+    # progress lines while this runs in a worker thread.
+    with_corrupt_download_retry(quiet: true) do
+      HOMEBREW_TEMP_CELLAR.mkpath
+
+      next if bottle_poured_file.exist?
+
+      FileUtils.rm(bottle_poured_file) if bottle_poured_file.symlink?
+      FileUtils.rm_r(bottle_tmp_keg) if bottle_tmp_keg.directory?
+
+      verify_download_integrity(download)
+      UnpackStrategy.detect(download, prioritize_extension: true)
+                    .extract_nestedly(to: HOMEBREW_TEMP_CELLAR)
+
+      # Create a separate file to mark a completed extraction. This avoids
+      # a potential race condition if a user interrupts the install.
+      # We use a symlink to easily check that both this extra status file
+      # and the real extracted directory exist via `Pathname#exist?`.
+      FileUtils.ln_s(bottle_tmp_keg, bottle_poured_file)
+    # Catch any exception type here to clean up partial queued extractions.
+    rescue Exception # rubocop:disable Lint/RescueException
+      ignore_interrupts do
+        FileUtils.rm_r(bottle_tmp_keg) if bottle_tmp_keg.directory?
+        bottle_tmp_keg.parent.rmdir_if_possible
+      end
+      raise
+    end
+  end
+
   sig { returns(T.nilable(Resource::BottleManifest)) }
   def github_packages_manifest_resource
+    # `$HOMEBREW_BOTTLE_DOMAIN` may be a legacy flat-file mirror, so its
+    # bottle resource does not necessarily use the GitHub Packages strategy.
+    custom_bottle_domain = Homebrew::EnvConfig.bottle_domain_custom? &&
+                           root_url == Homebrew::EnvConfig.bottle_domain
     return if @resource.download_strategy != CurlGitHubPackagesDownloadStrategy
 
     @github_packages_manifest_resource ||= T.let(
@@ -255,11 +387,18 @@ class Bottle
 
         image_name = GitHubPackages.image_formula_name(@name)
         image_tag = GitHubPackages.image_version_rebuild(version_rebuild)
+        manifest_path = "#{image_name}/manifests/#{image_tag}"
         resource.url(
-          "#{root_url}/#{image_name}/manifests/#{image_tag}",
+          "#{root_url}/#{manifest_path}",
           using:   CurlGitHubPackagesDownloadStrategy,
           headers: ["Accept: application/vnd.oci.image.index.v1+json"],
         )
+        # Give a legacy mirror the first chance to serve the manifest. Many
+        # contain only bottle archives, so retain GHCR as a fallback. By
+        # contrast, `$HOMEBREW_ARTIFACT_DOMAIN` must provide an OCI registry
+        # proxy for bottle blobs and manifests; the strategy rewrites the GHCR
+        # URL for it.
+        resource.mirror("#{HOMEBREW_BOTTLE_DEFAULT_DOMAIN}/#{manifest_path}") if custom_bottle_domain
         T.cast(resource.downloader, CurlGitHubPackagesDownloadStrategy).resolved_basename =
           "#{name}-#{version_rebuild}.bottle_manifest.json"
         resource
@@ -276,6 +415,13 @@ class Bottle
 
   private
 
+  sig { returns(T::Boolean) }
+  def compatible_locations_from_tab?
+    tab = tab_attributes
+    @spec.compatible_locations?(tag: @tag, built_prefix: tab["built_prefix"],
+                                padded_prefix: tab["padded_prefix"] == true)
+  end
+
   sig { params(specs: T::Hash[Symbol, T.anything]).returns(T::Hash[Symbol, T.anything]) }
   def select_download_strategy(specs)
     odie "cannot select download strategy for #{name} because root_url is nil" if @root_url.nil?
@@ -288,7 +434,7 @@ class Bottle
   def fallback_on_error?
     # Use the default bottle domain as a fallback mirror
     if @resource.url&.start_with?(Homebrew::EnvConfig.bottle_domain) &&
-       Homebrew::EnvConfig.bottle_domain != HOMEBREW_BOTTLE_DEFAULT_DOMAIN
+       Homebrew::EnvConfig.bottle_domain_custom?
       opoo "Bottle missing, falling back to the default domain..."
       root_url(HOMEBREW_BOTTLE_DEFAULT_DOMAIN)
       @github_packages_manifest_resource = T.let(nil, T.nilable(Resource::BottleManifest))

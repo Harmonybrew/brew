@@ -2,6 +2,7 @@
 # frozen_string_literal: true
 
 require "digest"
+require "downloadable"
 require "erb"
 require "utils/github"
 require "utils/output"
@@ -133,7 +134,9 @@ module Homebrew
             raise "Downloaded URL is not archive"
           end
 
-          @sha256 = T.let(filepath.sha256, T.nilable(String))
+          # The missing-checksum warning during the fetch above has already
+          # hashed the file, so reuse its digest.
+          @sha256 = T.let(Downloadable.verification_cache.sha256(filepath), T.nilable(String))
         end
 
         if @github
@@ -239,7 +242,7 @@ module Homebrew
             system "shards", "build", "--release"
             bin.install "bin/#{name}"
         <% elsif @mode == :go %>
-            system "go", "build", *std_go_args(ldflags: "-s -w")
+            system "go", "build", *std_go_args
         <% elsif @mode == :meson %>
             system "meson", "setup", "build", *std_meson_args
             system "meson", "compile", "-C", "build", "--verbose"

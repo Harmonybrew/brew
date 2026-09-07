@@ -3,9 +3,136 @@
 
 require "cmd/shared_examples/args_parse"
 require "dev-cmd/tests"
+require "parallel_tests/rspec/runner"
 
 RSpec.describe Homebrew::DevCmd::Tests do
   it_behaves_like "parseable arguments"
+  it_behaves_like "a documented command", "tests"
+
+  describe "#run" do
+    subject(:tests) { described_class.new(args) }
+
+    let(:args) { [] }
+
+    before do
+      allow(Homebrew).to receive_messages(valid_gem_groups: [], install_bundler_gems!: nil)
+      allow(tests).to receive_messages(setup_environment!: nil, check_test_environment!: nil)
+    end
+
+    context "when changed tests only run on another OS" do
+      let(:args) { ["--changed"] }
+      let(:changed_file) do
+        if OS.linux?
+          "Library/Homebrew/cask/cask.rb"
+        else
+          "Library/Homebrew/os/linux/ld.rb"
+        end
+      end
+
+      before do
+        allow(Utils::Git).to receive(:changed_files).and_return([changed_file])
+      end
+
+      it "does not invoke RSpec" do
+        expect(tests).not_to receive(:system)
+
+        expect { tests.run }.to output(/No tests are available to run on this operating system/).to_stderr
+      end
+    end
+
+    context "when an explicit test only runs on another OS" do
+      let(:args) { ["--only=#{test_name}"] }
+      let(:test_name) { OS.linux? ? "cask/cask" : "os/linux/ld" }
+
+      it "fails instead of reporting success without running the test" do
+        expect(tests).not_to receive(:system)
+
+        expect { tests.run }.to raise_error(UsageError, /No tests are available to run on this operating system/)
+      end
+    end
+
+    context "when loading tests without running examples" do
+      let(:args) { ["--load-only", "--no-parallel", "--only=warnings,exceptions"] }
+
+      it "loads each selected file in a separate RSpec process" do
+        invoked_arguments = T.let([], T::Array[String])
+        allow(tests).to receive(:system) do |*arguments|
+          invoked_arguments = arguments
+          system "/usr/bin/true"
+        end
+
+        tests.run
+
+        expect(invoked_arguments)
+          .to start_with("bundle", "exec", "parallel_rspec")
+          .and array_including_cons("--test-file-limit", "1", "-n", "1", "--")
+          .and include("--dry-run")
+          .and end_with("--", "test/warnings_spec.rb", "test/exceptions_spec.rb")
+      end
+    end
+
+    context "when loading a line-qualified test" do
+      let(:args) { ["--load-only", "--only=warnings:7"] }
+
+      it "loads the entire file" do
+        invoked_arguments = T.let([], T::Array[String])
+        allow(tests).to receive(:system) do |*arguments|
+          invoked_arguments = arguments
+          system "/usr/bin/true"
+        end
+
+        tests.run
+
+        expect(invoked_arguments).to end_with("--", "test/warnings_spec.rb")
+      end
+    end
+
+    context "when sharding tests" do
+      let(:args) { ["--shard=2/2"] }
+
+      it "runs only the selected shard" do
+        ENV["CI"] = "1"
+        allow(Dir).to receive(:glob).with("test/**/*_spec.rb")
+                                    .and_return(%w[test/a_spec.rb test/b_spec.rb test/c_spec.rb test/d_spec.rb])
+        expect(ParallelTests::RSpec::Runner).to receive(:tests_in_groups)
+          .with(%w[test/a_spec.rb test/b_spec.rb test/c_spec.rb test/d_spec.rb], 2,
+                runtime_log: "tests/parallel_runtime_rspec.log")
+          .and_return([
+            %w[test/a_spec.rb test/c_spec.rb],
+            %w[test/b_spec.rb test/d_spec.rb],
+          ])
+        invoked_arguments = T.let([], T::Array[String])
+        allow(tests).to receive(:system) do |*arguments|
+          invoked_arguments = arguments
+          system "/usr/bin/true"
+        end
+
+        tests.run
+
+        expect(invoked_arguments).to end_with("--", "test/b_spec.rb", "test/d_spec.rb")
+      end
+    end
+  end
+
+  describe "#ensure_test_dependency!" do
+    include Test::Helper::Dependencies
+
+    it "fails when a dependency is missing on CI" do
+      ENV["CI"] = "1"
+      ENV.delete("HOMEBREW_TEST_BOT")
+
+      expect { ensure_test_dependency!(false, "Dependency is not installed.") }
+        .to raise_error(RuntimeError, "Dependency is not installed.")
+    end
+
+    it "skips when a dependency is missing under `brew test-bot`" do
+      ENV["CI"] = "1"
+      ENV["HOMEBREW_TEST_BOT"] = "1"
+
+      expect(self).to receive(:skip).with("Dependency is not installed.")
+      ensure_test_dependency!(false, "Dependency is not installed.")
+    end
+  end
 
   describe "#check_test_environment!", :needs_linux do
     subject(:tests) { described_class.new([]) }
@@ -14,47 +141,70 @@ RSpec.describe Homebrew::DevCmd::Tests do
       require "extend/os/linux/dev-cmd/tests"
       require "sandbox"
 
+      allow(Homebrew::EnvConfig).to receive(:sandbox_linux?).and_return(true)
       allow(GitHub::Actions).to receive(:env_set?).and_return(false)
     end
 
     it "does not require the Linux sandbox when Linux sandboxing is disabled" do
+      allow(Homebrew::EnvConfig).to receive(:sandbox_linux?).and_return(false)
+      allow(Sandbox).to receive_messages(available?: false, failure_reason: "sandbox unavailable")
+      expect(Sandbox).not_to receive(:ensure_sandbox_available!)
+
+      expect { tests.check_test_environment! }.not_to raise_error
+    end
+
+    it "does not fail on GitHub Actions when the Linux sandbox is unavailable" do
       allow(Sandbox).to receive(:available?).and_return(false)
-      expect(Sandbox).not_to receive(:ensure_sandbox_installed!)
-      expect(Sandbox).not_to receive(:configure!)
-
-      with_env(HOMEBREW_NO_SANDBOX_LINUX: "1") do
-        expect { tests.send(:check_test_environment!) }.not_to raise_error
-      end
-    end
-
-    it "raises when the requested Linux sandbox is unavailable" do
-      allow(Sandbox).to receive_messages(available?:     false,
-                                         failure_reason: "Bubblewrap is not working.")
-      expect(Sandbox).to receive(:ensure_sandbox_installed!).with(install_from_tests: true)
-
-      expect { tests.send(:check_test_environment!) }
-        .to raise_error(UsageError, "Invalid usage: Bubblewrap is not working.")
-    end
-
-    it "installs and probes sandbox availability when Linux sandboxing is enabled" do
-      allow(Sandbox).to receive(:available?).and_return(true)
-      expect(Sandbox).to receive(:ensure_sandbox_installed!).with(install_from_tests: true)
-
-      expect { tests.send(:check_test_environment!) }.not_to raise_error
-    end
-
-    it "configures the sandbox on GitHub Actions when Linux sandboxing is enabled" do
       allow(GitHub::Actions).to receive(:env_set?).and_return(true)
-      allow(Sandbox).to receive(:available?).and_return(true)
-      expect(Sandbox).to receive(:configure!)
-      expect(Sandbox).not_to receive(:ensure_sandbox_installed!)
+      expect(Sandbox).not_to receive(:ensure_sandbox_available!)
 
-      expect { tests.send(:check_test_environment!) }.not_to raise_error
+      expect { tests.check_test_environment! }.not_to raise_error
+    end
+
+    it "fails outside GitHub Actions when the Linux sandbox is unavailable" do
+      allow(Sandbox).to receive_messages(available?: false, failure_reason: "Landlock is not available.")
+
+      expect { tests.check_test_environment! }
+        .to raise_error(RuntimeError, "Landlock is not available.")
+    end
+
+    it "passes when the Linux sandbox is available" do
+      allow(Sandbox).to receive(:available?).and_return(true)
+
+      expect { tests.check_test_environment! }.not_to raise_error
+    end
+  end
+
+  describe "#setup_environment!" do
+    subject(:tests) { described_class.new([]) }
+
+    before do
+      require "api"
+
+      allow(Homebrew::API).to receive(:fetch_api_files!)
+    end
+
+    it "keeps generic cache files out of the sandboxed test home" do
+      tests.setup_environment!
+
+      expect(ENV.fetch("XDG_CACHE_HOME")).to eq("#{HOMEBREW_CACHE}/tests")
+      expect(ENV.fetch("XDG_CACHE_HOME")).not_to start_with("#{Dir.home}/")
+    end
+
+    it "can disable Sorbet runtime" do
+      ENV["HOMEBREW_TESTS_NO_SORBET_RUNTIME"] = "1"
+      tests.setup_environment!
+
+      expect([
+        ENV.fetch("HOMEBREW_TESTS_NO_SORBET_RUNTIME", nil),
+        ENV.fetch("HOMEBREW_SORBET_RUNTIME", nil),
+        ENV.fetch("HOMEBREW_SORBET_RECURSIVE", nil),
+      ]).to eq(["1", nil, nil])
     end
   end
 
   describe "#changed_test_files" do
-    subject(:changed_test_files) { tests.send(:changed_test_files) }
+    subject(:changed_test_files) { tests.changed_test_files }
 
     let(:tests) { described_class.new([]) }
 
@@ -110,7 +260,7 @@ RSpec.describe Homebrew::DevCmd::Tests do
         expect(changed_test_files).to include("test/cmd/outdated_spec.rb")
         expect(changed_test_files).not_to include("test/cmd/help_spec.rb")
         expect(changed_test_files).not_to include("test/dev-cmd/pr-pull_spec.rb")
-        expect(changed_test_files).not_to include("test/cmd/bundle/remove_subcommand_spec.rb")
+        expect(changed_test_files).not_to include("test/cmd/bundle/cleanup_subcommand_spec.rb")
       end
     end
   end

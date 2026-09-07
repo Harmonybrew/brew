@@ -27,6 +27,86 @@ RSpec.describe Homebrew::Cleanup do
     FileUtils.rm_rf HOMEBREW_LIBRARY/"Homebrew"
   end
 
+  describe "::install_formula_clean!" do
+    it "does not report a formula when nothing was cleaned" do
+      formula = Testball.new
+
+      allow(described_class).to receive(:install_cleanup_formulae).with([formula]).and_return([formula])
+      expect_any_instance_of(described_class).to receive(:cleanup_formula).with(formula, quiet: true)
+
+      with_env(HOMEBREW_NO_ENV_HINTS: "1") do
+        expect { described_class.install_formula_clean!(formula) }.not_to output.to_stdout
+      end
+    end
+
+    it "reports a formula when it was cleaned" do
+      formula = Testball.new
+      stale_path = mktmpdir/"testball--0.0"
+      stale_path.write "stale"
+
+      allow(described_class).to receive(:install_cleanup_formulae).with([formula]).and_return([formula])
+      expect_any_instance_of(described_class).to receive(:cleanup_formula)
+        .with(formula, quiet: true) do |cleanup, package, **|
+        expect(package).to be(formula)
+        cleanup.cleanup_path(stale_path) { stale_path.unlink }
+      end
+
+      with_env(HOMEBREW_NO_ENV_HINTS: "1") do
+        expect { described_class.install_formula_clean!(formula) }.to output(<<~EOS).to_stdout
+          ==> Running `brew cleanup testball`...
+          Removing: #{stale_path}... (#{stale_path.abv})
+        EOS
+      end
+    end
+  end
+
+  describe "::install_clean!" do
+    it "does not report formulae and casks when nothing was cleaned", :cask do
+      formula = Testball.new
+      cask = Cask::Cask.new("local-caffeine")
+
+      allow(described_class).to receive(:install_cleanup_formulae).with([formula]).and_return([formula])
+      expect(Utils).to receive(:parallel_map).with([formula, cask]).and_call_original
+      expect_any_instance_of(described_class).to receive(:cleanup_formula)
+        .with(formula, quiet: true, cache_db: false, cleanup_unreferenced: false)
+      expect_any_instance_of(described_class).to receive(:cleanup_cask)
+        .with(cask, cleanup_unreferenced: false)
+      expect_any_instance_of(described_class).to receive(:cleanup_cache_db).with(no_args)
+      expect_any_instance_of(described_class).to receive(:cleanup_unreferenced_downloads).with(no_args)
+
+      with_env(HOMEBREW_NO_ENV_HINTS: "1") do
+        expect { described_class.install_clean!(formulae: [formula], casks: [cask]) }.not_to output.to_stdout
+      end
+    end
+
+    it "reports cleanup paths in real time without package headings", :cask do
+      formula = Testball.new
+      cask = Cask::Cask.new("local-caffeine")
+      stale_path = mktmpdir/"testball--0.0"
+      stale_path.write "stale"
+
+      allow(described_class).to receive(:install_cleanup_formulae).with([formula]).and_return([formula])
+      expect_any_instance_of(described_class).to receive(:cleanup_formula) do |cleanup, package, **|
+        expect(package).to be(formula)
+        cleanup.cleanup_path(stale_path) do
+          expect($stdout.string).to include("Removing: #{stale_path}...")
+          stale_path.unlink
+        end
+      end
+      expect_any_instance_of(described_class).to receive(:cleanup_cask)
+        .with(cask, cleanup_unreferenced: false)
+      expect_any_instance_of(described_class).to receive(:cleanup_cache_db).with(no_args)
+      expect_any_instance_of(described_class).to receive(:cleanup_unreferenced_downloads).with(no_args)
+
+      with_env(HOMEBREW_NO_ENV_HINTS: "1") do
+        expect { described_class.install_clean!(formulae: [formula], casks: [cask]) }.to output(<<~EOS).to_stdout
+          ==> Cleanup
+          Removing: #{stale_path}... (#{stale_path.abv})
+        EOS
+      end
+    end
+  end
+
   describe "::prune?" do
     subject(:path) { HOMEBREW_CACHE/"foo" }
 
@@ -46,6 +126,18 @@ RSpec.describe Homebrew::Cleanup do
   end
 
   describe "::cleanup" do
+    it "cleans installed casks during periodic cleanup", :cask do
+      cask = Cask::Cask.new("local-caffeine")
+      ENV["HOMEBREW_NO_AUTOREMOVE"] = "1"
+      allow(Formula).to receive(:installed).and_return([])
+      allow(Cask::Caskroom).to receive(:casks).and_return([cask])
+
+      expect(cleanup).to receive(:cleanup_cask)
+        .with(cask, ds_store: false, cleanup_legacy_downloads: false, cleanup_unreferenced: false)
+
+      cleanup.clean!(periodic: true)
+    end
+
     it "removes .DS_Store and lock files" do
       cleanup.clean!
 
@@ -75,6 +167,18 @@ RSpec.describe Homebrew::Cleanup do
       cleanup.clean!
 
       expect(lock_file).to exist
+    end
+
+    it "cleans up unreferenced downloads once, however many formulae are installed" do
+      ENV["HOMEBREW_NO_AUTOREMOVE"] = "1"
+      installed = ["foo", "bar", "baz"].map do |name|
+        instance_double(Formula, name:, eligible_kegs_for_cleanup: [])
+      end
+      allow(Formula).to receive(:installed).and_return(installed)
+
+      expect(cleanup).to receive(:cleanup_unreferenced_downloads).once.and_call_original
+
+      cleanup.clean!
     end
 
     it "doesn't load untrusted installed formulae while cleaning the cache" do
@@ -270,6 +374,41 @@ RSpec.describe Homebrew::Cleanup do
     expect(f4).to be_latest_version_installed
   end
 
+  describe "#formula_cache_paths" do
+    let(:cache) { mktmpdir/"cache" }
+    let(:testball) { instance_double(Formula, name: "testball") }
+
+    before do
+      cache.mkpath
+    end
+
+    it "returns only the formula's own downloads and bottle manifests" do
+      matching = [
+        cache/"testball--1.0.tar.gz",
+        cache/"testball--rsrc--1.0.txt",
+        cache/"testball_bottle_manifest--1.0.bottle_manifest.json",
+      ]
+      non_matching = [
+        cache/".testball--1.0.tar.gz",
+        cache/"testball-foo--1.0.tar.gz",
+        cache/"testball_bottle_manifest",
+        cache/"testballs--1.0.tar.gz",
+      ]
+      (matching + non_matching).each { |path| FileUtils.touch path }
+
+      expect(described_class.new(cache:).formula_cache_paths(testball)).to eq(matching)
+    end
+
+    it "reads the cache directory only once for multiple formulae" do
+      cleanup = described_class.new(cache:)
+
+      expect(cache).to receive(:children).once.and_return([cache/"testball--1.0.tar.gz"])
+
+      cleanup.formula_cache_paths(testball)
+      cleanup.formula_cache_paths(instance_double(Formula, name: "other"))
+    end
+  end
+
   describe "#cleanup_cask", :cask do
     before do
       Cask::Cache.path.mkpath
@@ -288,9 +427,49 @@ RSpec.describe Homebrew::Cleanup do
         expect(download).not_to exist
       end
 
+      it "removes legacy URL-basename downloads if they are not for the latest version" do
+        download = Cask::Cache.path/"transmission-2.61.dmg--7.8.9.dmg"
+
+        FileUtils.touch download
+
+        cleanup.cleanup_cask(cask)
+
+        expect(download).not_to exist
+      end
+
       it "does not remove downloads for the latest version" do
         download = Cask::Cache.path/"#{cask.token}--#{cask.version}"
 
+        FileUtils.touch download
+
+        cleanup.cleanup_cask(cask)
+
+        expect(download).to exist
+      end
+
+      it "removes legacy URL-basename downloads when the token-named download exists" do
+        legacy_download = Cask::Cache.path/"transmission-2.61.dmg--#{cask.version}.dmg"
+        download = Cask::Cache.path/"#{cask.token}--#{cask.version}.dmg"
+
+        FileUtils.touch legacy_download
+        FileUtils.touch download
+
+        cleanup.cleanup_cask(cask)
+
+        expect([legacy_download.exist?, download.exist?]).to eq([false, true])
+      end
+
+      it "does not remove downloads when the latest version ends with a comma" do
+        version = Cask::DSL::Version.new("7.2,2023.3,")
+        cask = instance_double(Cask::Cask,
+                               token:             "trailing-comma",
+                               version:,
+                               installed_version: version,
+                               url:               nil,
+                               caskroom_path:     Cask::Caskroom.path/"trailing-comma")
+        download = Cask::Cache.path/"#{cask.token}--#{cask.version}.zip"
+
+        allow(Cask::CaskLoader).to receive(:load).with(cask.token, warn: false).and_return(cask)
         FileUtils.touch download
 
         cleanup.cleanup_cask(cask)
@@ -322,6 +501,22 @@ RSpec.describe Homebrew::Cleanup do
 
         expect(download).not_to exist
       end
+
+      it "removes broken legacy URL-basename downloads" do
+        version = Cask::DSL::Version.new(:latest)
+        cask = instance_double(Cask::Cask,
+                               token:         "latest-cask",
+                               version:,
+                               url:           "file://#{TEST_FIXTURE_DIR}/cask/caffeine.zip",
+                               caskroom_path: Cask::Caskroom.path/"latest-cask")
+        download = Cask::Cache.path/"caffeine.zip--#{version}.zip"
+
+        FileUtils.ln_s Cask::Cache.path/"missing.zip", download
+
+        cleanup.cleanup_cask(cask)
+
+        expect(download).not_to be_a_symlink
+      end
     end
   end
 
@@ -352,7 +547,35 @@ RSpec.describe Homebrew::Cleanup do
     end
   end
 
+  describe "::cleanup_bootsnap" do
+    it "removes stale keys and keeps the current key" do
+      cache = mktmpdir
+      current = cache/"bootsnap/current"
+      stale = cache/"bootsnap/stale"
+      current.mkpath
+      stale.mkpath
+      allow(Homebrew::Bootsnap).to receive(:key).and_return("current")
+
+      described_class.new(cache:).cleanup_bootsnap
+
+      expect([current.exist?, stale.exist?]).to eq([true, false])
+    end
+  end
+
   describe "::cleanup_cache" do
+    it "removes legacy cask downloads during full cache cleanup", :cask do
+      cask = Cask::CaskLoader.load("local-transmission")
+      download = Cask::Cache.path/"transmission-2.61.dmg--7.8.9.dmg"
+
+      Cask::Cache.path.mkpath
+      FileUtils.touch download
+      allow(Cask::Caskroom).to receive(:casks).and_return([cask])
+
+      cleanup.cleanup_cache
+
+      expect(download).not_to exist
+    end
+
     it "cleans up incomplete downloads" do
       incomplete = (HOMEBREW_CACHE/"something.incomplete")
       incomplete.mkpath
@@ -380,6 +603,32 @@ RSpec.describe Homebrew::Cleanup do
       expect(go_cache).not_to exist
     end
 
+    it "cleans up 'bundler_cache'" do
+      bundler_cache = (HOMEBREW_CACHE/"bundler_cache")
+      bundler_cache.mkpath
+
+      cleanup.cleanup_cache
+
+      expect(bundler_cache).not_to exist
+    end
+
+    it "prunes only old files from the content-addressed 'npm_cache'" do
+      npm_cache = (HOMEBREW_CACHE/"npm_cache")
+      old_file = npm_cache/"_cacache/old"
+      new_file = npm_cache/"_cacache/new"
+      [old_file, new_file].each do |file|
+        file.dirname.mkpath
+        file.write ""
+      end
+      allow(described_class).to receive(:prune?).and_return(false)
+      allow(described_class).to receive(:prune?).with(old_file, anything).and_return(true)
+
+      cleanup.cleanup_cache
+
+      expect(old_file).not_to exist
+      expect(new_file).to exist
+    end
+
     it "cleans up 'glide_home'" do
       glide_home = (HOMEBREW_CACHE/"glide_home")
       glide_home.mkpath
@@ -398,13 +647,13 @@ RSpec.describe Homebrew::Cleanup do
       expect(java_cache).not_to exist
     end
 
-    it "cleans up 'npm_cache'" do
+    it "keeps the content-addressed 'npm_cache'" do
       npm_cache = (HOMEBREW_CACHE/"npm_cache")
       npm_cache.mkpath
 
       cleanup.cleanup_cache
 
-      expect(npm_cache).not_to exist
+      expect(npm_cache).to exist
     end
 
     it "cleans up 'gclient_cache'" do
@@ -457,6 +706,95 @@ RSpec.describe Homebrew::Cleanup do
       expect(foo).to exist
     end
 
+    it "does not clean up internal package API files without scrub even when pruning" do
+      api_package_files = [
+        HOMEBREW_CACHE/"api/internal/packages.arm64_golden_gate.jws.json",
+        HOMEBREW_CACHE/"api/internal/packages.arm64_tahoe.jws.json",
+      ]
+      api_package_files.each do |api_package_file|
+        api_package_file.dirname.mkpath
+        FileUtils.touch api_package_file
+      end
+
+      described_class.new(days: 0).cleanup_cache
+
+      expect(api_package_files.map(&:exist?)).to eq([true, true])
+    end
+
+    it "cleans up per-resource API files when pruning" do
+      cache = mktmpdir/"cache"
+      api_resource_files = [cache/"api/cask/foo.json", cache/"api/formula/foo.json"]
+      api_resource_files.each do |file|
+        file.dirname.mkpath
+        FileUtils.touch file
+      end
+
+      described_class.new(days: 0, cache:).cleanup_cache
+
+      expect(api_resource_files.map(&:exist?)).to eq([false, false])
+    end
+
+    it "cleans up per-resource API files with scrub" do
+      cache = mktmpdir/"cache"
+      api_resource_files = [cache/"api/cask/foo.json", cache/"api/formula/foo.json"]
+      api_resource_files.each do |file|
+        file.dirname.mkpath
+        FileUtils.touch file
+      end
+
+      described_class.new(scrub: true, cache:).cleanup_cache
+
+      expect(api_resource_files.map(&:exist?)).to eq([false, false])
+    end
+
+    it "cleans up non-current internal package API files with scrub" do
+      cache = mktmpdir/"cache"
+      api_internal = cache/"api/internal"
+      current_api_package_file = api_internal/Homebrew::API::Internal.cached_packages_json_file_path.basename
+      stale_api_package_file = api_internal/"packages.stale.jws.json"
+      api_package_files = [current_api_package_file, stale_api_package_file]
+      api_jws_files = [
+        cache/"api/formula.jws.json",
+        cache/"api/cask.jws.json",
+      ]
+      api_package_files.each do |api_package_file|
+        api_package_file.dirname.mkpath
+        FileUtils.touch api_package_file
+      end
+      api_jws_files.each do |api_jws_file|
+        api_jws_file.dirname.mkpath
+        FileUtils.touch api_jws_file
+      end
+
+      described_class.new(scrub: true, cache:).cleanup_cache
+
+      expect([*api_package_files, *api_jws_files].map(&:exist?)).to eq([true, false, true, true])
+    end
+
+    it "cleans up non-current internal package API payload sidecars with scrub" do
+      cache = mktmpdir/"cache"
+      api_internal = cache/"api/internal"
+      current_basename = Homebrew::API::Internal.cached_packages_json_file_path.basename
+      kept_files = [
+        api_internal/current_basename,
+        api_internal/"#{current_basename}.payload",
+        api_internal/"#{current_basename}.payload.index",
+      ]
+      scrubbed_files = [
+        api_internal/"packages.stale.jws.json.payload",
+        api_internal/"packages.stale.jws.json.payload.index",
+        api_internal/"#{current_basename}.payload.tmp",
+      ]
+      (kept_files + scrubbed_files).each do |file|
+        file.dirname.mkpath
+        FileUtils.touch file
+      end
+
+      described_class.new(scrub: true, cache:).cleanup_cache
+
+      expect((kept_files + scrubbed_files).map(&:exist?)).to eq([true, true, true, false, false, false])
+    end
+
     it "cleans up API source files and symlinks at any depth without cleaning directories" do
       root_file = HOMEBREW_CACHE/"api-source/Homebrew/homebrew-core/abc123/README.md"
       nested_file = HOMEBREW_CACHE/"api-source/Homebrew/homebrew-core/abc123/Formula/a/testball.rb"
@@ -506,6 +844,16 @@ RSpec.describe Homebrew::Cleanup do
                              { path: nested_source_file, type: :api_source }])
 
       expect([source_file.exist?, nested_source_file.exist?]).to eq([true, true])
+    end
+
+    it "removes cached API cask source paths" do
+      source_file = HOMEBREW_CACHE/"api-source/Homebrew/homebrew-cask/abc123/Cask/testball.rb"
+      source_file.dirname.mkpath
+      FileUtils.touch source_file
+
+      cleanup.cleanup_cache([{ path: source_file, type: :api_source }])
+
+      expect(source_file).not_to exist
     end
 
     context "when cleaning old files in HOMEBREW_CACHE" do

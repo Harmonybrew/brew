@@ -5,6 +5,7 @@ module OS
   module Linux
     module Superenv
       extend T::Helpers
+      include CompilerConstants
 
       requires_ancestor { SharedEnvExtension }
       requires_ancestor { ::Superenv }
@@ -12,7 +13,7 @@ module OS
       module ClassMethods
         sig { returns(::Pathname) }
         def shims_path
-          HOMEBREW_SHIMS_PATH/"linux/super"
+          HOMEBREW_SHIMS_PATH/"linux/super/bin"
         end
 
         sig { returns(T.nilable(::Pathname)) }
@@ -37,7 +38,7 @@ module OS
 
         self["HOMEBREW_OPTIMIZATION_LEVEL"] = "O2"
         self["HOMEBREW_DYNAMIC_LINKER"] = determine_dynamic_linker_path
-        self["HOMEBREW_RPATH_PATHS"] = determine_rpath_paths(formula)
+        self["HOMEBREW_RPATH_PATHS"] = determine_rpath_paths(formula).to_s
         m4_path_deps = ["libtool", "bison"]
         self["M4"] = "#{HOMEBREW_PREFIX}/opt/m4/bin/m4" if deps.any? { m4_path_deps.include?(it.name) }
         return unless ::Hardware::CPU.arm64?
@@ -94,6 +95,15 @@ module OS
         return unless File.readable? path
 
         path
+      end
+
+      GNU_GCC_VERSIONS.each do |n|
+        define_method("gcc-#{n}") do
+          T.bind(self, OS::Linux::Superenv)
+          super()
+          self["CC"] = self["OBJC"] = "gcc"
+          self["CXX"] = self["OBJCXX"] = "g++"
+        end
       end
     end
   end

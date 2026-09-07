@@ -8,6 +8,7 @@ RSpec.describe Homebrew::API::Cask do
 
   before do
     stub_const("Homebrew::API::HOMEBREW_CACHE_API", cache_dir)
+    described_class.clear_cache
   end
 
   def mock_curl_download(stdout:)
@@ -45,40 +46,15 @@ RSpec.describe Homebrew::API::Cask do
     end
   end
 
-  describe "::source_download", :needs_macos do
-    let(:cask) do
-      cask = Cask::CaskLoader::FromAPILoader.new(
-        "everything",
-        from_json: JSON.parse((TEST_FIXTURE_DIR/"cask/everything.json").read.strip),
-      ).load(config: nil)
-      cask
-    end
+  describe "::cask_json" do
+    it "revalidates a stale per-cask response" do
+      target = cache_dir/"cask/foo.json"
+      target.dirname.mkpath
+      target.write('{"version":"old"}')
+      FileUtils.touch(target, mtime: Time.now - (2 * 60 * 60))
+      mock_curl_download stdout: '{"version":"new"}'
 
-    before do
-      allow(Homebrew::API).to receive(:fetch_json_api_file).and_return([{
-        "formulae"               => {},
-        "casks"                  => {},
-        "formula_aliases"        => {},
-        "formula_renames"        => {},
-        "cask_renames"           => {},
-        "formula_tap_git_head"   => "",
-        "cask_tap_git_head"      => "",
-        "formula_tap_migrations" => {},
-        "cask_tap_migrations"    => {},
-      }, true])
-      allow_any_instance_of(Homebrew::API::SourceDownload).to receive(:fetch)
-      allow_any_instance_of(Homebrew::API::SourceDownload).to receive(:symlink_location).and_return(
-        TEST_FIXTURE_DIR/"cask/Casks/everything.rb",
-      )
-    end
-
-    it "specifies the correct URL and sha256" do
-      expect(Homebrew::API::SourceDownload).to receive(:new).with(
-        "https://raw.githubusercontent.com/Homebrew/homebrew-cask/abcdef1234567890abcdef1234567890abcdef12/Casks/everything.rb",
-        Checksum.new("00ae1ae330365f3d6e4387776f67a9c4b096da3d4546bd0827b5dcafa985234e"),
-        any_args,
-      ).and_call_original
-      described_class.source_download(cask)
+      expect(described_class.cask_json("foo")).to eq("version" => "new")
     end
   end
 end

@@ -15,7 +15,7 @@ class Sandbox
   extend Utils::Output::Mixin
 
   # Privileged groups that are expected to be able to use a working sandbox.
-  PRIVILEGED_GROUPS = T.let(%w[admin staff root wheel].freeze, T::Array[String])
+  PRIVILEGED_GROUPS = %w[admin staff root wheel].freeze
 
   class SandboxPathFilter
     sig { returns(String) }
@@ -80,6 +80,9 @@ class Sandbox
     false
   end
 
+  sig { returns(T::Boolean) }
+  def self.full_write_isolation? = true
+
   # Whether Homebrew is itself running inside another sandbox, which would make
   # its own nested sandbox hang (macOS) or fail to start (Linux). Overridden
   # per-OS.
@@ -117,8 +120,75 @@ class Sandbox
     true
   end
 
-  sig { params(install_from_tests: T::Boolean).void }
-  def self.ensure_sandbox_installed!(install_from_tests: false); end
+  sig { params(step: String, warn_without_sandbox: T::Boolean).returns(T::Boolean) }
+  def self.use_for?(step, warn_without_sandbox: true)
+    unless available?
+      opoo "Sandbox unavailable: #{step} without sandboxing!" if warn_without_sandbox
+      return false
+    end
+
+    if avoid_nested_sandboxing?
+      opoo "#{step.capitalize} without Homebrew's sandbox; relying on the outer sandbox." if warn_without_sandbox
+      return false
+    end
+
+    true
+  end
+
+  sig {
+    params(
+      args:                 T.any(String, Pathname),
+      step:                 String,
+      warn_without_sandbox: T::Boolean,
+      _block:               T.proc.params(sandbox: Sandbox).void,
+    ).void
+  }
+  def self.run_or_fork(*args, step:, warn_without_sandbox: true, &_block)
+    if use_for?(step, warn_without_sandbox:)
+      sandbox = new
+      yield sandbox
+      sandbox.run(*args)
+    else
+      Utils.safe_fork { exec(*args) }
+    end
+  end
+
+  # Landlock cannot protect `bin/brew` while allowing writes to `bin`, so a
+  # sandboxed install hook could replace `brew` to persist into later commands.
+  sig { params(block: T.proc.void).void }
+  def self.with_preserved_brew_file(&block)
+    return yield if full_write_isolation?
+
+    brew_file = HOMEBREW_PREFIX/"bin/brew"
+    File.open(brew_file.dirname) do |brew_directory|
+      brew_directory_mode = brew_directory.stat.mode & 07777
+      symlink = brew_file.symlink?
+      contents = symlink ? brew_file.readlink.to_s : brew_file.binread
+      brew_file_mode = brew_file.lstat.mode & 07777
+
+      begin
+        yield
+      ensure
+        brew_directory.chmod brew_directory_mode
+        if symlink && (!brew_file.symlink? || brew_file.readlink.to_s != contents)
+          FileUtils.rm_rf brew_file
+          brew_file.make_symlink contents
+        elsif !symlink && (brew_file.symlink? || !brew_file.file? || brew_file.binread != contents ||
+                           (brew_file.lstat.mode & 07777) != brew_file_mode)
+          FileUtils.rm_rf brew_file
+          brew_file.atomic_write contents
+          brew_file.chmod brew_file_mode
+        end
+      end
+    end
+  end
+
+  sig { void }
+  def self.ensure_sandbox_available!
+    return if available?
+
+    raise failure_reason || "The sandbox is not available."
+  end
 
   sig { returns(Symbol) }
   def self.state
@@ -135,25 +205,9 @@ class Sandbox
   sig { void }
   def self.reset_state!; end
 
-  sig { returns(T::Array[String]) }
-  def self.configuration_commands = []
-
-  sig { returns(T::Array[String]) }
-  def self.configuration_command_messages = []
-
-  sig { returns(T.nilable(String)) }
-  def self.sandbox_install_command = nil
-
-  sig { void }
-  def self.configure!
-    ensure_sandbox_installed!
-    reset_state!
-  end
-
   sig { params(command: T.any(String, Pathname), writable_path: T.any(String, Pathname), deny_network: T::Boolean).void }
   def self.run_command(*command, writable_path:, deny_network: false)
-    ensure_sandbox_installed!
-    raise failure_reason || "The sandbox is not available." unless available?
+    ensure_sandbox_available!
 
     writable_path = Pathname(writable_path).expand_path
     if !writable_path.directory? || !writable_path.writable?
@@ -216,6 +270,15 @@ class Sandbox
     raise NotImplementedError, "Sandbox is not implemented for this OS."
   end
 
+  # The terminal state to restore after a PTY passthrough. It cannot change
+  # in the background while `brew` runs (each passthrough restores it), so
+  # capture it once per process. `nil` when it cannot be captured.
+  sig { returns(T.nilable(String)) }
+  def self.tty_state
+    @tty_state ||= T.let(Utils.popen_read("stty", "-g").chomp, T.nilable(String))
+    @tty_state.presence
+  end
+
   sig { void }
   def initialize
     @profile = T.let(SandboxProfile.new, SandboxProfile)
@@ -243,6 +306,12 @@ class Sandbox
     add_rule allow: true, operation: "file-read*", filter: path_filter(path, type)
   end
 
+  sig { params(path: T.any(String, Pathname), no_sandbox: T::Boolean).void }
+  def allow_process_exec(path, no_sandbox: false)
+    modifier = "no-sandbox" if no_sandbox
+    add_rule allow: true, operation: "process-exec", filter: path_filter(path, :literal), modifier:
+  end
+
   sig { params(path: T.any(String, Pathname), type: Symbol).void }
   def deny_read(path:, type: :literal)
     add_rule allow: false, operation: "file-read*", filter: path_filter(path, type)
@@ -258,7 +327,7 @@ class Sandbox
     require "trust"
 
     home = Pathname(Dir.home(ENV.fetch("USER"))).realpath
-    if [
+    readable_paths = [
       HOMEBREW_PREFIX,
       HOMEBREW_REPOSITORY,
       HOMEBREW_CACHE,
@@ -269,10 +338,11 @@ class Sandbox
       ENV.fetch("RUNNER_TEMP", nil),
       Homebrew::Trust.trust_file,
       *home_write_paths.select { |path| File.exist?(path) },
-    ].compact.any? do |path|
+    ].compact.flat_map do |path|
       path = Pathname(path)
-      [path.expand_path, (path.realpath if path.exist?)].compact.any? { |pathname| pathname.ascend.include?(home) }
+      [path.expand_path, (path.realpath if path.exist?)].compact
     end
+    if readable_paths.any? { |path| path.ascend.include?(home) }
       # When Homebrew or CI needs some `$HOME` paths to stay readable, deny only
       # well-known credential and personal-data paths instead of enumerating all
       # of `$HOME`.
@@ -353,7 +423,25 @@ class Sandbox
         "OneDrive",
       ].each do |path|
         path = home/path
-        deny_read_path path if path.exist?
+        next unless path.exist?
+
+        path = path.realpath
+        next unless path.ascend.include?(home)
+
+        if (readable_path = readable_paths.find { |required_path| required_path.ascend.include?(path) })
+          opoo <<~EOS
+            The sandbox cannot prevent formulae from reading:
+              #{path}
+            because this required path is inside it:
+              #{readable_path}
+            Formulae may access personal data in this directory.
+          EOS
+          next
+        end
+
+        deny_read_path path
+      rescue Errno::ENOENT
+        nil
       end
       return
     end
@@ -405,6 +493,14 @@ class Sandbox
     allow_write_path HOMEBREW_CACHE
   end
 
+  sig { params(network_access_allowed: T::Boolean).void }
+  def add_install_hook_rules(network_access_allowed:)
+    allow_write_temp_and_cache
+    deny_write_homebrew_repository
+    deny_read_home
+    deny_all_network unless network_access_allowed
+  end
+
   sig { void }
   def allow_cvs
     allow_write_path "#{Dir.home(ENV.fetch("USER"))}/.cvspass"
@@ -452,8 +548,14 @@ class Sandbox
     add_rule allow: false, operation: "network*"
   end
 
-  sig { params(args: T.any(String, Pathname)).void }
-  def run(*args)
+  sig {
+    params(
+      args:                  T.any(String, Pathname),
+      passthrough_stdin:     T::Boolean,
+      child_message_handler: T.nilable(T.proc.params(message: String).returns(T.nilable(String))),
+    ).void
+  }
+  def run(*args, passthrough_stdin: true, child_message_handler: nil)
     Dir.mktmpdir("homebrew-sandbox", HOMEBREW_TEMP) do |tmpdir|
       allow_network path: File.join(tmpdir, "socket"), type: :literal if allow_network_for_error_pipe?
       @start = T.let(Time.now, T.nilable(Time))
@@ -483,17 +585,19 @@ class Sandbox
             old_winch = trap(:WINCH, &winch)
             winch.call(nil)
 
-            stdin_thread = Thread.new do
-              IO.copy_stream($stdin, controller)
-            rescue Errno::EIO
-              # stdin is unavailable - move on.
+            if passthrough_stdin
+              stdin_thread = Thread.new do
+                IO.copy_stream($stdin, controller)
+              rescue Errno::EIO
+                # stdin is unavailable - move on.
+              end
             end
 
             stdout_thread = Thread.new do
-              controller.each_char { |c| print(c) }
+              copy_pty_output(controller)
             end
 
-            Utils.safe_fork(directory: tmpdir, yield_parent: true) do |error_pipe|
+            Utils.safe_fork(directory: tmpdir, yield_parent: true, child_message_handler:) do |error_pipe|
               if error_pipe
                 # Child side
                 Process.setsid
@@ -508,6 +612,7 @@ class Sandbox
                 Dir.chdir(tmpdir)
 
                 worker.close_on_exec = true
+                apply_sandbox
                 exec(*command, in: worker, out: worker, err: worker) # And map everything to the PTY.
               else
                 # Parent side
@@ -523,15 +628,30 @@ class Sandbox
             trap(:WINCH, old_winch)
           end
 
-          if $stdin.tty?
-            # If stdin is a TTY, use io.raw to set stdin to a raw, passthrough
-            # mode while we copy the input/output of the process spawned in the
-            # PTY. After we've finished copying to/from the PTY process, io.raw
-            # will restore the stdin TTY to its original state.
+          if $stdin.tty? && passthrough_stdin
+            # If stdin is a TTY, set it to a raw, passthrough mode while we
+            # copy the input/output of the process spawned in the PTY, then
+            # restore its original state afterwards. Keep `opost` set, unlike
+            # `IO#raw`: clearing it stops LF -> CRLF translation for the whole
+            # terminal, so anything written outside the PTY meanwhile (e.g.
+            # our own `$stdout` when piped) renders staircased — and set the
+            # mode in one `stty` call so there is no window where `opost` is
+            # clear.
             begin
               # Ignore SIGTTOU as setting raw mode will hang if the process is in the background.
               old_ttou = trap(:TTOU, "IGNORE")
-              $stdin.raw(&write_to_pty)
+              if (tty_state = Sandbox.tty_state)
+                begin
+                  # `-echo` matches `IO#raw`; `stty raw` alone leaves echo on.
+                  Utils.popen_read("stty", "raw", "-echo", "opost")
+                  write_to_pty.call
+                ensure
+                  Utils.popen_read("stty", tty_state)
+                end
+              else
+                # Cannot get the terminal state, so don't change it either.
+                write_to_pty.call
+              end
             ensure
               trap(:TTOU, old_ttou)
             end
@@ -565,10 +685,18 @@ class Sandbox
     SandboxPathFilter.new(path: filter_path, type:)
   end
 
-  private
-
   sig { returns(SandboxProfile) }
   attr_reader :profile
+
+  sig { params(controller: IO).void }
+  def copy_pty_output(controller)
+    controller.each_char { |c| print(c) }
+  rescue Errno::EIO
+    # Linux marks a PTY as an I/O error when its peer closes, so treat this as EOF:
+    # https://github.com/torvalds/linux/blob/master/drivers/tty/pty.c
+  end
+
+  private
 
   sig { returns(T::Boolean) }
   attr_reader :failed
@@ -596,6 +724,9 @@ class Sandbox
 
   sig { void }
   def ensure_child_tty_available; end
+
+  sig { void }
+  def apply_sandbox; end
 
   sig { void }
   def record_sandbox_log; end

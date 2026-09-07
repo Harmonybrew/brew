@@ -1,4 +1,4 @@
-# typed: false
+# typed: true
 # frozen_string_literal: true
 
 require "cmd/link"
@@ -27,7 +27,7 @@ RSpec.describe Homebrew::Cmd::Link do
 
   it "links a given Formula", :integration_test do
     setup_test_formula "testball", tab_attributes: { installed_on_request: true }
-    Formula["testball"].any_installed_keg.unlink
+    Formula["testball"].any_installed_keg&.unlink
     Formula["testball"].bin.mkpath
     FileUtils.touch Formula["testball"].bin/"testfile"
 
@@ -38,10 +38,10 @@ RSpec.describe Homebrew::Cmd::Link do
     expect(HOMEBREW_PREFIX/"bin/testfile").to be_a_file
   end
 
-  {
+  test_each_hash({
     "@-versioned" => "testball-link-output@1.0",
     "-full"       => "testball-link-output-full",
-  }.each do |formula_type, formula_name|
+  }) do |formula_type, formula_name|
     it "does not print keg-only output when linking a #{formula_type} formula" do
       test_formula = formula(formula_name) do
         T.bind(self, T.class_of(Formula))
