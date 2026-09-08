@@ -30,7 +30,7 @@ module Homebrew
         Dir.home(user)
       rescue ArgumentError
         fallback_home = Dir.home
-        opoo "Could not determine home directory for `$USER` (#{user}); falling back to #{fallback_home}."
+        opoo "Could not determine home directory for `$USER` (#{user}); falling back to #{fallback_home}." unless OS.ohos?
         fallback_home
       end
       home ||= user_home
