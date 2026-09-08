@@ -626,7 +626,7 @@ module Homebrew
 
         return unless formula.core_formula?
 
-        Utils::Analytics.formula_output(formula, args:)
+        Utils::Analytics.formula_output(formula, args:) unless OS.ohos?
       end
 
       private
@@ -641,6 +641,7 @@ module Homebrew
 
       sig { void }
       def print_analytics
+        return if OS.ohos?
         if args.no_named?
           Utils::Analytics.output(args:)
           return
