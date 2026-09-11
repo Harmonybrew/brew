@@ -302,7 +302,7 @@ class Cmd
   def cflags
     args = []
 
-    return args if !refurbish_args? && !configure?
+    return ["-fno-emulated-tls"] if !refurbish_args? && !configure?
 
     args << "-w" unless configure?
     args << "-#{ENV["HOMEBREW_OPTIMIZATION_LEVEL"]}"
