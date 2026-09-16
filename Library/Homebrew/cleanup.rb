@@ -4,6 +4,7 @@
 require "find"
 require "utils/bottles"
 require "utils/output"
+require "utils/path"
 require "installed_dependents"
 require "package_manager_cache"
 require "stringio"
@@ -14,7 +15,9 @@ module Homebrew
   # Helper class for cleaning up the Homebrew cache.
   class Cleanup
     extend Utils::Output::Mixin
+    extend Utils::Path
     include Utils::Output::Mixin
+    include Utils::Path
 
     CLEANUP_DEFAULT_DAYS = T.let(Homebrew::EnvConfig.cleanup_periodic_full_days.to_i.freeze, Integer)
     GH_ACTIONS_ARTIFACT_CLEANUP_DAYS = 3
@@ -80,7 +83,7 @@ module Homebrew
       sig { params(entry: { path: Pathname, type: T.nilable(Symbol) }, scrub: T::Boolean).returns(T::Boolean) }
       def stale?(entry, scrub: false)
         pathname = entry[:path]
-        return false unless pathname.resolved_path.file?
+        return false unless resolved_path(pathname).file?
 
         case entry[:type]
         when :api_package
@@ -156,16 +159,9 @@ module Homebrew
       def stale_formula?(pathname, scrub)
         return false unless HOMEBREW_CELLAR.directory?
 
-        version = if HOMEBREW_BOTTLES_EXTNAME_REGEX.match?(to_s)
-          begin
-            Utils::Bottles.resolve_version(pathname).to_s
-          rescue
-            nil
-          end
-        end
         basename_str = pathname.basename.to_s
 
-        version ||= basename_str[/\A.*(?:--.*?)*--(.*?)#{Regexp.escape(pathname.extname)}\Z/, 1]
+        version = basename_str[/\A.*(?:--.*?)*--(.*?)#{Regexp.escape(pathname.extname)}\Z/, 1]
         version ||= basename_str[/\A.*--?(.*?)#{Regexp.escape(pathname.extname)}\Z/, 1]
 
         return false if version.blank?
@@ -709,7 +705,8 @@ module Homebrew
 
       downloads = (cache/"downloads").children
 
-      referenced_downloads = cache_files.map { |file| file[:path] }.select(&:symlink?).map(&:resolved_path)
+      referenced_downloads = cache_files.map { |file| file[:path] }.select(&:symlink?)
+                                        .map { |path| resolved_path(path) }
 
       (downloads - referenced_downloads).each do |download|
         if self.class.incomplete?(download)
@@ -982,8 +979,10 @@ module Homebrew
         dir.find do |path|
           path.extend(ObserverPathnameExtension)
           if path.symlink?
-            unless path.resolved_path_exists?
-              path.uninstall_info if path.to_s.match?(Keg::INFOFILE_RX) && !dry_run?
+            unless resolved_path_exists?(path)
+              if path.to_s.match?(Keg::INFOFILE_RX) && !dry_run?
+                Utils::Path.uninstall_info(path, verbose: ObserverPathnameExtension.verbose?)
+              end
 
               if dry_run?
                 puts "Would remove (broken link): #{path}"
@@ -1001,7 +1000,7 @@ module Homebrew
 
       dirs.reverse_each do |d|
         if !dry_run?
-          d.rmdir_if_possible
+          rmdir_if_possible(d)
         elsif children_count[d].zero?
           puts "Would remove (empty directory): #{d}"
           children_count[d.dirname] -= 1 if children_count.key?(d.dirname)
@@ -1012,7 +1011,7 @@ module Homebrew
       if Cask::Caskroom.path.directory?
         Cask::Caskroom.path.each_child do |path|
           path.extend(ObserverPathnameExtension)
-          next if !path.symlink? || path.resolved_path_exists?
+          next if !path.symlink? || resolved_path_exists?(path)
 
           if dry_run?
             puts "Would remove (broken link): #{path}"

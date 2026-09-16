@@ -63,6 +63,12 @@ RSpec.describe Cask::Audit, :cask do
     end
   end
 
+  describe "loading" do
+    it "loads the installation checks" do
+      expect(Homebrew::Install).to respond_to(:perform_preinstall_checks_once)
+    end
+  end
+
   describe "#new" do
     context "when `new_cask` is specified" do
       let(:new_cask) { true }
@@ -208,6 +214,95 @@ RSpec.describe Cask::Audit, :cask do
         end
 
         it { is_expected.not_to error_with("at least one installable artifact stanza is required") }
+      end
+    end
+
+    describe "app_image versioned target" do
+      let(:only) { ["appimage_versioned_target"] }
+      let(:error) { /app_image target .* should not embed a version/ }
+
+      context "when the target embeds an X.Y.Z version via the source basename" do
+        let(:cask) do
+          Cask::Cask.new("appimage-versioned-source") do
+            version "1.2.3"
+            sha256 :no_check
+            url "https://brew.sh/foo"
+            name "AppImage Versioned Source"
+            homepage "https://brew.sh/"
+            app_image "foo_#{version}_linux.AppImage"
+          end
+        end
+
+        it { is_expected.to error_with(error) }
+      end
+
+      context "when an explicit target embeds an X.Y.Z version" do
+        let(:cask) do
+          Cask::Cask.new("appimage-versioned-target") do
+            version "1.2.3"
+            sha256 :no_check
+            url "https://brew.sh/foo"
+            name "AppImage Versioned Target"
+            homepage "https://brew.sh/"
+            app_image "foo.AppImage", target: "Foo-#{version}.AppImage"
+          end
+        end
+
+        it { is_expected.to error_with(error) }
+      end
+
+      context "when the target is version-less" do
+        let(:cask) do
+          Cask::Cask.new("appimage-versionless-target") do
+            version "1.2.3"
+            sha256 :no_check
+            url "https://brew.sh/foo"
+            name "AppImage Version-less Target"
+            homepage "https://brew.sh/"
+            app_image "foo_#{version}.AppImage", target: "Foo.AppImage"
+          end
+        end
+
+        it { is_expected.not_to error_with(error) }
+      end
+
+      context "when the target embeds only the major version" do
+        let(:cask) do
+          Cask::Cask.new("appimage-major-version-target") do
+            version "2.1.0"
+            sha256 :no_check
+            url "https://brew.sh/foo"
+            name "AppImage Major Version Target"
+            homepage "https://brew.sh/"
+            app_image "foo.AppImage", target: "Foo#{version.major}.AppImage"
+          end
+        end
+
+        it { is_expected.not_to error_with(error) }
+      end
+
+      context "when a versioned AppImage is scoped to on_linux and audited on macOS" do
+        let(:cask) do
+          Homebrew::SimulateSystem.with(os: :sequoia, arch: :arm) do
+            Cask::Cask.new("appimage-on-linux") do
+              version "1.2.3"
+              sha256 :no_check
+              url "https://brew.sh/foo"
+              name "AppImage On Linux"
+              homepage "https://brew.sh/"
+
+              on_macos do
+                app "Foo.app"
+              end
+
+              on_linux do
+                app_image "foo_#{version}_linux.AppImage"
+              end
+            end
+          end
+        end
+
+        it { is_expected.to error_with(error) }
       end
     end
 
@@ -502,29 +597,6 @@ RSpec.describe Cask::Audit, :cask do
       end
     end
 
-    describe "pkg allow_untrusted checks" do
-      let(:only) { ["untrusted_pkg"] }
-      let(:message) { "allow_untrusted is not permitted in the official homebrew/cask tap" }
-
-      context "when the Cask has no pkg stanza" do
-        let(:cask_token) { "basic-cask" }
-
-        it { is_expected.not_to error_with(message) }
-      end
-
-      context "when the Cask does not have allow_untrusted" do
-        let(:cask_token) { "with-uninstall-pkgutil" }
-
-        it { is_expected.not_to error_with(message) }
-      end
-
-      context "when the Cask has allow_untrusted" do
-        let(:cask_token) { "with-allow-untrusted" }
-
-        it { is_expected.to error_with(message) }
-      end
-    end
-
     describe "signing checks" do
       let(:only) { ["signing"] }
       let(:tap) { CoreCaskTap.instance }
@@ -594,6 +666,55 @@ RSpec.describe Cask::Audit, :cask do
           expect(run).not_to error_with(/Signature verification failed/)
         end
       end
+
+      context "when cask is disabled because it fails Gatekeeper checks" do
+        let(:cask) do
+          tmp_cask "signing-cask-test", <<~RUBY
+            cask 'signing-cask-test' do
+              version '1.0'
+              url "https://brew.sh/"
+              pkg 'Audit.pkg'
+              disable! date: '2020-01-01', because: :fails_gatekeeper_check
+            end
+          RUBY
+        end
+        let(:failed_result) do
+          instance_double(SystemCommand::Result, success?: false, merged_output: "not notarized")
+        end
+
+        before do
+          allow(cask).to receive(:tap).and_return(tap)
+          allow(Cask::Quarantine).to receive_messages(available?: true, detect: true)
+          allow(audit).to receive(:system_command).and_return(failed_result)
+          allow(audit).to receive(:extract_artifacts).and_yield(cask.artifacts.to_a, mktmpdir)
+        end
+
+        it "tolerates the signature verification failure" do
+          expect(run).not_to error_with(/Signature verification failed/)
+        end
+      end
+
+      context "when cask is disabled for a reason other than Gatekeeper" do
+        let(:cask) do
+          tmp_cask "signing-cask-test", <<~RUBY
+            cask 'signing-cask-test' do
+              version '1.0'
+              url "https://brew.sh/"
+              app 'Audit.app'
+              disable! date: '2020-01-01', because: :discontinued
+            end
+          RUBY
+        end
+
+        before do
+          allow(cask).to receive(:tap).and_return(tap)
+        end
+
+        it "skips the signing audit" do
+          expect(Cask::Quarantine).not_to receive(:available?)
+          run
+        end
+      end
     end
 
     describe "homepage domain age" do
@@ -661,7 +782,7 @@ RSpec.describe Cask::Audit, :cask do
         end
       end
 
-      it "skips quarantine detection when quarantine support is unavailable" do
+      it "does not read quarantine metadata when quarantine support is unavailable" do
         downloaded_path = Pathname("/tmp/artifact-extraction.tar.gz")
         container = instance_double(UnpackStrategy, dependencies: [], extract_nestedly: nil)
         allow(audit.download).to receive(:fetch).and_return(downloaded_path)
@@ -670,7 +791,7 @@ RSpec.describe Cask::Audit, :cask do
         allow(Cask::Installer).to receive(:new)
           .and_return(instance_double(Cask::Installer, process_rename_operations: nil))
         allow(Cask::Quarantine).to receive(:available?).and_return(false)
-        expect(Cask::Quarantine).not_to receive(:detect)
+        expect(Cask::Quarantine).not_to receive(:system_command)
 
         audit.extract_artifacts
       end
@@ -920,94 +1041,6 @@ RSpec.describe Cask::Audit, :cask do
       end
     end
 
-    describe "preflight stanza checks" do
-      let(:message) { "only a single preflight stanza is allowed" }
-
-      context "when the Cask has no preflight stanza" do
-        let(:cask_token) { "with-zap-rmdir" }
-
-        it { is_expected.not_to error_with(message) }
-      end
-
-      context "when the Cask has only one preflight stanza" do
-        let(:cask_token) { "with-preflight" }
-
-        it { is_expected.not_to error_with(message) }
-      end
-
-      context "when the Cask has multiple preflight stanzas" do
-        let(:cask_token) { "with-preflight-multi" }
-
-        it { is_expected.to error_with(message) }
-      end
-    end
-
-    describe "postflight stanza checks" do
-      let(:message) { "only a single postflight stanza is allowed" }
-
-      context "when the Cask has no postflight stanza" do
-        let(:cask_token) { "with-zap-rmdir" }
-
-        it { is_expected.not_to error_with(message) }
-      end
-
-      context "when the Cask has only one postflight stanza" do
-        let(:cask_token) { "with-postflight" }
-
-        it { is_expected.not_to error_with(message) }
-      end
-
-      context "when the Cask has multiple postflight stanzas" do
-        let(:cask_token) { "with-postflight-multi" }
-
-        it { is_expected.to error_with(message) }
-      end
-    end
-
-    describe "uninstall_preflight stanza checks" do
-      let(:message) { "only a single uninstall_preflight stanza is allowed" }
-
-      context "when the Cask has no uninstall_preflight stanza" do
-        let(:cask_token) { "with-zap-rmdir" }
-
-        it { is_expected.not_to error_with(message) }
-      end
-
-      context "when the Cask has only one uninstall_preflight stanza" do
-        let(:cask_token) { "with-uninstall-preflight" }
-
-        it { is_expected.not_to error_with(message) }
-      end
-
-      context "when the Cask has multiple uninstall_preflight stanzas" do
-        let(:cask_token) { "with-uninstall-preflight-multi" }
-
-        it { is_expected.to error_with(message) }
-      end
-    end
-
-    describe "uninstall_postflight stanza checks" do
-      let(:message) { "only a single uninstall_postflight stanza is allowed" }
-
-      context "when the Cask has no uninstall_postflight stanza" do
-        let(:cask_token) { "with-zap-rmdir" }
-
-        it { is_expected.not_to error_with(message) }
-      end
-
-      context "when the Cask has only one uninstall_postflight stanza" do
-        let(:cask_token) { "with-uninstall-postflight" }
-
-        it { is_expected.not_to error_with(message) }
-      end
-
-      context "when the Cask has multiple uninstall_postflight stanzas" do
-        let(:cask_token) { "with-uninstall-postflight-multi" }
-
-        it { is_expected.to error_with(message) }
-      end
-    end
-
     describe "zap stanza checks" do
       let(:message) { "only a single zap stanza is allowed" }
 
@@ -1116,6 +1149,13 @@ RSpec.describe Cask::Audit, :cask do
         it { is_expected.to error_with(message) }
       end
 
+      context "when the download only mentions SourceForge in its query and does not have a livecheck" do
+        let(:cask_token) { "sourceforge-lookalike-without-livecheck" }
+        let(:online) { true }
+
+        it { is_expected.not_to error_with(message) }
+      end
+
       context "when the download is hosted on DevMate and has a livecheck" do
         let(:cask_token) { "devmate-with-livecheck" }
 
@@ -1124,18 +1164,6 @@ RSpec.describe Cask::Audit, :cask do
 
       context "when the download is hosted on DevMate and does not have a livecheck" do
         let(:cask_token) { "devmate-without-livecheck" }
-
-        it { is_expected.to error_with(message) }
-      end
-
-      context "when the download is hosted on HockeyApp and has a livecheck" do
-        let(:cask_token) { "hockeyapp-with-livecheck" }
-
-        it { is_expected.not_to error_with(message) }
-      end
-
-      context "when the download is hosted on HockeyApp and does not have a livecheck" do
-        let(:cask_token) { "hockeyapp-without-livecheck" }
 
         it { is_expected.to error_with(message) }
       end
@@ -1271,6 +1299,22 @@ RSpec.describe Cask::Audit, :cask do
         let(:cask_token) { "latest-with-auto-updates" }
 
         it { is_expected.to error_with(message) }
+      end
+    end
+
+    describe "GitHub repository archived check" do
+      let(:online) { true }
+      let(:only) { ["github_repository_archived"] }
+      let(:cask) do
+        Cask::Cask.new("sourcegit") do
+          url "https://github.com/sourcegit-scm/sourcegit/releases/download/v1.0/sourcegit.zip"
+        end
+      end
+
+      it "keeps a repository name ending in git intact" do
+        allow(SharedAudits).to receive(:github_repo_data).with("sourcegit-scm", "sourcegit")
+                                                         .and_return({ "archived" => true })
+        expect(run).to error_with("GitHub repo is archived")
       end
     end
 
@@ -1794,55 +1838,6 @@ RSpec.describe Cask::Audit, :cask do
         it "passes" do
           expect(run).to pass
         end
-      end
-    end
-
-    describe "checking verified" do
-      let(:only) { %w[unnecessary_verified] }
-      let(:cask_token) { "with-verified" }
-      let(:cask) do
-        tmp_cask cask_token.to_s, <<~RUBY
-          cask "#{cask_token}" do
-            version "1.8.0_72,8.13.0.5"
-            sha256 "8dd95daa037ac02455435446ec7bc737b34567afe9156af7d20b2a83805c1d8a"
-            url "https://brew.sh/foo-\#{version.after_comma}.zip", verified: "brew.sh/"
-            name "Audit"
-            desc "Audit Description"
-            homepage "https://foo.example.org"
-            app "Audit.app"
-          end
-        RUBY
-      end
-
-      context "when `new_cask` is true" do
-        let(:new_cask) { true }
-
-        it { is_expected.to error_with(/the `verified` parameter has been deprecated/) }
-      end
-
-      context "when `new_cask` is false" do
-        let(:new_cask) { false }
-
-        it { is_expected.to pass }
-      end
-
-      context "without verified" do
-        let(:cask_token) { "without-verified" }
-        let(:cask) do
-          tmp_cask cask_token.to_s, <<~RUBY
-            cask "#{cask_token}" do
-              version "1.8.0_72,8.13.0.5"
-              sha256 "8dd95daa037ac02455435446ec7bc737b34567afe9156af7d20b2a83805c1d8a"
-              url "https://brew.sh/foo-\#{version.after_comma}.zip"
-              name "Audit"
-              desc "Audit Description"
-              homepage "https://foo.example.org"
-              app "Audit.app"
-            end
-          RUBY
-        end
-
-        it { is_expected.to pass }
       end
     end
 

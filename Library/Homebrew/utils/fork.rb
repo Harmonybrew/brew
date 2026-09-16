@@ -60,9 +60,12 @@ module Utils
 
   sig { params(error: Exception).returns(T::Hash[String, T.untyped]) }
   def self.child_error_hash(error)
-    require "json/add/exception"
-
-    error_hash = T.cast(JSON.parse(error.to_json), T::Hash[String, T.untyped])
+    # `rewrite_child_error` and `Cask::Artifact` read these keys back.
+    error_hash = {
+      "json_class" => error.class.name,
+      "m"          => error.message,
+      "b"          => error.backtrace,
+    }
     case error
     when BuildError
       error_hash["cmd"] = error.cmd
@@ -85,7 +88,16 @@ module Utils
 
   sig { params(error_pipe: T.nilable(T.any(IO, ForkedChildChannel)), error: Exception).void }
   def self.report_forked_child_error(error_pipe, error)
-    error_pipe&.puts child_error_hash(error).to_json
+    require "json"
+
+    coder = JSON::Coder.new do |object|
+      case object
+      when Exception then child_error_hash(object)
+      else object
+      end
+    end
+
+    error_pipe&.puts coder.dump(error)
     error_pipe&.close
   end
 
@@ -150,8 +162,6 @@ module Utils
           error_write.fcntl(Fcntl::F_SETFD, Fcntl::FD_CLOEXEC)
           response_read&.fcntl(Fcntl::F_SETFD, Fcntl::FD_CLOEXEC)
 
-          Process::UID.change_privilege(Process.euid) if Process.euid != Process.uid
-
           yield(error_pipe)
         # This could be any type of exception, so rescue them all.
         rescue Exception => e # rubocop:disable Lint/RescueException
@@ -160,6 +170,21 @@ module Utils
           exit!
         else
           exit!(true)
+        end
+
+        data = T.let(+"", String)
+        reader = Thread.new do
+          Thread.current.report_on_exception = false
+          # Lines the handler answers are responded to on the response pipe;
+          # anything else (e.g. a child error report) stays error data.
+          error_read.each_line do |line|
+            if child_message_handler && response_write && (response = child_message_handler.call(line))
+              response_write.puts response
+              response_write.flush
+            else
+              data << line
+            end
+          end
         end
 
         child_reaped = T.let(false, T::Boolean)
@@ -179,17 +204,7 @@ module Utils
           end
           error_write.close
           response_read&.close
-          data = +""
-          # Lines the handler answers are responded to on the response pipe;
-          # anything else (e.g. a child error report) stays error data.
-          error_read.each_line do |line|
-            if child_message_handler && response_write && (response = child_message_handler.call(line))
-              response_write.puts response
-              response_write.flush
-            else
-              data << line
-            end
-          end
+          reader.value
           error_read.close
           response_write&.close
           unless socket.nil?
@@ -197,6 +212,8 @@ module Utils
             child_reaped = true
           end
         ensure
+          # Stop the reader so closing its pipe cannot mask the original exception.
+          reader.kill if $ERROR_INFO
           # Close the pipes before reaping: a child blocked waiting for a
           # response must see EOF and exit or `waitpid` would deadlock.
           [error_read, error_write, response_read, response_write].compact.each do |pipe|
@@ -207,6 +224,7 @@ module Utils
           rescue Errno::ECHILD
             nil
           end
+          reader.join
         end
 
         # 130 is the exit status for a process interrupted via Ctrl-C.

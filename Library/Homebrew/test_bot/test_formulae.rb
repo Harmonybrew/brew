@@ -76,8 +76,7 @@ module Homebrew
         return if wanted_artifacts.empty?
 
         if (attempted_artifact = wanted_artifacts.find do |artifact|
-              # Hash value must exist due to the hash having a default value of an empty array.
-              T.must(@downloaded_artifacts[sha]).include?(artifact.fetch("name"))
+              @downloaded_artifacts.fetch(sha, []).include?(artifact.fetch("name"))
             end)
           opoo "Already tried #{attempted_artifact.fetch("name")} from #{sha}, giving up"
           return
@@ -93,8 +92,7 @@ module Homebrew
           wanted_artifacts.each do |artifact|
             name = artifact.fetch("name")
             ohai "Downloading artifact #{name} from #{sha}"
-            # Hash value must exist due to the hash having a default value of an empty array.
-            T.must(@downloaded_artifacts[sha]) << name
+            (@downloaded_artifacts[sha] ||= []) << name
 
             download_url = artifact.fetch("archive_download_url")
             artifact_id = artifact.fetch("id")
@@ -126,11 +124,6 @@ module Homebrew
       end
 
       protected
-
-      sig { returns(T::Hash[String, String]) }
-      def require_current_tap_trust_env
-        { "HOMEBREW_REQUIRE_TAP_TRUST" => "1" }
-      end
 
       sig { returns(T.nilable(Pathname)) }
       def cached_event_json
@@ -403,7 +396,7 @@ module Homebrew
         return if (deps | reqs).none? { |d| d.name == "mercurial" && d.build? }
 
         test "brew", "install", "mercurial",
-             env:  { "HOMEBREW_DEVELOPER" => nil }
+             env: { "HOMEBREW_DEVELOPER" => nil }
       end
 
       sig { params(deps: T::Array[Dependency], reqs: T::Array[Requirement]).void }
@@ -411,7 +404,7 @@ module Homebrew
         return if (deps | reqs).none? { |d| d.name == "subversion" && d.build? }
 
         test "brew", "install", "subversion",
-             env:  { "HOMEBREW_DEVELOPER" => nil }
+             env: { "HOMEBREW_DEVELOPER" => nil }
       end
 
       sig { params(formula_name: String, reason: String).void }

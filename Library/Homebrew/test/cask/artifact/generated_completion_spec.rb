@@ -21,6 +21,7 @@ RSpec.describe Cask::Artifact::GeneratedCompletion, :cask do
   end
 
   before do
+    allow(Sandbox).to receive(:avoid_nested_sandboxing?).and_return(false)
     allow(Sandbox).to receive(:with_preserved_brew_file).and_yield
     allow(cask).to receive(:staged_path).and_return(staged_path)
     (staged_path/"bin").mkpath
@@ -101,7 +102,7 @@ RSpec.describe Cask::Artifact::GeneratedCompletion, :cask do
           allow(sandbox).to receive(:add_install_hook_rules)
           allow(sandbox).to receive(:allow_write_path)
           allow(sandbox).to receive(:run) do |*args, **|
-            captured_payload = JSON.parse(Pathname(args.last).read)
+            captured_payload = JSON.parse(File.binread(args.fetch(-2)))
           end
         end
       end
@@ -196,7 +197,7 @@ RSpec.describe Cask::Artifact::GeneratedCompletion, :cask do
           allow(sandbox).to receive(:add_install_hook_rules)
           allow(sandbox).to receive(:allow_write_path)
           allow(sandbox).to receive(:run) do |*args, **|
-            captured_payload = JSON.parse(Pathname(args.last).read)
+            captured_payload = JSON.parse(File.binread(args.fetch(-2)))
             run_sandboxed_payload.call(args)
           end
         end

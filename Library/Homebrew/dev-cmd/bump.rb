@@ -1,6 +1,7 @@
 # typed: strict
 # frozen_string_literal: true
 
+require "api/env"
 require "abstract_command"
 require "bump_version_parser"
 require "livecheck/livecheck"
@@ -78,7 +79,8 @@ module Homebrew
         switch "--eval-all",
                description: "Evaluate all available formulae and casks.",
                env:         :eval_all,
-               odeprecated: true
+               replacement: "the default trusted-tap behaviour",
+               odisabled:   true
         switch "--repology",
                description: "Use Repology to check for outdated packages."
         flag   "--tap=",
@@ -106,14 +108,11 @@ module Homebrew
 
       sig { override.void }
       def run
-        Homebrew.install_bundler_gems!(groups: ["livecheck"])
+        Utils::GemSetup.install_bundler_gems!(groups: ["livecheck"])
 
-        Homebrew.with_no_api_env do
-          eval_all = args.eval_all?
-          eval_all ||= args.no_named? && Homebrew::EnvConfig.tap_trust_configured?
-
+        Homebrew::API.with_no_api_env do
           excluded_autobump = []
-          if args.no_autobump? && eval_all
+          if args.no_autobump? && args.no_named?
             excluded_autobump.concat(autobumped_formulae_or_casks(CoreTap.instance)) if args.formula?
             excluded_autobump.concat(autobumped_formulae_or_casks(CoreCaskTap.instance, casks: true)) if args.cask?
           end
@@ -154,14 +153,10 @@ module Homebrew
             formulae + casks
           elsif args.named.present?
             T.cast(args.named.to_formulae_and_casks_with_taps, T::Array[T.any(Formula, Cask::Cask)])
-          elsif eval_all
-            formulae = args.cask? ? [] : Formula.all(eval_all:)
-            casks = args.formula? ? [] : Cask::Cask.all(eval_all:)
-            formulae + casks
           else
-            raise UsageError,
-                  "`brew bump` without named arguments needs `--installed`, `HOMEBREW_REQUIRE_TAP_TRUST=1` or " \
-                  "`HOMEBREW_NO_REQUIRE_TAP_TRUST=1` set!"
+            formulae = args.cask? ? [] : Formula.all
+            casks = args.formula? ? [] : Cask::Cask.all
+            formulae + casks
           end
 
           if (start_with = args.start_with)
@@ -191,21 +186,22 @@ module Homebrew
       sig {
         params(formula_or_cask: T.any(Formula, Cask::Cask)).returns(T::Boolean)
       }
-      def skip_ineligible_formulae!(formula_or_cask)
+      def skip_ineligible_package!(formula_or_cask)
+        disabled = DeprecateDisable.disabled_on_all_platforms?(formula_or_cask)
         if formula_or_cask.is_a?(Formula)
-          skip = formula_or_cask.disabled? || formula_or_cask.head_only?
+          skip = disabled || formula_or_cask.head_only?
           name = formula_or_cask.name
-          text = "Formula is #{formula_or_cask.disabled? ? "disabled" : "HEAD-only"} so not accepting updates.\n"
+          text = "Formula is #{disabled ? "disabled" : "HEAD-only"} so not accepting updates.\n"
         else
-          skip = formula_or_cask.disabled? || formula_or_cask.version.latest?
+          skip = disabled || formula_or_cask.version.latest?
           name = formula_or_cask.token
-          text = if formula_or_cask.disabled?
+          text = if disabled
             "Cask is disabled so not accepting updates.\n"
           else
             "Cask uses `version :latest` so `brew bump` cannot check it.\n"
           end
         end
-        if (tap = formula_or_cask.tap) && !tap.allow_bump?(name)
+        if !skip && (tap = formula_or_cask.tap) && !tap.allow_bump?(name)
           skip = true
           text = "#{text.split.first} is autobumped so will have bump PRs opened by BrewTestBot every ~3 hours.\n"
         end
@@ -219,7 +215,7 @@ module Homebrew
       sig {
         params(
           formula_or_cask: T.any(Formula, Cask::Cask),
-          repositories:    T::Array[String],
+          repositories:    T::Array[T::Hash[String, T.untyped]],
           name:            String,
         ).returns(VersionBumpInfo)
       }
@@ -407,7 +403,7 @@ module Homebrew
         params(
           formula_or_cask: T.any(Formula, Cask::Cask),
           name:            String,
-          repositories:    T::Array[String],
+          repositories:    T::Array[T::Hash[String, T.untyped]],
           ambiguous_cask:  T::Boolean,
         ).void
       }
@@ -890,7 +886,7 @@ module Homebrew
         consecutive_github_api_errors = 0
         formulae_and_casks.each_with_index do |formula_or_cask, i|
           puts if i.positive?
-          next if skip_ineligible_formulae!(formula_or_cask)
+          next if skip_ineligible_package!(formula_or_cask)
 
           use_full_name = args.full_name? || ambiguous_names.include?(formula_or_cask)
           name = Livecheck.package_or_resource_name(formula_or_cask, full_name: use_full_name)

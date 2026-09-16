@@ -9,7 +9,7 @@ require "utils/output"
 # Helper module for validating syntax in taps.
 module Readall
   extend T::Generic
-  extend Cachable
+  extend Cacheable
   extend Utils::Output::Mixin
 
   Cache = type_template { { fixed: T::Hash[Symbol, T.untyped] } }
@@ -178,11 +178,16 @@ module Readall
 
   sig {
     params(
-      tap: Tap, aliases: T::Boolean, no_simulate: T::Boolean, os_arch_combinations: T::Array[[Symbol, Symbol]],
+      tap:                  Tap,
+      aliases:              T::Boolean,
+      no_simulate:          T::Boolean,
+      os_arch_combinations: T::Array[[Symbol, Symbol]],
+      formula_files:        T.nilable(T::Array[Pathname]),
+      cask_files:           T.nilable(T::Array[Pathname]),
     ).returns(T::Boolean)
   }
   def self.valid_tap?(tap, aliases: false, no_simulate: false,
-                      os_arch_combinations: OnSystem::ALL_OS_ARCH_COMBINATIONS)
+                      os_arch_combinations: OnSystem::ALL_OS_ARCH_COMBINATIONS, formula_files: nil, cask_files: nil)
     success = true
 
     if aliases
@@ -190,8 +195,8 @@ module Readall
       success = false unless valid_aliases
     end
 
-    items = tap.formula_files.map { |file| [:formula, file] } +
-            tap.cask_files.map { |file| [:cask, file] }
+    items = (formula_files || tap.formula_files).map { |file| [:formula, file] } +
+            (cask_files || tap.cask_files).map { |file| [:cask, file] }
 
     all_files_valid = parallel_slices_valid?(items) do |slice|
       formula_files = slice.filter_map { |type, file| file if type == :formula }
@@ -204,8 +209,6 @@ module Readall
       else
         os_arch_combinations.each do |os, arch|
           bottle_tag = Utils::Bottles::Tag.new(system: os, arch:)
-          next unless bottle_tag.valid_combination?
-
           Homebrew::SimulateSystem.with(os:, arch:) do
             slice_success = false unless valid_formulae?(tap, bottle_tag:, files: formula_files)
             slice_success = false unless valid_casks?(tap, os_name: os, arch:, files: cask_files)

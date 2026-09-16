@@ -3,7 +3,7 @@
 
 RSpec.describe Cask::Artifact::AbstractInstallSteps, :cask do
   before do
-    allow(Sandbox).to receive(:available?).and_return(false)
+    allow(Sandbox).to receive_messages(available?: false, avoid_nested_sandboxing?: false)
   end
 
   let(:cask) do
@@ -104,7 +104,7 @@ RSpec.describe Cask::Artifact::AbstractInstallSteps, :cask do
     expect(sandbox).to receive(:run).once do |*args, **|
       expect(args).to include(HOMEBREW_LIBRARY_PATH/"cask_artifact.rb")
 
-      payload = JSON.parse(Pathname(args.last).read)
+      payload = JSON.parse(File.binread(args.fetch(-2)))
       expect(payload.fetch("action")).to eq("install_steps")
       expect(payload.fetch("steps").filter_map do |step|
         step.dig("command", "path") if step["type"] == "run"
@@ -494,6 +494,8 @@ RSpec.describe Cask::Artifact::AbstractInstallSteps, :cask do
   end
 
   it "runs a flight block after matching steps during migration" do
+    ENV["HOMEBREW_DEVELOPER"] = nil
+    Homebrew.raise_deprecation_exceptions = false
     cask = Cask::Cask.new("with-install-steps-bridge") do
       version "1.2.3"
       sha256 :no_check

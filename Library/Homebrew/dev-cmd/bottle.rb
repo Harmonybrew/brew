@@ -1,6 +1,9 @@
 # typed: strict
 # frozen_string_literal: true
 
+require "system_command"
+require "utils/interrupts"
+
 require "abstract_command"
 require "fileutils"
 require "formula"
@@ -41,7 +44,7 @@ module Homebrew
       MAXIMUM_STRING_MATCHES = 100
 
       ALLOWABLE_HOMEBREW_REPOSITORY_LINKS = T.let([
-        %r{#{Regexp.escape(HOMEBREW_LIBRARY)}/Homebrew/os/(mac|linux)/pkgconfig},
+        %r{#{Regexp.escape(HOMEBREW_LIBRARY)}/Homebrew/os/(?:mac|linux)/pkgconfig},
       ].freeze, T::Array[Regexp])
 
       cmd_args do
@@ -84,7 +87,7 @@ module Homebrew
                description: "Don't try to create an `all` bottle or stop a no-change upload."
         flag   "--committer=",
                description: "Specify a committer name and email in `git`'s standard author format.",
-               odeprecated: true
+               odisabled:   true
         flag   "--root-url=",
                description: "Use the specified <URL> as the root of the bottle's URL instead of Homebrew's default."
         flag   "--root-url-using=",
@@ -99,11 +102,11 @@ module Homebrew
       sig { override.void }
       def run
         if args.merge?
-          Homebrew.install_bundler_gems!(groups: ["ast"])
+          Utils::GemSetup.install_bundler_gems!(groups: ["ast"])
           return merge
         end
 
-        Homebrew.install_bundler_gems!(groups: ["bottle"])
+        Utils::GemSetup.install_bundler_gems!(groups: ["bottle"])
 
         gnu_tar_formula_ensure_installed_if_needed! if args.only_json_tab?
 
@@ -228,6 +231,17 @@ module Homebrew
         [mismatches, checksums]
       end
 
+      # `strings -` uses locale-dependent `isprint()`, so a match can contain invalid
+      # UTF-8. Scrub it instead of dropping it, or a build prefix could go undetected.
+      sig { params(match: String, relative_path: Pathname, offset: String).returns(String) }
+      def binary_relocation_diagnostic_string(match, relative_path, offset)
+        utf8_match = match.dup.force_encoding(Encoding::UTF_8)
+        return utf8_match if utf8_match.valid_encoding?
+
+        opoo "Scrubbing string with invalid encoding in #{relative_path} at offset 0x#{offset}"
+        utf8_match.scrub
+      end
+
       private
 
       sig {
@@ -282,7 +296,7 @@ module Homebrew
 
               diagnostic = {
                 "path"   => relative_path.to_s,
-                "string" => match,
+                "string" => binary_relocation_diagnostic_string(match, relative_path, offset),
                 "offset" => offset.to_i(16),
               }
               binary_relocation_diagnostics << diagnostic unless binary_relocation_diagnostics.include?(diagnostic)
@@ -316,7 +330,7 @@ module Homebrew
         if args.verbose? && absolute_symlinks_start_with_string.present?
           opoo "Absolute symlink starting with #{string}:"
           absolute_symlinks_start_with_string.each do |pn|
-            puts "  #{pn} -> #{pn.resolved_path}"
+            puts "  #{pn} -> #{Utils::Path.resolved_path(pn)}"
           end
         end
 
@@ -333,7 +347,7 @@ module Homebrew
         cellar.present? && default_cellars.exclude?(cellar)
       end
 
-      sig { returns(T.nilable(T::Boolean)) }
+      sig { void }
       def sudo_purge
         return unless ENV["HOMEBREW_BOTTLE_SUDO_PURGE"]
 
@@ -433,7 +447,9 @@ module Homebrew
 
         bottle_tag, rebuild = if local_bottle_json
           _, tag_string, rebuild_string = Utils::Bottles.extname_tag_rebuild(formula.local_bottle_path.to_s)
-          [T.must(tag_string).to_sym, rebuild_string.to_i]
+          raise "Cannot determine the bottle tag from #{formula.local_bottle_path}" if tag_string.nil?
+
+          [tag_string.to_sym, rebuild_string.to_i]
         end
 
         bottle_tag = if bottle_tag
@@ -460,6 +476,7 @@ module Homebrew
         filename = ::Bottle::Filename.create(formula, bottle_tag, rebuild)
         local_filename = filename.to_s
         bottle_path = Pathname.pwd/local_filename
+        tar_path = Pathname.pwd/local_filename.sub(/.gz$/, "")
 
         tab = nil
         keg = nil
@@ -500,8 +517,6 @@ module Homebrew
             prefix = tab.built_prefix || Pathname(cellar).parent.to_s
           end
         else
-          tar_filename = filename.to_s.sub(/.gz$/, "")
-          tar_path = Pathname.pwd/tar_filename
           return if tar_path.blank?
 
           keg = Keg.new(formula.prefix)
@@ -555,7 +570,7 @@ module Homebrew
 
             # Ignore matches to source code, which is not required at run time.
             # These matches may be caused by debugging symbols.
-            ignores = [%r{/include/|\.(c|cc|cpp|h|hpp)$}]
+            ignores = [%r{/include/|\.(?:c|cc|cpp|h|hpp)$}]
 
             # Add additional workarounds to ignore
             ignores += formula_ignores(formula)
@@ -629,13 +644,13 @@ module Homebrew
               tab_source_modified_time = [time_at_epoch, tab.source_modified_time].max
               tar_mtime = tab_source_modified_time.strftime("%Y-%m-%d %H:%M:%S")
               tar, tar_args = setup_tar_and_args!(tar_mtime, default_tar: formula.name == "gnu-tar")
-              safe_system tar, "--create", "--numeric-owner", "--hard-dereference",
-                          *tar_args,
-                          "--file", tar_path, "#{formula.name}/#{formula.pkg_version}"
+              SystemCommand.safe_system tar, "--create", "--numeric-owner",
+                                        *tar_args,
+                                        "--file", tar_path, "#{formula.name}/#{formula.pkg_version}"
               sudo_purge
               # Set filename as it affects the tarball checksum.
               relocatable_tar_path = "#{formula}-bottle.tar"
-              mv T.must(tar_path), relocatable_tar_path
+              mv tar_path, relocatable_tar_path
               # Use gzip, faster to compress than bzip2, faster to uncompress than bzip2
               # or an uncompressed tarball (and more bandwidth friendly).
               Utils::Gzip.compress_with_options(relocatable_tar_path,
@@ -647,10 +662,10 @@ module Homebrew
 
             puts if !relocatable && args.verbose?
           rescue Interrupt
-            ignore_interrupts { bottle_path.unlink if bottle_path.exist? }
+            Utils::Interrupts.ignore { bottle_path.unlink if bottle_path.exist? }
             raise
           ensure
-            ignore_interrupts do
+            Utils::Interrupts.ignore do
               original_tab&.write
               keg.replace_placeholders_with_locations(changed_files) if changed_files
             end
@@ -928,22 +943,16 @@ module Homebrew
 
           next if args.no_commit?
 
-          Utils::Git.set_name_email!(committer: args.committer.blank?)
+          Utils::Git.set_name_email!
           Utils::Git.setup_gpg!
-
-          if (committer = args.committer)
-            committer = Utils.parse_author!(committer)
-            ENV["GIT_COMMITTER_NAME"] = committer[:name]
-            ENV["GIT_COMMITTER_EMAIL"] = committer[:email]
-          end
 
           short_name = Utils.name_from_full_name(formula_name)
           pkg_version = bottle_hash["formula"]["pkg_version"]
 
           path.parent.cd do
-            safe_system "git", "commit", "--no-edit", "--verbose",
-                        "--message=#{short_name}: #{update_or_add} #{pkg_version} bottle.",
-                        "--", path
+            SystemCommand.safe_system "git", "commit", "--no-edit", "--verbose",
+                                      "--message=#{short_name}: #{update_or_add} #{pkg_version} bottle.",
+                                      "--", path
           end
         end
       end

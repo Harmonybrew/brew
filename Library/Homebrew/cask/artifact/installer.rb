@@ -1,6 +1,8 @@
 # typed: strict
 # frozen_string_literal: true
 
+require "utils/data"
+
 require "cask/artifact/abstract_artifact"
 require "extend/hash/keys"
 
@@ -28,10 +30,9 @@ module Cask
           command.run!(
             executable_path,
             **args,
-            env:       { "PATH" => PATH.new(
+            env: { "PATH" => PATH.new(
               HOMEBREW_PREFIX/"bin", HOMEBREW_PREFIX/"sbin", ENV.fetch("PATH")
             ) },
-            reset_uid: !args[:sudo],
           )
         end
       end
@@ -57,7 +58,7 @@ module Cask
           )
         end
 
-        args.assert_valid_keys(*VALID_KEYS)
+        ::Utils::Data.assert_valid_keys(args, *VALID_KEYS)
         new(cask, **args)
       end
 

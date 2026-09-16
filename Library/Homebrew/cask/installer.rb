@@ -1,11 +1,14 @@
 # typed: strict
 # frozen_string_literal: true
 
+require "utils/text"
+
 require "formula_installer"
 require "unpack_strategy"
 require "utils/topological_hash"
 require "utils/analytics"
 require "utils/output"
+require "utils/path"
 
 require "api/cask_download"
 require "cask/config"
@@ -21,6 +24,7 @@ module Cask
   class Installer
     extend ::Utils::Output::Mixin
     include ::Utils::Output::Mixin
+    include ::Utils::Path
 
     sig { returns(::Cask::Cask) }
     attr_reader :cask
@@ -40,7 +44,7 @@ module Cask
                    zap: false, require_sha: false, upgrade: false, reinstall: false,
                    installed_on_request: true,
                    verify_download_integrity: true, quiet: false,
-                   download_queue: Homebrew.default_download_queue, defer_fetch: false,
+                   download_queue: Homebrew::DownloadQueue.default, defer_fetch: false,
                    default_uninstall_artifacts: nil)
       @cask = cask
       @command = command
@@ -337,6 +341,7 @@ on_request: true)
           T.any(
             Artifact::AbstractFlightBlock,
             Artifact::GeneratedCompletion,
+            Artifact::GeneratedScript,
             Artifact::Installer,
             Artifact::KeyboardLayout,
             Artifact::Mdimporter,
@@ -443,7 +448,7 @@ on_request: true)
 
       @cask_and_formula_dependencies = graph.tsort_with_cycles do |cycles|
         cyclic_dependencies = cycles.sort_by(&:count).fetch(-1) - [@cask]
-        raise CaskCyclicDependencyError.new(@cask.token, cyclic_dependencies.to_sentence)
+        raise CaskCyclicDependencyError.new(@cask.token, ::Utils::Text.to_sentence(cyclic_dependencies))
       end - [@cask]
     end
 
@@ -633,19 +638,19 @@ on_request: true)
     def remove_tabfile
       tabfile = @cask.tab.tabfile
       FileUtils.rm_f tabfile if tabfile
-      @cask.config_path.parent.rmdir_if_possible
+      rmdir_if_possible(@cask.config_path.parent)
     end
 
     sig { void }
     def remove_config_file
       FileUtils.rm_f @cask.config_path
-      @cask.config_path.parent.rmdir_if_possible
+      rmdir_if_possible(@cask.config_path.parent)
     end
 
     sig { void }
     def remove_download_sha
       FileUtils.rm_f @cask.download_sha_path
-      @cask.download_sha_path.parent.rmdir_if_possible
+      rmdir_if_possible(@cask.download_sha_path.parent)
     end
 
     sig { params(successor: T.nilable(Cask), quit: T::Boolean).void }
@@ -792,7 +797,8 @@ on_request: true)
     sig { void }
     def purge_backed_up_versioned_files
       # versioned staged distribution
-      gain_permissions_remove(T.must(backup_path)) if backup_path&.exist?
+      backup = backup_path
+      gain_permissions_remove(backup) if backup&.exist?
 
       # Cask metadata
       bmp = backup_metadata_path
@@ -801,7 +807,7 @@ on_request: true)
       bmp.children.each do |subdir|
         gain_permissions_remove(subdir)
       end
-      bmp.rmdir_if_possible
+      rmdir_if_possible(bmp)
     end
 
     sig { void }
@@ -817,12 +823,12 @@ on_request: true)
           gain_permissions_remove(subdir)
         end
 
-        @cask.metadata_versioned_path.rmdir_if_possible
+        rmdir_if_possible(@cask.metadata_versioned_path)
       end
-      @cask.metadata_main_container_path.rmdir_if_possible unless upgrade?
+      rmdir_if_possible(@cask.metadata_main_container_path) unless upgrade?
 
       # toplevel staged distribution
-      @cask.caskroom_path.rmdir_if_possible unless upgrade?
+      rmdir_if_possible(@cask.caskroom_path) unless upgrade?
 
       remove_broken_caskroom_symlinks
     end
@@ -943,11 +949,7 @@ on_request: true)
       end
 
       artifacts.each do |artifact|
-        # Get the artifact class name (e.g., "Pkg", "Installer", "App")
-        artifact_name = artifact.class.name
-        next if artifact_name.nil?
-
-        artifact_type = artifact_name.split("::").last&.downcase
+        artifact_type = artifact.class.name.to_s.split("::").last&.downcase
         next if artifact_type.nil?
 
         next unless forbidden_artifacts.include?(artifact_type)

@@ -8,12 +8,12 @@ module OS
 
       requires_ancestor { ::FormulaInstaller }
 
-      sig { params(formula: Formula).returns(T.nilable(T::Boolean)) }
+      sig { params(formula: Formula).returns(T::Boolean) }
       def fresh_install?(formula)
         ::Hardware::CPU.arm? &&
           !::Homebrew::EnvConfig.developer? &&
           !OS::Mac.version.outdated_release? &&
-          (installed_on_request? || !formula.any_version_installed?)
+          !formula.any_version_installed?
       end
     end
   end

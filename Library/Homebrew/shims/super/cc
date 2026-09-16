@@ -51,6 +51,7 @@ class Cmd
     @formula_prefix = ENV["HOMEBREW_FORMULA_PREFIX"]
     @formula_buildpath = ENV["HOMEBREW_FORMULA_BUILDPATH"]
     @self_dir = "#{canonical_path(formula_prefix)}/" if formula_prefix
+    @build_dir = canonical_path(formula_buildpath) if formula_buildpath
     @keg_dirs = [opt, cellar].map { canonical_path(it) }
     @prefix_dirs = [prefix, cachedir, tmpdir].map { canonical_path(it) if it }
     # matches opt or Cellar prefix and formula name
@@ -160,7 +161,10 @@ class Cmd
   end
 
   def refurbished_args
-    @lset = Set.new((library_paths + system_library_paths).map { canonical_path(it) })
+    # Keep explicit -L flags for declared dependencies so a formula can still
+    # put one ahead of the library paths superenv appends itself.
+    @lset = Set.new((library_paths + system_library_paths).map { canonical_path(it) }
+                                                           .reject { dependency_path?(it) })
     @iset = Set.new((isystem_paths + include_paths).map { canonical_path(it) })
 
     args = []
@@ -213,9 +217,9 @@ class Cmd
     when "-Xpreprocessor", "-Xclang"
       # used for -Xpreprocessor -fopenmp
       args << arg << enum.next
-    when /-mmacosx-version-min=(\d+)\.(\d+)/
-      if Regexp.last_match(1) == "10" && Regexp.last_match(2).to_i < 9
-        arg = "-mmacosx-version-min=10.9"
+    when /-mmacosx-version-min=(\d+)(?:\.\d+)*/
+      if Regexp.last_match(1).to_i < ENV.fetch("HOMEBREW_MACOS_OLDEST_ALLOWED").to_i
+        arg = "-mmacosx-version-min=#{ENV.fetch("HOMEBREW_MACOS_OLDEST_ALLOWED")}"
       end
       args << arg
     when "--fast-math"
@@ -273,6 +277,10 @@ class Cmd
     args
   end
 
+  def dependency_path?(path)
+    path.start_with?(*@keg_dirs) && @deps.include?(path[keg_regex, 2])
+  end
+
   def keep?(path)
     # Allow references to self
     if @self_dir && path.start_with?(@self_dir)
@@ -280,8 +288,9 @@ class Cmd
     # first two paths: reject references to Cellar or opt paths
     # for unspecified dependencies
     elsif path.start_with?(*@keg_dirs)
-      dep = path[keg_regex, 2]
-      dep && @deps.include?(dep)
+      dependency_path?(path)
+    elsif @build_dir && (path == @build_dir || path.start_with?("#{@build_dir}/"))
+      true
     elsif path.start_with?(*@prefix_dirs)
       true
     elsif path.start_with?("/opt/local", "/opt/boxen/homebrew", "/opt/X11", "/sw", "/usr/X11")
@@ -304,6 +313,13 @@ class Cmd
 
     return ["-fno-emulated-tls"] if !refurbish_args? && !configure?
 
+    # Apple Clang on macOS 26 can default to arm64 on Apple Silicon even
+    # when Homebrew runs under Rosetta 2, making Intel-only optimisation
+    # flags such as `-march=westmere` invalid.
+    if mac? && ["clang", "clang++"].include?(tool) &&
+       ENV.values_at("HOMEBREW_PROCESSOR", "HOMEBREW_PHYSICAL_PROCESSOR") == ["Intel", "arm64"]
+      args << "-arch" << "x86_64"
+    end
     args << "-w" unless configure?
     args << "-#{ENV["HOMEBREW_OPTIMIZATION_LEVEL"]}"
     optflags.each do |optflag|

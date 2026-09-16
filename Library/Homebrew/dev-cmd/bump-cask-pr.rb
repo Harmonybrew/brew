@@ -1,6 +1,8 @@
 # typed: strict
 # frozen_string_literal: true
 
+require "utils/browser"
+
 require "abstract_command"
 require "bump"
 require "bump_version_parser"
@@ -49,7 +51,7 @@ module Homebrew
         flag   "--sha256=",
                description: "Specify the <SHA-256> checksum of the new download."
         flag   "--fork-org=",
-               description: "Use the specified GitHub organization for forking."
+               description: "Use the specified GitHub organisation for forking."
 
         conflicts "--dry-run", "--write"
         conflicts "--version", "--version-arm"
@@ -65,7 +67,7 @@ module Homebrew
         gem_groups = ["ast"]
         gem_groups << "style" if !args.no_audit? || !args.no_style?
         gem_groups << "audit" unless args.no_audit?
-        Homebrew.install_bundler_gems!(groups: gem_groups)
+        Utils::GemSetup.install_bundler_gems!(groups: gem_groups)
         require "utils/ast"
 
         # As this command is simplifying user-run commands then let's just use a
@@ -215,7 +217,7 @@ module Homebrew
         if args.no_browse?
           puts url
         else
-          exec_browser url
+          Utils::Browser.open url
         end
       end
 
@@ -353,7 +355,8 @@ module Homebrew
                 cask.languages
               end
               languages.each do |language|
-                new_cask        = Cask::CaskLoader.load(contents)
+                new_cask        = Cask::CaskLoader::FromContentLoader.new(contents)
+                                                                     .load(config: nil)
                 next unless new_cask.url
 
                 new_cask.config = if language.blank?

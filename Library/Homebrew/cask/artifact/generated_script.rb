@@ -1,6 +1,8 @@
 # typed: strict
 # frozen_string_literal: true
 
+require "utils/data"
+
 require "cask/artifact/abstract_artifact"
 
 module Cask
@@ -16,7 +18,7 @@ module Cask
       }
       def self.from_args(cask, path, options = nil)
         options ||= {}
-        options.assert_valid_keys(:content)
+        ::Utils::Data.assert_valid_keys(options, :content)
         new(cask, path, **options)
       end
 

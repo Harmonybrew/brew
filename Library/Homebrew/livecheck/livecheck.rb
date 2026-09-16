@@ -1,6 +1,7 @@
 # typed: strict
 # frozen_string_literal: true
 
+require "api/env"
 require "livecheck/constants"
 require "livecheck/error"
 require "livecheck/livecheck_version"
@@ -94,7 +95,7 @@ module Homebrew
       return [nil, references] if livecheck_formula.blank? && livecheck_cask.blank?
 
       # Load the referenced formula or cask
-      referenced_formula_or_cask = Homebrew.with_no_api_env do
+      referenced_formula_or_cask = Homebrew::API.with_no_api_env do
         if livecheck_formula
           Formulary.factory(livecheck_formula)
         elsif livecheck_cask
@@ -274,8 +275,8 @@ module Homebrew
         current_str = current.to_s
         current = LivecheckVersion.create(formula_or_cask, current)
 
-        latest = if formula&.head_only?
-          Version.new(T.must(formula.head).downloader.fetch_last_commit)
+        latest = if formula&.head_only? && (head = formula.head)
+          Version.new(head.downloader.fetch_last_commit)
         else
           version_info = latest_version(
             formula_or_cask,
@@ -557,11 +558,12 @@ module Homebrew
 
       case package_or_resource
       when Formula
-        if package_or_resource.stable
-          urls << T.must(package_or_resource.stable).url
-          urls.concat(T.must(package_or_resource.stable).mirrors)
+        if (stable = package_or_resource.stable)
+          urls << stable.url
+          urls.concat(stable.mirrors)
         end
-        urls << T.must(package_or_resource.head).url if package_or_resource.head
+        head = package_or_resource.head
+        urls << head.url if head
         urls << package_or_resource.homepage if package_or_resource.homepage
       when Cask::Cask
         urls << package_or_resource.url.to_s if package_or_resource.url
@@ -639,7 +641,7 @@ module Homebrew
       livecheck = formula_or_cask.livecheck
       referenced_livecheck = referenced_formula_or_cask&.livecheck
 
-      livecheck_options = livecheck.options || referenced_livecheck&.options
+      livecheck_options = referenced_livecheck&.options&.merge(livecheck.options) || livecheck.options.deep_dup
       livecheck_url_options = livecheck_options.url_options.compact
       livecheck_url = livecheck.url || referenced_livecheck&.url
       livecheck_regex = livecheck.regex || referenced_livecheck&.regex
@@ -680,6 +682,8 @@ module Homebrew
             puts "Formula Ref:      #{formula_name(ref_formula_or_cask, full_name:)}"
           when Cask::Cask
             puts "Cask Ref:         #{cask_name(ref_formula_or_cask, full_name:)}"
+          else
+            T.absurd(ref_formula_or_cask) # simplecov:disable
           end
         end
       end
@@ -738,7 +742,7 @@ module Homebrew
           case strategy_name
           when "PageMatch", "HeaderMatch"
             if (homebrew_curl = use_homebrew_curl?(referenced_package, url))
-              livecheck_options = livecheck_options.merge({ homebrew_curl: })
+              livecheck_options.homebrew_curl = homebrew_curl
               livecheck_homebrew_curl = homebrew_curl
             end
           end
@@ -854,6 +858,8 @@ module Homebrew
                 { formula: formula_name(ref_formula_or_cask, full_name:) }
               when Cask::Cask
                 { cask: cask_name(ref_formula_or_cask, full_name:) }
+              else
+                T.absurd(ref_formula_or_cask) # simplecov:disable
               end
             end
           end
@@ -917,7 +923,7 @@ module Homebrew
       resource_version_info = {}
 
       livecheck = resource.livecheck
-      livecheck_options = livecheck.options
+      livecheck_options = livecheck.options.deep_dup
       livecheck_url_options = livecheck_options.url_options.compact
       livecheck_reference = livecheck.formula
       livecheck_url = livecheck.url
@@ -1059,7 +1065,9 @@ module Homebrew
           end
         end
 
-        res_current = T.must(resource.version)
+        res_current = resource.version
+        return status_hash(resource, "error", [NO_CURRENT_VERSION_MSG], verbose:) if res_current.nil?
+
         res_latest = Version.new(match_version_map.values.max_by { |v| LivecheckVersion.create(resource, v) })
 
         return status_hash(resource, "error", [NO_VERSIONS_MSG], verbose:) if res_latest.blank?

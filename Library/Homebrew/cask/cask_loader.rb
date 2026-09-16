@@ -92,12 +92,12 @@ module Cask
         new(content)
       end
 
-      sig { params(content: String, tap: Tap).void }
-      def initialize(content, tap: T.unsafe(nil))
+      sig { params(content: String, tap: T.nilable(Tap)).void }
+      def initialize(content, tap: nil)
         super()
 
         @content = T.let(content.dup.force_encoding("UTF-8"), String)
-        @tap = T.let(tap, T.nilable(Tap))
+        @tap = tap
       end
 
       sig { override.params(config: T.nilable(Config)).returns(Cask) }
@@ -150,8 +150,8 @@ module Cask
       sig { params(from_installed_caskfile: T::Boolean).void }
       attr_writer :from_installed_caskfile
 
-      sig { params(path: T.any(Pathname, String), token: String).void }
-      def initialize(path, token: T.unsafe(nil))
+      sig { params(path: T.any(Pathname, String), token: T.nilable(String)).void }
+      def initialize(path, token: nil)
         super()
 
         path = Pathname(path).expand_path
@@ -231,7 +231,7 @@ module Cask
       def cask(header_token, **options, &block)
         raise CaskTokenMismatchError.new(token, header_token) if token != header_token
 
-        super(header_token, **options, sourcefile_path: path, &block)
+        super(header_token, **options, sourcefile_path: path, loaded_from_metadata: @from_installed_caskfile, &block)
       end
     end
 
@@ -417,7 +417,7 @@ module Cask
           api_fallback:            T::Boolean,
         ).void
       }
-      def initialize(token, from_json: T.unsafe(nil), path: nil, from_installed_caskfile: false,
+      def initialize(token, from_json: nil, path: nil, from_installed_caskfile: false,
                      from_internal_json: false, api_fallback: true)
         @token = T.let(token.sub(%r{^homebrew/(?:homebrew-)?cask/}i, ""), String)
         @sourcefile_path = T.let(
@@ -509,6 +509,7 @@ module Cask
         cask_options = {
           loaded_from_api:          true,
           loaded_from_internal_api: internal_api,
+          loaded_from_metadata:     @from_installed_caskfile,
           api_source:,
           sourcefile_path:          @sourcefile_path,
           source:                   JSON.pretty_generate(api_source),
@@ -571,12 +572,14 @@ module Cask
             public_send(key, *args, **kwargs, &block)
           end
 
-          caveats T.must(localised_cask_struct.caveats(appdir:)) if localised_cask_struct.caveats?
+          if (caveats_string = localised_cask_struct.caveats(appdir:).presence)
+            caveats caveats_string
+          end
 
           if localised_cask_struct.caveats_rosetta
             caveats do
-              # Dynamically defined via `caveat :requires_rosetta` — Sorbet can't resolve it.
-              T.unsafe(self).requires_rosetta
+              T.bind(self, DSL::Caveats)
+              requires_rosetta
             end
           end
         end
@@ -853,33 +856,16 @@ module Cask
       return artifacts if artifacts
       return [] unless api_fallback
 
-      artifacts ||= begin
-        tap_loader = (FromNameLoader.try_new(token, warn: false) if tap.nil? && FromAPILoader.try_new(token).nil?)
-
-        if tap && !tap.core_cask_tap?
-          load("#{tap}/#{token}", warn: false).artifacts_list(uninstall_only: true)
-        elsif tap_loader
-          tap_loader.load(config: nil).artifacts_list(uninstall_only: true)
+      begin
+        cask = if tap && !tap.core_cask_tap?
+          load("#{tap}/#{token}", warn: false)
+        elsif (loader = FromAPILoader.try_new(token) || FromNameLoader.try_new(token, warn: false))
+          loader.load(config: nil)
         end
-      rescue CaskError, MethodDeprecatedError, JSON::ParserError, ErrorDuringExecution, SystemExit
-        nil
+        cask&.artifacts_list(uninstall_only: true) || []
+      rescue CaskError, MethodDeprecatedError, JSON::ParserError, KeyError, ErrorDuringExecution, SystemExit
+        []
       end
-
-      # API fetch failures must not abort best-effort installed metadata recovery. Skip the
-      # per-cask endpoint only when the token is definitively absent from the current API;
-      # a membership-check failure is treated as unknown so recovery still tries the endpoint.
-      artifacts ||= begin
-        definitely_absent = begin
-          !Homebrew::API.cask_token?(token)
-        rescue ErrorDuringExecution, SystemExit
-          false
-        end
-        Homebrew::API::Cask.cask_json(token)["artifacts"] unless definitely_absent
-      rescue ErrorDuringExecution, SystemExit
-        nil
-      end
-      artifacts ||= []
-      artifacts
     end
 
     sig {

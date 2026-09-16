@@ -1,6 +1,8 @@
 # typed: strict
 # frozen_string_literal: true
 
+require "utils/browser"
+
 require "abstract_command"
 require "missing_formula"
 require "caveats"
@@ -12,6 +14,7 @@ require "tab"
 require "json"
 require "cask/cask_loader"
 require "utils/spdx"
+require "utils/analytics"
 require "deprecate_disable"
 require "api"
 
@@ -55,7 +58,7 @@ module Homebrew
                             "To view the history locally: `brew log -p` <formula> or <cask>"
         switch "--fetch-manifest",
                description: "Fetch GitHub Packages manifest for extra information when <formula> is not installed.",
-               odeprecated: true
+               odisabled:   true
         flag   "--json",
                description: "Print a JSON representation. Currently the default value for <version> is `v1`." \
                             "`v1` is valid for <formula> only. `v2` is valid for both <formula> and <cask>." \
@@ -68,7 +71,8 @@ module Homebrew
                description: "Evaluate all available formulae and casks, whether installed or not, to print their " \
                             "JSON.",
                env:         :eval_all,
-               odeprecated: true
+               replacement: "the default trusted-tap behaviour",
+               odisabled:   true
         switch "--variations",
                depends_on:  "--json",
                description: "Include the variations hash in each formula's JSON output."
@@ -117,9 +121,7 @@ module Homebrew
 
           print_analytics
         elsif (json = args.json)
-          eval_all = args.eval_all?
-          eval_all ||= args.no_named? && !args.installed? && Homebrew::EnvConfig.tap_trust_configured?
-          print_json(json, eval_all)
+          print_json(json, args.no_named? && !args.installed?)
         elsif args.installed?
           T.let([
             *(args.cask? ? [] : Formula.installed.sort),
@@ -132,7 +134,7 @@ module Homebrew
         elsif args.github?
           raise FormulaOrCaskUnspecifiedError if args.no_named?
 
-          exec_browser(*args.named.to_formulae_and_casks.map do |formula_keg_or_cask|
+          Utils::Browser.open(*args.named.to_formulae_and_casks.map do |formula_keg_or_cask|
             formula_or_cask = T.cast(formula_keg_or_cask, T.any(Formula, Cask::Cask))
             github_info(formula_or_cask)
           end)
@@ -347,11 +349,9 @@ module Homebrew
       def formula_qualified_by_user?(formula_or_cask, qualified_inputs)
         return false if qualified_inputs.empty?
 
-        names = T.let([formula_or_cask.full_name.downcase], T::Array[String])
-        if (tap = formula_or_cask.tap)
-          names << "#{tap.name.downcase}/#{Utils.name_or_token(formula_or_cask).downcase}"
+        [formula_or_cask.full_name, Utils.fully_qualified_name(formula_or_cask)].any? do |name|
+          qualified_inputs.include?(name.downcase)
         end
-        names.any? { |n| qualified_inputs.include?(n) }
       end
 
       sig { params(formula: Formula).returns([Formula, T.nilable(Tap)]) }
@@ -449,8 +449,8 @@ module Homebrew
                               kegs.max_by(&:scheme_and_version)&.version
           specs[0] = "#{installed_version} → #{upgrade_version}"
         end
-        title_name = if shadowing_formula && (formula_tap = formula.tap)
-          "#{formula_tap}/#{formula.name}"
+        title_name = if shadowing_formula && formula.tap
+          Utils.fully_qualified_name(formula)
         elsif shadowed_by
           formula.name
         else
@@ -458,12 +458,13 @@ module Homebrew
         end
         name_with_status = pretty_install_status(
           title_name,
-          warning:    missing_libraries.present?,
+          warning:     missing_libraries.present?,
           installed:,
           outdated:,
-          deprecated: formula.deprecated?,
-          disabled:   formula.disabled?,
-          bold:       true,
+          deprecated:  formula.deprecated?,
+          disabled:    formula.disabled?,
+          can_install: formula.valid_platform? && !formula.disabled?,
+          bold:        true,
         )
 
         puts "#{oh1_title(name_with_status)}: #{specs * ", "}#{" [#{attrs * ", "}]" unless attrs.empty?}"
@@ -512,7 +513,7 @@ module Homebrew
           puts "Not installed"
           if (bottle = formula.bottle)
             begin
-              bottle.fetch_tab(quiet: !args.debug?) if args.fetch_manifest? || args.verbose?
+              bottle.fetch_tab(quiet: !args.debug?) if args.verbose?
               bottle_size = bottle.bottle_size
               installed_size = bottle.installed_size
               puts "Bottle Size: #{Formatter.disk_usage_readable(bottle_size)}" if bottle_size
@@ -555,10 +556,12 @@ module Homebrew
           deps = formula.deps.public_send(type).uniq
           next if deps.empty?
 
-          tab_deps = (kegs.any? && type != "build") ? tab_runtime_deps : nil
+          optional_type = ["recommended", "optional"].include?(type)
+          tab_deps = tab_runtime_deps if kegs.any? && type == "required"
+          mark_uninstalled = kegs.any? && !optional_type
           "#{type.capitalize} (#{deps.count}): " \
-            "#{decorate_dependencies(deps, tab_runtime_deps: tab_deps, mark_uninstalled: kegs.any?,
-                                     missing_library_deps:)}"
+            "#{decorate_dependencies(deps, tab_runtime_deps: tab_deps, mark_uninstalled:,
+                                     formula_outdated: outdated, missing_library_deps:)}"
         end
         if dependency_lines.present? || tab_runtime_deps.present? || installed_dependents.any?
           ohai "Dependencies"
@@ -594,7 +597,7 @@ module Homebrew
             reqs = formula.requirements.select(&:"#{type}?")
             next if reqs.to_a.empty?
 
-            puts "#{type.capitalize}: #{decorate_requirements(reqs, mark_uninstalled: kegs.any?)}"
+            puts "#{type.capitalize}: #{decorate_requirements(reqs)}"
           end
         end
 
@@ -726,9 +729,9 @@ module Homebrew
         version_hash[version]
       end
 
-      sig { params(json: T.any(T::Boolean, String), eval_all: T::Boolean).void }
-      def print_json(json, eval_all)
-        raise FormulaOrCaskUnspecifiedError if !(eval_all || args.installed?) && args.no_named?
+      sig { params(json: T.any(T::Boolean, String), all_packages: T::Boolean).void }
+      def print_json(json, all_packages)
+        raise FormulaOrCaskUnspecifiedError if !(all_packages || args.installed?) && args.no_named?
 
         qualified_inputs = args.named.select { |name| name.include?("/") }.to_set
 
@@ -736,8 +739,8 @@ module Homebrew
         when :v1, :default
           raise UsageError, "Cannot specify `--cask` when using `--json=v1`!" if args.cask?
 
-          formulae = if eval_all
-            Formula.all(eval_all:).sort
+          formulae = if all_packages
+            Formula.all.sort
           elsif args.installed?
             Formula.installed.sort
           else
@@ -751,11 +754,11 @@ module Homebrew
           end
         when :v2
           formulae, casks = T.let(
-            if eval_all
+            if all_packages
               formulae = [] if args.cask?
-              formulae ||= Formula.all(eval_all:).sort
+              formulae ||= Formula.all.sort
               casks = [] if args.formula?
-              casks ||= Cask::Cask.all(eval_all:).sort_by(&:full_name)
+              casks ||= Cask::Cask.all.sort_by(&:full_name)
               [formulae, casks]
             elsif args.installed?
               formulae = [] if args.cask?
@@ -850,16 +853,18 @@ module Homebrew
         params(dependencies:         T::Array[Dependency],
                tab_runtime_deps:     T.nilable(T::Array[T::Hash[String, T.untyped]]),
                mark_uninstalled:     T::Boolean,
+               formula_outdated:     T::Boolean,
                missing_library_deps: T::Set[String]).returns(String)
       }
       def decorate_dependencies(dependencies, tab_runtime_deps: nil, mark_uninstalled: true,
-                                missing_library_deps: Set.new)
+                                formula_outdated: false, missing_library_deps: Set.new)
         dependencies.map do |dep|
           display = dep_display_s(dep)
-          full_name = tab_runtime_deps&.find do |d|
+          matching_tab_dep = tab_runtime_deps&.find do |d|
             name = d["full_name"]
             name == dep.name || name&.then { Utils.name_from_full_name(it) } == dep.name
-          end&.fetch("full_name") || dep.name
+          end
+          full_name = matching_tab_dep&.fetch("full_name") || dep.name
           rack = HOMEBREW_CELLAR/Utils.name_from_full_name(full_name)
           installed = T.let(rack.directory? && !rack.subdirs.empty?, T::Boolean)
           formula = begin
@@ -870,15 +875,21 @@ module Homebrew
           installed ||= formula.any_version_installed? if !installed && formula
           outdated = T.let(installed && formula&.outdated? == true, T::Boolean)
           warning = missing_library_deps.include?(Utils.name_from_full_name(dep.name))
-          pretty_install_status(display, warning:, installed:, outdated:, mark_uninstalled:, bold: true)
+          needed_by_installed_keg = if formula_outdated && tab_runtime_deps
+            matching_tab_dep.present?
+          else
+            mark_uninstalled
+          end
+          pretty_install_status(display, warning:, installed:, outdated:,
+                                 mark_uninstalled: needed_by_installed_keg, bold: true)
         end.join(", ")
       end
 
-      sig { params(requirements: T::Array[Requirement], mark_uninstalled: T::Boolean).returns(String) }
-      def decorate_requirements(requirements, mark_uninstalled: true)
+      sig { params(requirements: T::Array[Requirement]).returns(String) }
+      def decorate_requirements(requirements)
         req_status = requirements.map do |req|
           req_s = req.display_s
-          pretty_install_status(req_s, installed: req.satisfied?, mark_uninstalled:, bold: true)
+          pretty_install_status(req_s, installed: req.satisfied?, mark_uninstalled: true, bold: true)
         end
         req_status.join(", ")
       end

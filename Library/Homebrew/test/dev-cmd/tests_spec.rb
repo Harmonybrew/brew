@@ -15,7 +15,7 @@ RSpec.describe Homebrew::DevCmd::Tests do
     let(:args) { [] }
 
     before do
-      allow(Homebrew).to receive_messages(valid_gem_groups: [], install_bundler_gems!: nil)
+      allow(Utils::GemSetup).to receive_messages(valid_gem_groups: [], install_bundler_gems!: nil)
       allow(tests).to receive_messages(setup_environment!: nil, check_test_environment!: nil)
     end
 
@@ -87,6 +87,103 @@ RSpec.describe Homebrew::DevCmd::Tests do
       end
     end
 
+    context "when grouping parallel tests" do
+      def invoked_arguments
+        captured = T.let([], T::Array[String])
+        allow(tests).to receive(:system) do |*arguments|
+          captured = arguments
+          system "/usr/bin/true"
+        end
+        tests.run
+        captured
+      end
+
+      let(:log_path) { "#{HOMEBREW_CACHE}/parallel_runtime_rspec.log" }
+
+      before do
+        # The log lives in `HOMEBREW_CACHE` locally and in `tests/` on CI, so pin
+        # the local path rather than inheriting whichever the runner happens to be.
+        ENV.delete("CI")
+        allow(Dir).to receive(:glob).with("test/**/*_spec.rb")
+                                    .and_return(%w[test/a_spec.rb test/b_spec.rb])
+      end
+
+      it "groups by recorded runtime rather than file size" do
+        expect(invoked_arguments).to array_including_cons("--runtime-log", log_path)
+      end
+
+      it "records the runtimes of a full run" do
+        invoked_arguments
+
+        expect(ENV.fetch("PARALLEL_RSPEC_LOG_PATH")).to eq(log_path)
+      end
+
+      it "groups by the cached log on CI" do
+        ENV["CI"] = "1"
+
+        expect(invoked_arguments).to array_including_cons("--runtime-log", "tests/parallel_runtime_rspec.log")
+      end
+
+      context "when exiting on the first failure" do
+        let(:args) { ["--fail-fast"] }
+
+        it "does not replace the recorded runtimes" do
+          invoked_arguments
+
+          expect(ENV.fetch("PARALLEL_RSPEC_LOG_PATH")).to eq("#{log_path}.partial")
+        end
+      end
+
+      context "when only one shard is selected" do
+        let(:args) { ["--shard=1/2"] }
+
+        before do
+          allow(ParallelTests::RSpec::Runner).to receive(:tests_in_groups)
+            .and_return([%w[test/a_spec.rb], %w[test/b_spec.rb]])
+        end
+
+        it "does not replace the recorded runtimes" do
+          invoked_arguments
+
+          expect(ENV.fetch("PARALLEL_RSPEC_LOG_PATH")).to eq("#{log_path}.partial")
+        end
+      end
+
+      context "when only changed files are selected" do
+        let(:args) { ["--changed"] }
+
+        before do
+          allow(Utils::Git).to receive(:changed_files)
+            .and_return(["Library/Homebrew/test/warnings_spec.rb"])
+        end
+
+        it "does not replace the recorded runtimes" do
+          invoked_arguments
+
+          expect(ENV.fetch("PARALLEL_RSPEC_LOG_PATH")).to eq("#{log_path}.partial")
+        end
+      end
+
+      context "when only some files are selected" do
+        let(:args) { ["--only=warnings"] }
+
+        before do
+          allow(Dir).to receive(:glob).with("test/{warnings,warnings/**/*}_spec.rb")
+                                      .and_return(%w[test/warnings_spec.rb])
+        end
+
+        it "still groups by the recorded runtimes" do
+          expect(invoked_arguments).to array_including_cons("--runtime-log", log_path)
+        end
+
+        it "does not replace the recorded runtimes" do
+          invoked_arguments
+
+          expect(ENV.fetch("PARALLEL_RSPEC_LOG_PATH")).to eq("#{log_path}.partial")
+        end
+      end
+    end
+
     context "when sharding tests" do
       let(:args) { ["--shard=2/2"] }
 
@@ -148,24 +245,21 @@ RSpec.describe Homebrew::DevCmd::Tests do
     it "does not require the Linux sandbox when Linux sandboxing is disabled" do
       allow(Homebrew::EnvConfig).to receive(:sandbox_linux?).and_return(false)
       allow(Sandbox).to receive_messages(available?: false, failure_reason: "sandbox unavailable")
-      expect(Sandbox).not_to receive(:ensure_sandbox_available!)
 
-      expect { tests.check_test_environment! }.not_to raise_error
+      expect { tests.check_test_environment! }.not_to output.to_stderr
     end
 
-    it "does not fail on GitHub Actions when the Linux sandbox is unavailable" do
-      allow(Sandbox).to receive(:available?).and_return(false)
+    it "raises on GitHub Actions when the Linux sandbox is unavailable" do
+      allow(Sandbox).to receive_messages(available?: false, failure_reason: "Landlock is not available.")
       allow(GitHub::Actions).to receive(:env_set?).and_return(true)
-      expect(Sandbox).not_to receive(:ensure_sandbox_available!)
 
-      expect { tests.check_test_environment! }.not_to raise_error
+      expect { tests.check_test_environment! }.to raise_error(RuntimeError, "Landlock is not available.")
     end
 
-    it "fails outside GitHub Actions when the Linux sandbox is unavailable" do
+    it "warns instead of failing outside GitHub Actions when the Linux sandbox is unavailable" do
       allow(Sandbox).to receive_messages(available?: false, failure_reason: "Landlock is not available.")
 
-      expect { tests.check_test_environment! }
-        .to raise_error(RuntimeError, "Landlock is not available.")
+      expect { tests.check_test_environment! }.to output(/Landlock is not available\./).to_stderr
     end
 
     it "passes when the Linux sandbox is available" do
@@ -191,6 +285,13 @@ RSpec.describe Homebrew::DevCmd::Tests do
       expect(ENV.fetch("XDG_CACHE_HOME")).not_to start_with("#{Dir.home}/")
     end
 
+    it "keeps generic tool state out of the sandboxed test home" do
+      tests.setup_environment!
+
+      expect(ENV.fetch("XDG_STATE_HOME")).to eq("#{HOMEBREW_CACHE}/tests-state")
+      expect(ENV.fetch("XDG_STATE_HOME")).not_to start_with("#{Dir.home}/")
+    end
+
     it "can disable Sorbet runtime" do
       ENV["HOMEBREW_TESTS_NO_SORBET_RUNTIME"] = "1"
       tests.setup_environment!
@@ -200,6 +301,13 @@ RSpec.describe Homebrew::DevCmd::Tests do
         ENV.fetch("HOMEBREW_SORBET_RUNTIME", nil),
         ENV.fetch("HOMEBREW_SORBET_RECURSIVE", nil),
       ]).to eq(["1", nil, nil])
+    end
+
+    it "preserves the nested sandbox opt-in" do
+      ENV["HOMEBREW_AVOID_NESTED_SANDBOXING"] = "1"
+      tests.setup_environment!
+
+      expect(ENV.fetch("HOMEBREW_AVOID_NESTED_SANDBOXING")).to eq("1")
     end
   end
 

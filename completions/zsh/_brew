@@ -198,8 +198,10 @@ __brew_internal_commands() {
     'exec:Run command in an environment populated by Homebrew formulae'
     'extract:Look through repository history to find the most recent version of formula and create a copy in tap'
     'fetch:Download a bottle (if available) or source packages for formulae and binaries for casks'
+    'find-appcast:Find the appcast of the app bundle at app_path, for use in a cask `livecheck` block'
     'formula:Display the path where formula is located'
     'formulae:List all locally installable formulae including short names'
+    'generate-cask-token:Generate a cask token, filename and header line for an application, following the token conventions described in the Cask Cookbook'
     'generate-man-completions:Generate Homebrew'\''s manpages and shell completions'
     'generate-zap:Generate a `zap` stanza for a cask by scanning the system for associated files and directories'
     'gist-logs:Upload logs for a failed build of formula to a new Gist'
@@ -211,7 +213,7 @@ __brew_internal_commands() {
     'irb:Enter the interactive Homebrew Ruby shell'
     'leaves:List installed formulae that are not dependencies of another installed formula or cask'
     'lgtm:Run `brew typecheck`, `brew style --changed` and the relevant `brew tests`, `brew audit` and `brew test` checks in one go'
-    'link:Symlink all of formula'\''s installed files into Homebrew'\''s prefix'
+    'link:Symlink all of formula'\''s installed files or cask'\''s binaries, manpages and shell completions into Homebrew'\''s prefix'
     'linkage:Check the library links from the given formula kegs'
     'list:List all installed formulae and casks'
     'livecheck:Check for newer versions of formulae and/or casks from upstream'
@@ -252,7 +254,7 @@ __brew_internal_commands() {
     'unalias:Remove aliases'
     'unbottled:Show the unbottled dependents of formulae'
     'uninstall:Uninstall a formula or cask'
-    'unlink:Remove symlinks for formula from Homebrew'\''s prefix'
+    'unlink:Remove symlinks for formula or cask from Homebrew'\''s prefix'
     'unpack:Unpack the files for the formula or cask into subdirectories of the current working directory'
     'unpin:Unpin the specified package, allowing it to be upgraded by `brew upgrade` formula or cask'
     'untap:Remove a tapped formula repository'
@@ -275,11 +277,15 @@ __brew_internal_commands() {
   if [[ -n ${HOMEBREW_DEVELOPER:-} ]]; then
     commands+=(
       'advisory-match:Match formula against OSV.dev (GIT, language-registry and distro ecosystems) and CPANSA to produce candidate `BREW-*` advisory records for https://github.com/Homebrew/advisory-database'
+      'bump-python-resources-pr:Update vulnerable PyPI resources in formula, bump its revision, and create a pull request'
+      'cask-ci:Run Homebrew Cask'\''s internal CI helpers'
       'determine-test-runners:Determines the runners used to test formulae or their dependents'
       'dispatch-build-bottle:Build bottles for these formulae with GitHub Actions'
       'formula-analytics:Query Homebrew'\''s analytics'
+      'formula-python-resources:Print JSON describing the PyPI resources used by formula'
       'generate-advisories-api:Generate advisory API data for https://formulae.brew.sh from a checkout of https://github.com/Homebrew/advisory-database'
       'generate-analytics-api:Generates analytics API data files for https://formulae.brew.sh'
+      'generate-bottle-ci-matrix:Generate a GitHub Actions runner matrix for a dispatched bottle build'
       'generate-cask-api:Generate `homebrew/cask` API data files for https://formulae.brew.sh'
       'generate-cask-ci-matrix:Generate a GitHub Actions matrix for a given pull request URL or list of cask names'
       'generate-formula-api:Generate `homebrew/core` API data files for https://formulae.brew.sh'
@@ -442,9 +448,10 @@ _brew_advisory_match() {
     '--help[Show this message]' \
     '(--all --json --output)--index[Emit the formula-identity index as JSON and exit]' \
     '(--all --index)--json[Output candidate records as a JSON array]' \
-    '(--no-history)--new-history[Walk `FormulaVersions` only for records whose reviewed ranges are not already in directory]' \
-    '(--new-history)--no-history[Skip the `FormulaVersions` walk for the `fixed` boundary; use the current `pkg_version` instead]' \
+    '(--no-history)--new-history[Skip `FormulaVersions` for existing terminal ranges unless their matching provenance changes]' \
+    '(--new-history)--no-history[Skip `FormulaVersions` walks for new ranges; use zero/current `pkg_version` as unverified boundaries]' \
     '(--index)--output[Write each record to directory as `BREW-formula-id.json`, preserving existing `published`/`ranges` fields]' \
+    '--overrides[Load reviewed formula and advisory matching overrides from file]' \
     '--quiet[Make some output more quiet]' \
     '--repology[Load the formula to distro-package index from file instead of the published `data/repology.json`]' \
     '--verbose[Make some output more verbose]' \
@@ -468,7 +475,6 @@ _brew_analytics() {
   local -a subcommands
   subcommands=(
     'state:Display the current state of Homebrew'\''s analytics'
-    'regenerate-uuid:Delete Homebrew'\''s legacy analytics UUID'
     'on:Turn Homebrew'\''s analytics on'
     'off:Turn Homebrew'\''s analytics off'
   )
@@ -488,13 +494,6 @@ _brew_analytics() {
     args)
       case "$words[1]" in
 state)
-        _arguments \
-          '--debug[Display any debugging information]' \
-          '--help[Show this message]' \
-          '--quiet[Make some output more quiet]' \
-          '--verbose[Make some output more verbose]'
-        ;;
-regenerate-uuid)
         _arguments \
           '--debug[Display any debugging information]' \
           '--help[Show this message]' \
@@ -641,7 +640,7 @@ _brew_bump_cask_pr() {
     '--commit[When passed with `--write-only`, generate a new commit after writing changes to the cask file]' \
     '--debug[Display any debugging information]' \
     '(--write)--dry-run[Print what would be done rather than doing it]' \
-    '--fork-org[Use the specified GitHub organization for forking]' \
+    '--fork-org[Use the specified GitHub organisation for forking]' \
     '--help[Show this message]' \
     '--message[Prepend message to the default pull request message]' \
     '--no-audit[Don'\''t run `brew audit` before opening the PR]' \
@@ -681,7 +680,7 @@ _brew_bump_formula_pr() {
     '--debug[Display any debugging information]' \
     '(--write-only)--dry-run[Print what would be done rather than doing it]' \
     '--force[Remove all mirrors if `--mirror` was not specified]' \
-    '--fork-org[Use the specified GitHub organization for forking]' \
+    '--fork-org[Use the specified GitHub organisation for forking]' \
     '--help[Show this message]' \
     '--install-dependencies[Install missing dependencies required to update resources]' \
     '--message[Prepend message to the default pull request message]' \
@@ -702,6 +701,24 @@ _brew_bump_formula_pr() {
     '--verbose[Make some output more verbose]' \
     '--version[Use the specified version to override the value parsed from the URL or tag. Note that `--version=0` can be used to delete an existing version override from a formula if it has become redundant]' \
     '(--dry-run)--write-only[Make the expected file modifications without taking any Git actions]' \
+    - formula \
+    '*:formula:__brew_formulae'
+}
+
+# brew bump-python-resources-pr
+_brew_bump_python_resources_pr() {
+  _arguments \
+    '--branch[Branch name to use for the pull request]' \
+    '--debug[Display any debugging information]' \
+    '--dry-run[Print what would be done rather than creating a pull request]' \
+    '--help[Show this message]' \
+    '--install-dependencies[Install missing dependencies required to update resources]' \
+    '--message[Message to prepend to the pull request body]' \
+    '--no-fork[Don'\''t try to fork the repository]' \
+    '--output[Write the JSON result to this file instead of standard output. Use this when parsing the result, as progress is also printed to standard output]' \
+    '--packages[Names of vulnerable Python packages that must be updated]' \
+    '--quiet[Make some output more quiet]' \
+    '--verbose[Make some output more verbose]' \
     - formula \
     '*:formula:__brew_formulae'
 }
@@ -835,7 +852,7 @@ install|upgrade)
           '--debug[Display any debugging information]' \
           '(--global)--file[Read from or write to the `Brewfile` from this location. Use `--file=-` to pipe to stdin/stdout]' \
           '--force[Run with `--force`/`--overwrite`]' \
-          '--force-cleanup[Perform cleanup after installing dependencies without asking. Enabled by default if `$HOMEBREW_BUNDLE_FORCE_INSTALL_CLEANUP` is set and `--global` is passed]' \
+          '--force-cleanup[Perform cleanup after installing dependencies without asking]' \
           '(--file)--global[Read from or write to the `Brewfile` from `$HOMEBREW_BUNDLE_FILE_GLOBAL` (if set), `${XDG_CONFIG_HOME}/homebrew/Brewfile` (if `$XDG_CONFIG_HOME` is set), `~/.homebrew/Brewfile` or `~/.Brewfile` otherwise]' \
           '--help[Show this message]' \
           '--no-upgrade[Do not run `brew upgrade` on outdated dependencies. Note they may still be upgraded by `brew install` if needed. Enabled by default if `$HOMEBREW_BUNDLE_NO_UPGRADE` is set]' \
@@ -1020,6 +1037,15 @@ add)
   esac
 }
 
+# brew cask-ci
+_brew_cask_ci() {
+  _arguments \
+    '--debug[Display any debugging information]' \
+    '--help[Show this message]' \
+    '--quiet[Make some output more quiet]' \
+    '--verbose[Make some output more verbose]'
+}
+
 # brew casks
 _brew_casks() {
   _arguments \
@@ -1158,7 +1184,7 @@ _brew_contributions() {
     '--debug[Display any debugging information]' \
     '(--maintainer-report-csv)--from[Date (ISO 8601 format) to start searching contributions. Omitting this flag searches the past year]' \
     '--help[Show this message]' \
-    '(--repositories --organisation --team --quarter --from --to)--maintainer-report-csv[Print a CSV of Maintainer and Lead Maintainer activity criteria using fetched Git histories and GitHub'\''s existing approved-review search for the Homebrew governance quarter, for example `--maintainer-report-csv=2026-2`. Also write it in the current directory as `brew-contributions-FROM-to-TO.csv`, or `brew-contributions-FROM-to-TO-USER.csv` when filtered with `--user`. Only Maintainers listed at the end of that quarter are included. The `new role` value must show a downgrade for two consecutive quarters before a downgrade is applied. Review searches return at most 100 results and other counts are capped at 500 per repository and contribution type. Repository-scoped follow-up searches ensure role activity checks remain accurate when a count is capped. Completed-period GitHub searches are cached in Homebrew'\''s cache and removed by normal cache pruning. `YEAR-1` is December of the previous year through February, `YEAR-2` is March through May, `YEAR-3` is June through August and `YEAR-4` is September through November]' \
+    '(--repositories --organisation --team --quarter --from --to)--maintainer-report-csv[Print a CSV of Maintainer and Lead Maintainer activity criteria using fetched Git histories and GitHub'\''s existing approved-review search for the Homebrew governance quarter, for example `--maintainer-report-csv=2026-2`. Also write it in the current directory as `brew-contributions-FROM-to-TO.csv`, or `brew-contributions-FROM-to-TO-USER.csv` when filtered with `--user`. Only Maintainers listed at the end of that quarter are included. Review searches return at most 100 results and other counts are capped at 500 per repository and contribution type. Repository-scoped follow-up searches ensure role activity checks remain accurate when a count is capped. Completed-period GitHub searches are cached in Homebrew'\''s cache and removed by normal cache pruning. `YEAR-1` is December of the previous year through February, `YEAR-2` is March through May, `YEAR-3` is June through August and `YEAR-4` is September through November]' \
     '(--repositories --team --maintainer-report-csv)--organisation[Specify the organisation to populate sources repositories from. Omitting this flag searches the Homebrew primary repositories]' \
     '(--maintainer-report-csv)--quarter[Homebrew contributions quarter to search (1-4). Omitting this flag searches the past year. If `--from` or `--to` are set, they take precedence]' \
     '--quiet[Make some output more quiet]' \
@@ -1441,6 +1467,15 @@ _brew_fetch() {
     '*:cask:__brew_casks'
 }
 
+# brew find-appcast
+_brew_find_appcast() {
+  _arguments \
+    '--debug[Display any debugging information]' \
+    '--help[Show this message]' \
+    '--quiet[Make some output more quiet]' \
+    '--verbose[Make some output more verbose]'
+}
+
 # brew formula
 _brew_formula() {
   _arguments \
@@ -1478,6 +1513,19 @@ _brew_formula_analytics() {
     '--verbose[Make some output more verbose]'
 }
 
+# brew formula-python-resources
+_brew_formula_python_resources() {
+  _arguments \
+    '--all[Include all available formulae]' \
+    '--debug[Display any debugging information]' \
+    '--help[Show this message]' \
+    '--quiet[Make some output more quiet]' \
+    '--tap[Only include formulae from the named tap. Requires `--all`]' \
+    '--verbose[Make some output more verbose]' \
+    - formula \
+    '*:formula:__brew_formulae'
+}
+
 # brew formulae
 _brew_formulae() {
   _arguments \
@@ -1505,6 +1553,18 @@ _brew_generate_analytics_api() {
     '--verbose[Make some output more verbose]'
 }
 
+# brew generate-bottle-ci-matrix
+_brew_generate_bottle_ci_matrix() {
+  _arguments \
+    '--debug[Display any debugging information]' \
+    '--help[Show this message]' \
+    '--quiet[Make some output more quiet]' \
+    '--runners[Build runner names as a comma-separated list]' \
+    '--verbose[Make some output more verbose]' \
+    - formula \
+    '*:formula:__brew_formulae'
+}
+
 # brew generate-cask-api
 _brew_generate_cask_api() {
   _arguments \
@@ -1529,6 +1589,15 @@ _brew_generate_cask_ci_matrix() {
     - cask \
     '(--url)--cask[Treat all named arguments as cask tokens]' \
     '*:cask:__brew_casks'
+}
+
+# brew generate-cask-token
+_brew_generate_cask_token() {
+  _arguments \
+    '--debug[Display any debugging information]' \
+    '--help[Show this message]' \
+    '--quiet[Make some output more quiet]' \
+    '--verbose[Make some output more verbose]'
 }
 
 # brew generate-formula-api
@@ -1737,16 +1806,20 @@ _brew_lgtm() {
 # brew link
 _brew_link() {
   _arguments \
-    '--HEAD[Link the HEAD version of the formula if it is installed]' \
+    '(--cask)--HEAD[Link the HEAD version of the formula if it is installed]' \
     '--debug[Display any debugging information]' \
     '--dry-run[List files which would be linked or deleted by `brew link --overwrite` without actually linking or deleting any files]' \
-    '--force[Allow keg-only formulae to be linked]' \
+    '--force[Allow keg-only formulae to be linked. When linking casks, overwrite existing symlinks originally from the same cask]' \
     '--help[Show this message]' \
     '--overwrite[Delete files that already exist in the prefix while linking]' \
     '--quiet[Make some output more quiet]' \
     '--verbose[Make some output more verbose]' \
     - installed_formula \
-    '*:installed_formula:__brew_installed_formulae'
+    '(--cask)--formula[Treat all named arguments as formulae]' \
+    '*:installed_formula:__brew_installed_formulae' \
+    - installed_cask \
+    '(--formula --HEAD)--cask[Treat all named arguments as casks]' \
+    '*:installed_cask:__brew_installed_casks'
 }
 
 # brew linkage
@@ -1890,7 +1963,7 @@ _brew_options() {
     '--compact[Show all options on a single line separated by spaces]' \
     '--debug[Display any debugging information]' \
     '--help[Show this message]' \
-    '--installed[Show options for formulae that are currently installed]' \
+    '(--command)--installed[Show options for formulae that are currently installed]' \
     '--quiet[Make some output more quiet]' \
     '--verbose[Make some output more verbose]' \
     - formula \
@@ -2485,7 +2558,7 @@ _brew_test() {
 _brew_test_bot() {
   _arguments \
     '(--only-formulae-detect)--added-formulae[Use these added formulae rather than running the formulae detection steps]' \
-    '--build-dependents-from-source[Build dependents from source rather than testing bottles]' \
+    '--build-dependents-from-source[Build a limited set of dependents from source in addition to testing bottles. Up to 10 per formula per shard, prioritising popular dependents in a sharded group]' \
     '--build-from-source[Build from source rather than building bottles]' \
     '--cleanup[Clean all state from the Homebrew directory. Use with care!]' \
     '--debug[Display any debugging information]' \
@@ -2636,7 +2709,11 @@ _brew_unlink() {
     '--quiet[Make some output more quiet]' \
     '--verbose[Make some output more verbose]' \
     - installed_formula \
-    '*:installed_formula:__brew_installed_formulae'
+    '(--cask)--formula[Treat all named arguments as formulae]' \
+    '*:installed_formula:__brew_installed_formulae' \
+    - installed_cask \
+    '(--formula)--cask[Treat all named arguments as casks]' \
+    '*:installed_cask:__brew_installed_casks'
 }
 
 # brew unpack
@@ -2754,6 +2831,7 @@ _brew_update_portable_ruby() {
   _arguments \
     '--debug[Display any debugging information]' \
     '--help[Show this message]' \
+    '--print-target-version[Print the target portable Ruby package version without updating it]' \
     '--quiet[Make some output more quiet]' \
     '--verbose[Make some output more verbose]'
 }

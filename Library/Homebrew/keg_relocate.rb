@@ -101,7 +101,7 @@ class Keg
   }
   def relocate_dynamic_linkage(_relocation, with_placeholders: false, files: nil) = []
 
-  JAVA_REGEX = %r{#{HOMEBREW_PREFIX}/opt/openjdk(@\d+(\.\d+)*)?/libexec(/openjdk\.jdk/Contents/Home)?}
+  JAVA_REGEX = %r{#{HOMEBREW_PREFIX}/opt/openjdk(?:@\d+(?:\.\d+)*)?/libexec(?:/openjdk\.jdk/Contents/Home)?}
 
   sig { returns(T::Hash[Symbol, T::Hash[Symbol, String]]) }
   def new_usr_local_replacement_pairs
@@ -227,7 +227,7 @@ class Keg
 
   sig { params(file: Pathname).returns(T::Boolean) }
   def homebrew_created_file?(file)
-    return false unless file.basename.to_s.start_with?("homebrew.")
+    return false unless file.basename.to_s.start_with?("homebrew.", "sh.brew.")
 
     %w[.plist .service .timer].include?(file.extname)
   end
@@ -237,8 +237,9 @@ class Keg
     files ||= text_files | libtool_files
 
     changed_files = T.let([], T::Array[Pathname])
-    files.map { path.join(it) }.group_by { |f| f.stat.ino }.each_value do |first, *rest|
-      first = T.must(first)
+    keg_files(files).group_by { |f| f.stat.ino }.each_value do |hardlinks|
+      first = hardlinks.fetch(0)
+      rest = hardlinks.drop(1)
       s = first.open("rb", &:read)
 
       # Use full prefix replacement for Homebrew-created files when using selective relocation
@@ -249,12 +250,12 @@ class Keg
       end
       next unless file_relocation.replace_text!(s)
 
-      changed_files += [first, *rest].map { |file| file.relative_path_from(path) }
+      changed_files += hardlinks.map { |file| file.relative_path_from(path) }
 
       begin
         first.atomic_write(s)
       rescue SystemCallError
-        first.ensure_writable do
+        Utils::Path.ensure_writable(first) do
           first.open("wb") { |f| f.write(s) }
         end
       else
@@ -263,6 +264,20 @@ class Keg
     end
     changed_files
   end
+
+  # Serialised data such as the V8 startup snapshot in `node`'s library
+  # stores strings with a length, so the bytes after a prefix there belong
+  # to the next field and shifting them or NUL padding the tail corrupts
+  # it. Only a chunk that could be a NUL-terminated text string is patched:
+  # valid UTF-8 with no control characters other than whitespace and no
+  # longer than this bound. The bound is empirical, not a language limit:
+  # the longest C string found carrying a prefix, php's configure line, is
+  # 3740 bytes at a 13-byte prefix and would be 6.7 KiB at a 64-byte padded
+  # one, whereas `node`'s embedded `config.gypi` JSON, which is read by
+  # length, exceeds 21 KiB.
+  MAX_C_STRING_BYTESIZE = 16_384
+  C_STRING_REGEX = /\A[\t\n\r\P{Cc}]*\z/
+  private_constant :MAX_C_STRING_BYTESIZE, :C_STRING_REGEX
 
   # Returns the patched files relative to the keg.
   sig {
@@ -302,18 +317,24 @@ class Keg
     patched_groups = T.let([], T::Array[T::Array[Pathname]])
     inode_groups.each do |group|
       file = group.fetch(0)
-      # Skip files which are not binary, as they do not need null padding.
+      # Skip text files, which do not need length-preserving replacement.
       next unless keg.binary_file?(file)
 
       # Skip sharballs, which appear to break if patched.
-      next if file.text_executable?
+      next if Utils::Path.text_executable?(file)
 
       # Split binary by null characters into array and substitute new prefix for old prefix.
-      # Null padding is added if the new string is too short.
-      file.ensure_writable do
+      Utils::Path.ensure_writable(file) do
         binary = File.binread file
         binary_strings = binary.split(/#{NULL_BYTE}/o, -1)
-        match_indices = binary_strings.each_index.select { |i| binary_strings.fetch(i).include?(old_prefix) }
+        match_indices = binary_strings.each_index.select do |i|
+          binary_string = binary_strings.fetch(i)
+          next false unless binary_string.include?(old_prefix)
+          next false if binary_string.bytesize > MAX_C_STRING_BYTESIZE
+
+          text = String.new(binary_string, encoding: Encoding::UTF_8)
+          text.valid_encoding? && text.match?(C_STRING_REGEX)
+        end
 
         # Bottle metadata records files pinned by any prefix, cellar or
         # repository reference, so a recorded file may not contain this
@@ -322,23 +343,8 @@ class Keg
 
         odebug "Replacing build prefix in: #{file}"
 
-        # Linkers merge a string with the suffix of another, so a string in
-        # the dynamic string table can be referenced from its interior.
-        interior_references = Keg.elf_dynamic_string_references_in(file)
-        string_starts = T.let([], T::Array[Integer])
-        binary_strings.reduce(0) do |start, binary_string|
-          string_starts << start
-          start + binary_string.bytesize + 1
-        end
-
         match_indices.each do |i|
-          binary_string = binary_strings.fetch(i)
-          start = string_starts.fetch(i)
-          preserve_suffix_offsets = interior_references.any? do |reference|
-            reference > start && reference < start + binary_string.bytesize
-          end
-          binary_strings[i] = Keg.replace_prefix_preserving_length(binary_string, old_prefix, new_prefix,
-                                                                   preserve_suffix_offsets:)
+          binary_strings[i] = Keg.replace_prefix_preserving_length(binary_strings.fetch(i), old_prefix, new_prefix)
         end
 
         # Rejoin strings by null bytes.
@@ -368,41 +374,18 @@ class Keg
     patched_groups.flatten.map { |file| file.relative_path_from(path) }
   end
 
-  # Replaces the prefix in a NUL-terminated string without changing its
-  # length. Trailing NUL padding is invisible to C string readers but shifts
-  # any suffix-merged reference into the string, so when the string has such
-  # references pad each occurrence with extra path separators instead, which
-  # path resolution ignores (`//` is `/`, as is a trailing `/`). An
-  # occurrence followed by anything else is not a path under the prefix and
-  # cannot be padded that way, so such strings fall back to NUL padding with
-  # every occurrence replaced rather than being left partly relocated.
-  sig {
-    params(string: String, old_prefix: String, new_prefix: String, preserve_suffix_offsets: T::Boolean).returns(String)
-  }
-  def self.replace_prefix_preserving_length(string, old_prefix, new_prefix, preserve_suffix_offsets:)
-    if preserve_suffix_offsets
-      separators = "/" * (old_prefix.bytesize - new_prefix.bytesize)
-      padded = string.gsub(%r{#{Regexp.escape(old_prefix)}(?=/|\z)}) { "#{new_prefix}#{separators}" }
-      return padded unless padded.include?(old_prefix)
+  # Pads path prefixes with separators to preserve string lengths and suffix
+  # offsets. Perl's module paths use compiled-in lengths, so trailing NULs
+  # become part of the path. Non-path occurrences cannot use separators:
+  # fall back to NUL padding with every occurrence replaced.
+  sig { params(string: String, old_prefix: String, new_prefix: String).returns(String) }
+  def self.replace_prefix_preserving_length(string, old_prefix, new_prefix)
+    padded = string.gsub(%r{#{Regexp.escape(old_prefix)}(?=[:/]|\z)}) do
+      "#{new_prefix}#{"/" * (old_prefix.bytesize - new_prefix.bytesize)}"
     end
+    return padded unless padded.include?(old_prefix)
 
     string.gsub(old_prefix) { new_prefix }.ljust(string.bytesize, NULL_BYTE)
-  end
-
-  # Absolute file offsets of the strings the dynamic loader references in
-  # the file's dynamic string table, or none for files that are not ELF or
-  # cannot be parsed.
-  sig { params(file: Pathname).returns(T::Array[Integer]) }
-  def self.elf_dynamic_string_references_in(file)
-    require "os/linux/elf"
-    return [] unless T.cast(Pathname.new(file.to_s).extend(ELFShim), ELFShim).elf?
-
-    require "elftools"
-    file.open("rb") do |stream|
-      elf_dynamic_string_references(ELFTools::ELFFile.new(stream))&.offsets || []
-    end
-  rescue ELFTools::ELFError, IOError, SystemCallError
-    []
   end
 
   sig { params(_options: T::Hash[Symbol, T::Boolean]).returns(T::Array[Symbol]) }
@@ -430,13 +413,16 @@ class Keg
 
   # The regular files the keg-relative paths recorded in bottle metadata refer
   # to. Metadata may come from a mirror, so paths that would escape the keg
-  # (absolute or via `..`) are ignored rather than followed.
+  # (absolute, via `..` or through a symlinked parent) are ignored rather than
+  # followed.
   sig { params(relative_paths: T::Array[Pathname]).returns(T::Array[Pathname]) }
   def keg_files(relative_paths)
+    keg_realpath = path.realpath
     relative_paths.filter_map do |relative_path|
       file = (path/relative_path).cleanpath
       next unless file.to_s.start_with?("#{path}/")
       next if file.symlink? || !file.file?
+      next unless file.realpath.to_s.start_with?("#{keg_realpath}/")
 
       file
     end
@@ -498,7 +484,7 @@ class Keg
       require "metafiles"
       next true if Metafiles::EXTENSIONS.include?(pn.extname)
 
-      if pn.text_executable?
+      if Utils::Path.text_executable?(pn)
         text_files << pn
         next true
       end

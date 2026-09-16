@@ -85,6 +85,11 @@ Homebrew/NoBase64:
   Exclude:
     - "Homebrew/test/**/*.rb"
 
+Homebrew/NoCommandLiteral:
+  Description: "Use explicit process APIs instead of backticks or `%x`."
+  Include:
+    - "Homebrew/**/*.rb"
+
 Homebrew/NoFileutilsRmrf:
   Include:
     - "/**/{Formula,Casks}/**/*.rb"
@@ -202,8 +207,19 @@ Layout/SpaceBeforeBrackets:
     - "/**/{Formula,Casks}/**/*.rb"
     - "**/{Formula,Casks}/**/*.rb"
 
+# Homebrew/NoCommandLiteral prohibits both command-literal styles in brew's own source.
+Style/CommandLiteral:
+  Exclude:
+    - "Homebrew/**/*.rb"
+
 # favour parens-less DSL-style arguments
 Lint/AmbiguousBlockAssociation:
+  Enabled: false
+
+# The project index models a `Hash` or `Array` constant as a `Rubydex::Todo`
+# placeholder rather than a namespace, so every `CONSTANT.fetch(key)` call
+# matches an unrelated zero-argument `fetch` defined elsewhere in the project.
+Lint/ArgumentMismatch:
   Enabled: false
 
 Lint/DuplicateBranch:
@@ -356,6 +372,22 @@ Sorbet/FalseSigil:
 Sorbet/ForbidRBIOutsideOfAllowedPaths:
   Enabled: false
 
+Sorbet/ForbidTMust:
+  Enabled: true
+  Exclude:
+    - "Taps/**/*"
+    - "/**/{Formula,Casks}/**/*.rb"
+    - "**/{Formula,Casks}/**/*.rb"
+    - "Homebrew/test/support/fixtures/**/*"
+
+Sorbet/ForbidTUnsafe:
+  Enabled: true
+  Exclude:
+    - "Taps/**/*"
+    - "/**/{Formula,Casks}/**/*.rb"
+    - "**/{Formula,Casks}/**/*.rb"
+    - "Homebrew/test/support/fixtures/**/*"
+
 # T::Sig is monkey-patched into Module
 Sorbet/RedundantExtendTSig:
   Enabled: true
@@ -408,6 +440,11 @@ Style/ClassAndModuleChildren:
 # Use consistent style for better readability.
 Style/CollectionMethods:
   Enabled: true
+
+# `disable-next` is only understood by RuboCop 1.90 and newer, so keep the
+# `disable`/`enable` pairs that every version reads.
+Style/DirectiveScope:
+  Enabled: false
 
 # Don't allow cops to be disabled in casks and formulae.
 Style/DisableCopsWithinSourceCodeDirective:

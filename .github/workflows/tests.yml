@@ -34,7 +34,7 @@ jobs:
     steps:
       - name: Set up Homebrew
         id: set-up-homebrew
-        uses: Homebrew/actions/setup-homebrew@a657b8b0cd35d0f65cce41fce9b24cf054b49869 # 2026.08.24.1
+        uses: Homebrew/actions/setup-homebrew@f8d4222eb633e65c2a0157383cf80861fc7fae7f # 2026.09.07.1
         with:
           core: false
           cask: false
@@ -71,7 +71,7 @@ jobs:
     steps:
       - name: Set up Homebrew
         id: set-up-homebrew
-        uses: Homebrew/actions/setup-homebrew@a657b8b0cd35d0f65cce41fce9b24cf054b49869 # 2026.08.24.1
+        uses: Homebrew/actions/setup-homebrew@f8d4222eb633e65c2a0157383cf80861fc7fae7f # 2026.09.07.1
         with:
           core: true
           cask: true
@@ -109,7 +109,7 @@ jobs:
     steps:
       - name: Set up Homebrew
         id: set-up-homebrew
-        uses: Homebrew/actions/setup-homebrew@a657b8b0cd35d0f65cce41fce9b24cf054b49869 # 2026.08.24.1
+        uses: Homebrew/actions/setup-homebrew@f8d4222eb633e65c2a0157383cf80861fc7fae7f # 2026.09.07.1
         with:
           core: true
           cask: false
@@ -131,7 +131,7 @@ jobs:
     steps:
       - name: Set up Homebrew
         id: set-up-homebrew
-        uses: Homebrew/actions/setup-homebrew@a657b8b0cd35d0f65cce41fce9b24cf054b49869 # 2026.08.24.1
+        uses: Homebrew/actions/setup-homebrew@f8d4222eb633e65c2a0157383cf80861fc7fae7f # 2026.09.07.1
         with:
           core: true
           cask: true
@@ -153,13 +153,13 @@ jobs:
     steps:
       - name: Set up Homebrew
         id: set-up-homebrew
-        uses: Homebrew/actions/setup-homebrew@a657b8b0cd35d0f65cce41fce9b24cf054b49869 # 2026.08.24.1
+        uses: Homebrew/actions/setup-homebrew@f8d4222eb633e65c2a0157383cf80861fc7fae7f # 2026.09.07.1
         with:
           core: false
           cask: false
 
       - name: Configure Git user
-        uses: Homebrew/actions/git-user-config@a657b8b0cd35d0f65cce41fce9b24cf054b49869 # 2026.08.24.1
+        uses: Homebrew/actions/git-user-config@f8d4222eb633e65c2a0157383cf80861fc7fae7f # 2026.09.07.1
         with:
           username: BrewTestBot
 
@@ -194,7 +194,7 @@ jobs:
     steps:
       - name: Set up Homebrew
         id: set-up-homebrew
-        uses: Homebrew/actions/setup-homebrew@a657b8b0cd35d0f65cce41fce9b24cf054b49869 # 2026.08.24.1
+        uses: Homebrew/actions/setup-homebrew@f8d4222eb633e65c2a0157383cf80861fc7fae7f # 2026.09.07.1
         with:
           core: false
           cask: false
@@ -225,8 +225,6 @@ jobs:
             load-only: false
             shard: 1
             shard-count: 2
-            runtime-cache: tests-online-linux
-            runtime-log: parallel_runtime_rspec.online.log
           - name: tests (online, 2/2)
             test-flags: --online --coverage --profile 3
             runs-on: ubuntu-latest
@@ -234,8 +232,6 @@ jobs:
             load-only: false
             shard: 2
             shard-count: 2
-            runtime-cache: tests-online-linux
-            runtime-log: parallel_runtime_rspec.online.log
           - name: tests (generic OS, 1/2)
             test-flags: --generic --coverage --profile 3
             runs-on: ubuntu-latest
@@ -243,8 +239,6 @@ jobs:
             load-only: false
             shard: 1
             shard-count: 2
-            runtime-cache: tests-generic-linux
-            runtime-log: parallel_runtime_rspec.generic.log
           - name: tests (generic OS, 2/2)
             test-flags: --generic --coverage --profile 3
             runs-on: ubuntu-latest
@@ -252,8 +246,6 @@ jobs:
             load-only: false
             shard: 2
             shard-count: 2
-            runtime-cache: tests-generic-linux
-            runtime-log: parallel_runtime_rspec.generic.log
           - name: tests (Linux, 1/2)
             test-flags: --coverage --profile 3
             runs-on: ubuntu-24.04
@@ -261,8 +253,6 @@ jobs:
             load-only: false
             shard: 1
             shard-count: 2
-            runtime-cache: tests-linux
-            runtime-log: parallel_runtime_rspec.log
           - name: tests (Linux, 2/2)
             test-flags: --coverage --profile 3
             runs-on: ubuntu-24.04
@@ -270,8 +260,6 @@ jobs:
             load-only: false
             shard: 2
             shard-count: 2
-            runtime-cache: tests-linux
-            runtime-log: parallel_runtime_rspec.log
           - name: tests (macOS, 1/2)
             test-flags: --coverage --profile 3
             runs-on: macos-26
@@ -279,8 +267,6 @@ jobs:
             load-only: false
             shard: 1
             shard-count: 2
-            runtime-cache: tests-macos
-            runtime-log: parallel_runtime_rspec.log
           - name: tests (macOS, 2/2)
             test-flags: --coverage --profile 3
             runs-on: macos-26
@@ -288,8 +274,6 @@ jobs:
             load-only: false
             shard: 2
             shard-count: 2
-            runtime-cache: tests-macos
-            runtime-log: parallel_runtime_rspec.log
           - name: tests (no Sorbet)
             test-flags: --coverage --profile 3
             runs-on: ubuntu-24.04
@@ -320,7 +304,7 @@ jobs:
     steps:
       - name: Set up Homebrew
         id: set-up-homebrew
-        uses: Homebrew/actions/setup-homebrew@a657b8b0cd35d0f65cce41fce9b24cf054b49869 # 2026.08.24.1
+        uses: Homebrew/actions/setup-homebrew@f8d4222eb633e65c2a0157383cf80861fc7fae7f # 2026.09.07.1
         with:
           # We only test needs_homebrew_core tests on macOS because
           # homebrew/core is not available by default on GitHub-hosted Ubuntu
@@ -328,6 +312,15 @@ jobs:
           # Load-only jobs never run examples, so they don't need it either.
           core: ${{ runner.os == 'macOS' && matrix.load-only != true }}
           cask: false
+
+      - name: Untap untrusted preinstalled taps
+        if: runner.os == 'macOS' && matrix.load-only != true
+        run: |
+          while IFS= read -r tap; do
+            if [[ "$tap" != homebrew/* ]]; then
+              brew untap --force "$tap"
+            fi
+          done < <(brew tap)
 
       - name: Cache Bundler RubyGems
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -341,13 +334,6 @@ jobs:
       - name: Install Bundler RubyGems
         run: brew install-bundler-gems --groups=all
 
-      - name: Untap untrusted preinstalled tap
-        if: runner.os == 'macOS' && matrix.load-only != true
-        run: |
-          if brew tap | grep -qx aws/tap; then
-            brew untap --force aws/tap
-          fi
-
       - name: Install Subversion
         if: matrix.online || (runner.os == 'macOS' && matrix.load-only != true)
         run: brew install subversion
@@ -356,7 +342,7 @@ jobs:
         run: mkdir tests
 
       - name: Restore parallel tests log
-        if: matrix.load-only != true && (github.event_name == 'pull_request' || matrix.online != true)
+        if: matrix.shard-count == 0 && matrix.load-only != true
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: tests/${{ matrix.runtime-log }}
@@ -366,7 +352,7 @@ jobs:
             ${{ runner.os }}-${{ matrix.test-flags }}-parallel_runtime_rspec-
 
       - name: Stage parallel tests log
-        if: matrix.load-only != true && (github.event_name == 'pull_request' || matrix.online != true)
+        if: matrix.shard-count == 0 && matrix.load-only != true
         run: |
           mkdir -p "$TEST_RUNTIME_PATH"
           if [[ -f "tests/$RUNTIME_LOG" ]]; then
@@ -403,27 +389,11 @@ jobs:
           SHARD_COUNT: ${{ matrix.shard-count }}
 
       - name: Collect parallel tests log
-        if: matrix.load-only != true && (github.event_name == 'pull_request' || matrix.online != true) && success()
-        run: |
-          cache_path="tests/$RUNTIME_LOG"
-          if (( SHARD_COUNT > 0 )); then
-            cache_path+=".$SHARD_INDEX"
-          fi
-          cp "$TEST_RUNTIME_PATH/$RUNTIME_LOG" "$cache_path"
+        if: matrix.shard-count == 0 && matrix.load-only != true && success()
+        run: cp "$TEST_RUNTIME_PATH/$RUNTIME_LOG" "tests/$RUNTIME_LOG"
         env:
           RUNTIME_LOG: ${{ matrix.runtime-log }}
-          SHARD_INDEX: ${{ matrix.shard }}
-          SHARD_COUNT: ${{ matrix.shard-count }}
           TEST_RUNTIME_PATH: ${{ steps.set-up-homebrew.outputs.repository-path }}/Library/Homebrew/tests
-
-      - name: Upload parallel tests log
-        if: matrix.shard-count > 0 && (github.event_name == 'pull_request' || matrix.online != true) && success()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: ${{ matrix.runtime-cache }}-parallel-runtime-${{ matrix.shard }}
-          path: tests/${{ matrix.runtime-log }}.${{ matrix.shard }}
-          retention-days: 1
-          overwrite: true
 
       - name: Save parallel tests log
         if: matrix.shard-count == 0 && matrix.load-only != true && success()
@@ -458,84 +428,6 @@ jobs:
           disable_search: true
           token: ${{ secrets.CODECOV_TOKEN }}
 
-      - name: Store test result
-        if: always() && matrix.shard-count > 0
-        run: |
-          mkdir -p test-results
-          printf '%s\n' "$TEST_RESULT" > "test-results/$SHARD_INDEX"
-        env:
-          TEST_RESULT: ${{ job.status }}
-          SHARD_INDEX: ${{ matrix.shard }}
-
-      - name: Upload test result
-        if: always() && matrix.shard-count > 0
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: ${{ matrix.runtime-cache }}-test-result-${{ matrix.shard }}
-          path: test-results/${{ matrix.shard }}
-          retention-days: 1
-          overwrite: true
-
-  tests_result:
-    name: ${{ matrix.name }}
-    needs: tests
-    if: always()
-    runs-on: ubuntu-slim
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: tests (online)
-            online: true
-            runtime-cache: tests-online-linux
-            runtime-log: parallel_runtime_rspec.online.log
-          - name: tests (generic OS)
-            online: false
-            runtime-cache: tests-generic-linux
-            runtime-log: parallel_runtime_rspec.generic.log
-          - name: tests (Linux)
-            online: false
-            runtime-cache: tests-linux
-            runtime-log: parallel_runtime_rspec.log
-          - name: tests (macOS)
-            online: false
-            runtime-cache: tests-macos
-            runtime-log: parallel_runtime_rspec.log
-    steps:
-      - name: Download test results
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          pattern: ${{ matrix.runtime-cache }}-test-result-*
-          path: test-results
-          merge-multiple: true
-
-      - name: Check test results
-        run: |
-          test "$(cat test-results/1)" = success
-          test "$(cat test-results/2)" = success
-
-      - name: Download parallel tests logs
-        if: success() && (github.event_name == 'pull_request' || matrix.online != true)
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          pattern: ${{ matrix.runtime-cache }}-parallel-runtime-*
-          path: tests
-          merge-multiple: true
-
-      - name: Combine parallel tests logs
-        if: success() && (github.event_name == 'pull_request' || matrix.online != true)
-        run: |
-          cat "tests/$RUNTIME_LOG.1" "tests/$RUNTIME_LOG.2" > "tests/$RUNTIME_LOG"
-        env:
-          RUNTIME_LOG: ${{ matrix.runtime-log }}
-
-      - name: Save parallel tests log
-        if: success() && (github.event_name == 'pull_request' || matrix.online != true)
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: tests/${{ matrix.runtime-log }}
-          key: ${{ matrix.runtime-cache }}-parallel-runtime-${{ github.run_id }}-${{ github.run_attempt }}
-
   test-bot:
     name: ${{ matrix.name }}
     needs: syntax
@@ -553,7 +445,7 @@ jobs:
           - name: test-bot (Linux arm64, padded prefix)
             runs-on: ubuntu-24.04-arm
             container: ghcr.io/homebrew/ubuntu24.04:latest
-            prefix-constant: LINUX_ARM64_BOTTLE_PREFIX
+            padded-prefix: true
             system-tar: true
           - name: test-bot (Linux x86_64)
             runs-on: ubuntu-latest
@@ -561,7 +453,7 @@ jobs:
           - name: test-bot (Linux x86_64, padded prefix)
             runs-on: ubuntu-latest
             container: ghcr.io/homebrew/ubuntu24.04:main
-            prefix-constant: LINUX_X86_64_BOTTLE_PREFIX
+            padded-prefix: true
             system-tar: true
           - name: test-bot (no Sorbet)
             runs-on: ubuntu-latest
@@ -576,7 +468,7 @@ jobs:
             runs-on: macos-26
           - name: test-bot (macOS arm64, padded prefix)
             runs-on: macos-26
-            prefix-constant: MACOS_ARM64_BOTTLE_PREFIX
+            padded-prefix: true
     env:
       HOMEBREW_TEST_BOT_ANALYTICS: 1
     steps:
@@ -617,22 +509,22 @@ jobs:
 
       - name: Set up Homebrew
         id: set-up-homebrew
-        uses: Homebrew/actions/setup-homebrew@a657b8b0cd35d0f65cce41fce9b24cf054b49869 # 2026.08.24.1
+        uses: Homebrew/actions/setup-homebrew@f8d4222eb633e65c2a0157383cf80861fc7fae7f # 2026.09.07.1
         with:
           core: true
           cask: false
 
       - name: Set up padded bottle prefix
-        if: matrix.prefix-constant
-        env:
-          PREFIX_CONSTANT: ${{ matrix.prefix-constant }}
+        if: matrix.padded-prefix
         run: |
-          padded_prefix="$(brew ruby -- -e 'puts Homebrew.const_get(ARGV.fetch(0))' "${PREFIX_CONSTANT}")"
+          padded_prefix="$(brew test-bot --print-padded-prefix)"
           test "${#padded_prefix}" -eq 64
           mkdir -p "${padded_prefix}/bin"
           ln -s "$(brew --repository)/bin/brew" "${padded_prefix}/bin/brew"
           test "$("${padded_prefix}/bin/brew" --prefix)" = "${padded_prefix}"
           echo "${padded_prefix}/bin" >> "${GITHUB_PATH}"
+
+      - run: brew test-bot --only-cleanup-before
 
       - run: brew install gnu-tar
         if: matrix.system-tar != true
@@ -649,11 +541,9 @@ jobs:
           echo "HOMEBREW_GLIBC_TESTING=1" >> "$GITHUB_ENV"
           echo "HOMEBREW_SORBET_RECURSIVE=0" >> "$GITHUB_ENV"
 
-      - run: brew test-bot --only-cleanup-before
-
       - run: brew test-bot --only-setup
         env:
-          HOMEBREW_TEST_BOT_IGNORE_DOCTOR_FAILURE: ${{ matrix.prefix-constant && '1' || null }}
+          HOMEBREW_TEST_BOT_IGNORE_DOCTOR_FAILURE: ${{ matrix.padded-prefix && '1' || null }}
 
       - name: Run brew test-bot formulae
         run: |
@@ -681,7 +571,7 @@ jobs:
     steps:
       - name: Set up Homebrew
         id: set-up-homebrew
-        uses: Homebrew/actions/setup-homebrew@a657b8b0cd35d0f65cce41fce9b24cf054b49869 # 2026.08.24.1
+        uses: Homebrew/actions/setup-homebrew@f8d4222eb633e65c2a0157383cf80861fc7fae7f # 2026.09.07.1
         with:
           core: false
           cask: false
@@ -733,7 +623,7 @@ jobs:
     steps:
       - name: Set up Homebrew
         id: set-up-homebrew
-        uses: Homebrew/actions/setup-homebrew@a657b8b0cd35d0f65cce41fce9b24cf054b49869 # 2026.08.24.1
+        uses: Homebrew/actions/setup-homebrew@f8d4222eb633e65c2a0157383cf80861fc7fae7f # 2026.09.07.1
 
       - name: Cache Homebrew Bundler RubyGems
         id: cache

@@ -6,9 +6,9 @@ require "diagnostic"
 RSpec.describe Homebrew::Diagnostic::Checks do
   subject(:checks) { described_class.new }
 
-  specify "#inject_file_list" do
-    expect(checks.inject_file_list([], "foo:\n")).to eq("foo:\n")
-    expect(checks.inject_file_list(%w[/a /b], "foo:\n")).to eq("foo:\n  /a\n  /b\n")
+  specify "#append_indented_list" do
+    expect(checks.append_indented_list([], "foo:\n")).to eq("foo:\n")
+    expect(checks.append_indented_list(%w[/a /b], "foo:\n")).to eq("foo:\n  /a\n  /b\n")
   end
 
   specify "#check_for_installed_developer_tools uses installation instructions" do
@@ -149,42 +149,37 @@ RSpec.describe Homebrew::Diagnostic::Checks do
     allow(Keg).to receive(:from_rack).with(bar_rack).and_return(bar_keg)
     allow(Cask::Caskroom).to receive(:casks).and_return([foo_cask, bar_cask])
 
-    with_env(HOMEBREW_REQUIRE_TAP_TRUST: "1") do
-      check_untrusted_taps = checks.check_untrusted_taps&.to_s
-      expect(check_untrusted_taps).to eq <<~EOS.rstrip
-        The following taps are not trusted:
-          thirdparty/foo
-          thirdparty/bar
+    check_untrusted_taps = checks.check_untrusted_taps&.to_s
+    expect(check_untrusted_taps).to eq <<~EOS.rstrip
+      The following taps are not trusted:
+        thirdparty/foo
+        thirdparty/bar
 
-        Homebrew is currently ignoring formulae, casks and commands from these taps because tap trust is required.
+      Homebrew is currently ignoring formulae, casks and commands
+      from these taps because tap trust is required.
+      Prefer trusting only the specific formulae, casks or commands you need.
+      Trust installed formulae from these taps with:
+        brew trust --formula thirdparty/bar/bar-formula
+        brew trust --formula thirdparty/foo/foo-formula
+      Trust installed casks from these taps with:
+        brew trust --cask thirdparty/bar/bar-cask
+        brew trust --cask thirdparty/foo/foo-cask
+      Trust other specific commands with:
+        brew trust --command <user>/<tap>/<command>
+      Whole-tap trust is broader and includes all current and future formulae,
+      casks and commands from the listed taps. Trust whole taps with:
+        brew trust thirdparty/foo thirdparty/bar
+      Untap them with:
+        brew untap thirdparty/foo thirdparty/bar
+      For more information, see:
+        #{Formatter.url("https://docs.brew.sh/Tap-Trust")}
+    EOS
 
-        Prefer trusting only the specific formulae, casks or commands you need.
-        Trust installed formulae from these taps with:
-          brew trust --formula thirdparty/bar/bar-formula
-          brew trust --formula thirdparty/foo/foo-formula
-        Trust installed casks from these taps with:
-          brew trust --cask thirdparty/bar/bar-cask
-          brew trust --cask thirdparty/foo/foo-cask
-        Trust other specific commands with:
-          brew trust --command <user>/<tap>/<command>
-        Whole-tap trust is broader and includes all current and future formulae,
-        casks and commands from the listed taps. Trust whole taps with:
-          brew trust thirdparty/foo thirdparty/bar
-        Untap them with:
-          brew untap thirdparty/foo thirdparty/bar
-        To disable trust checks:
-          export HOMEBREW_NO_REQUIRE_TAP_TRUST=1
-        This is not recommended and will be removed in a later release.
-        For more information, see:
-          #{Formatter.url("https://docs.brew.sh/Tap-Trust")}
-      EOS
-
-      expect(check_untrusted_taps)
-        .not_to include(
-          "brew trust --formula <user>/<tap>/<formula>",
-          "brew trust --cask <user>/<tap>/<cask>",
-        )
-    end
+    expect(check_untrusted_taps)
+      .not_to include(
+        "brew trust --formula <user>/<tap>/<formula>",
+        "brew trust --cask <user>/<tap>/<cask>",
+      )
   end
 
   specify "#check_untrusted_taps requires trust by default" do
@@ -199,8 +194,8 @@ RSpec.describe Homebrew::Diagnostic::Checks do
         The following taps are not trusted:
           thirdparty/foo
 
-        Homebrew is currently ignoring formulae, casks and commands from these taps because tap trust is required.
-
+        Homebrew is currently ignoring formulae, casks and commands
+        from these taps because tap trust is required.
         Untap them with:
           brew untap thirdparty/foo
         Trust specific formulae, casks and commands with:
@@ -210,34 +205,17 @@ RSpec.describe Homebrew::Diagnostic::Checks do
         Whole-tap trust is broader and includes all current and future formulae,
         casks and commands from the listed taps. Trust whole taps with:
           brew trust thirdparty/foo
-        To disable trust checks:
-          export HOMEBREW_NO_REQUIRE_TAP_TRUST=1
-        This is not recommended and will be removed in a later release.
         For more information, see:
           #{Formatter.url("https://docs.brew.sh/Tap-Trust")}
       EOS
     end
   end
 
-  specify "#check_untrusted_taps hides trust checks opt-out with HOMEBREW_NO_ENV_HINTS" do
-    tap = instance_double(Tap, name: "thirdparty/foo")
-    allow(Homebrew::Trust).to receive(:wholly_untrusted_taps).and_return([tap])
-    allow(Formula).to receive(:racks).and_return([])
-    allow(Cask::Caskroom).to receive(:casks).and_return([])
-
-    with_env(HOMEBREW_NO_ENV_HINTS: "1") do
-      check_untrusted_taps = checks.check_untrusted_taps&.to_s
-      expect(check_untrusted_taps).to include(Formatter.url("https://docs.brew.sh/Tap-Trust"))
-      expect(check_untrusted_taps).not_to include("export HOMEBREW_NO_REQUIRE_TAP_TRUST=1")
-    end
-  end
-
   specify "#check_untrusted_taps skips when tap trust is explicitly disabled" do
-    with_env(HOMEBREW_NO_REQUIRE_TAP_TRUST: "1") do
-      expect(Homebrew::Trust).not_to receive(:wholly_untrusted_taps)
+    allow(Homebrew::EnvConfig).to receive(:no_require_tap_trust?).and_return(true)
+    expect(Homebrew::Trust).not_to receive(:wholly_untrusted_taps)
 
-      expect(checks.check_untrusted_taps&.to_s).to be_nil
-    end
+    expect(checks.check_untrusted_taps&.to_s).to be_nil
   end
 
   specify "#check_tmpdir" do
@@ -276,6 +254,13 @@ RSpec.describe Homebrew::Diagnostic::Checks do
       .to match("Your Homebrew's prefix is not #{Homebrew::DEFAULT_PREFIX}")
   end
 
+  specify "#check_homebrew_prefix accepts relocatable prefixes without a finding" do
+    allow(Homebrew).to receive(:default_prefix?).and_return(false)
+    allow(BottleSpecification).to receive(:compatible_locations?).and_return(true)
+
+    expect(checks.check_homebrew_prefix).to be_nil
+  end
+
   specify "#check_for_unnecessary_core_tap" do
     ENV.delete("HOMEBREW_DEVELOPER")
 
@@ -297,9 +282,9 @@ RSpec.describe Homebrew::Diagnostic::Checks do
 
     expect(checks.check_cask_corrupt_dirs&.to_s).to eq <<~EOS.rstrip
       Some directories in the Caskroom do not have valid metadata.
+      The following casks cannot be upgraded as-is:
         #{Cask::Caskroom.path}/google-chrome
         #{Cask::Caskroom.path}/docker-desktop
-      The following casks cannot be upgraded as-is.
 
       To fix this, run:
         brew reinstall --cask --force google-chrome

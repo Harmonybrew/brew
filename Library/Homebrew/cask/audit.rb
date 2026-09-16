@@ -1,6 +1,9 @@
 # typed: strict
 # frozen_string_literal: true
 
+require "api/env"
+require "utils/text"
+
 require "cask/cask_loader"
 require "cask/denylist"
 require "cask/download"
@@ -12,9 +15,11 @@ require "source_location"
 require "system_command"
 require "utils/backtrace"
 require "formula_name_cask_token_auditor"
+require "install"
 require "utils/curl"
 require "utils/shared_audits"
 require "utils/output"
+require "utils/path"
 
 module Cask
   # Audit a cask for various problems.
@@ -243,9 +248,7 @@ module Cask
 
       # Propagate quarantine attributes from the downloaded file to extracted contents.
       # This is necessary because some extraction tools (like 7zr) don't preserve xattrs.
-      if Quarantine.available? && Quarantine.detect(downloaded_path)
-        Quarantine.propagate(from: downloaded_path, to: @tmpdir)
-      end
+      Quarantine.propagate(from: downloaded_path, to: @tmpdir)
 
       # Process rename operations after extraction
       # Create a temporary installer to process renames in the audit directory
@@ -264,34 +267,10 @@ module Cask
       return if min_os.nil?
       return if min_os.is_a?(String) && min_os.blank?
 
-      min_os = if min_os.is_a?(MacOSVersion)
-        min_os.strip_patch
-      else
-        MacOSVersion.new(min_os).strip_patch
-      end
-
-      # Big Sur is sometimes identified as 10.16, so we override it to the
-      # expected macOS version (11).
-      min_os = MacOSVersion.new("11") if min_os == "10.16"
-
-      min_os
+      min_os = MacOSVersion.new(min_os) unless min_os.is_a?(MacOSVersion)
+      MacOSVersion.new(min_os.release_version)
     rescue MacOSVersion::Error
       nil
-    end
-
-    sig { void }
-    def audit_untrusted_pkg
-      odebug "Auditing pkg stanza: allow_untrusted"
-
-      return if @cask.sourcefile_path.nil?
-
-      tap = @cask.tap
-      return if tap.nil?
-      return if tap.user != "Homebrew"
-
-      return if cask.artifacts.none? { |k| k.is_a?(Artifact::Pkg) && k.stanza_options.key?(:allow_untrusted) }
-
-      add_error "allow_untrusted is not permitted in the official homebrew/cask tap"
     end
 
     sig { void }
@@ -305,40 +284,8 @@ module Cask
     end
 
     sig { void }
-    def audit_single_pre_postflight
-      odebug "Auditing preflight and postflight stanzas"
-
-      if cask.artifacts.count { |k| k.is_a?(Artifact::PreflightBlock) && k.directives.key?(:preflight) } > 1
-        add_error "only a single preflight stanza is allowed"
-      end
-
-      count = cask.artifacts.count do |k|
-        k.is_a?(Artifact::PostflightBlock) &&
-          k.directives.key?(:postflight)
-      end
-      return if count <= 1
-
-      add_error "only a single postflight stanza is allowed"
-    end
-
-    sig { void }
-    def audit_single_uninstall_zap
-      odebug "Auditing single uninstall_* and zap stanzas"
-
-      count = cask.artifacts.count do |k|
-        k.is_a?(Artifact::PreflightBlock) &&
-          k.directives.key?(:uninstall_preflight)
-      end
-
-      add_error "only a single uninstall_preflight stanza is allowed" if count > 1
-
-      count = cask.artifacts.count do |k|
-        k.is_a?(Artifact::PostflightBlock) &&
-          k.directives.key?(:uninstall_postflight)
-      end
-
-      add_error "only a single uninstall_postflight stanza is allowed" if count > 1
-
+    def audit_single_zap
+      odebug "Auditing single zap stanzas"
       return if cask.artifacts.count { |k| k.is_a?(Artifact::Zap) } <= 1
 
       add_error "only a single zap stanza is allowed"
@@ -385,6 +332,36 @@ module Cask
       return if raw_version.exclude?(":") && raw_version.exclude?("/")
 
       add_error "version should not contain colons or slashes"
+    end
+
+    sig { void }
+    def audit_appimage_versioned_target
+      # `app_image` artifacts live inside `on_linux` blocks,
+      # so an audit running on another OS would not materialize them.
+      # Evaluate every tag (restoring the default afterwards)
+      # so the check runs regardless of the audit host.
+      basenames = if cask.on_system_blocks_exist?
+        begin
+          OnSystem::VALID_OS_ARCH_TAGS.flat_map do |tag|
+            cask.refresh_for_tag(tag) { appimage_target_basenames } || []
+          end
+        ensure
+          cask.refresh
+        end
+      else
+        appimage_target_basenames
+      end
+
+      basenames.uniq.each do |basename|
+        # electron-updater renames the AppImage on self-update
+        # if its basename contains an `X.Y.Z` version,
+        # which leaves the Caskroom back-symlink dangling.
+        # A version-less target is overwritten in place instead.
+        next unless basename.match?(/\d+\.\d+\.\d+/)
+
+        add_error "app_image target '#{basename}' should not embed a version; " \
+                  "use a version-less `target:` so self-updaters overwrite it in place"
+      end
     end
 
     sig { void }
@@ -471,20 +448,18 @@ module Cask
 
       add_livecheck = "please add a livecheck. See #{Formatter.url(LIVECHECK_REFERENCE_URL)}"
 
-      case url.to_s
-      when %r{sourceforge.net/(\S+)}
+      case url.uri.host
+      when /(?:\A|\.)sourceforge\.net\z/
         return unless online?
 
         add_error "Download is hosted on SourceForge, #{add_livecheck}", location: url.location
-      when %r{dl.devmate.com/(\S+)}
+      when "dl.devmate.com"
         add_error "Download is hosted on DevMate, #{add_livecheck}", location: url.location
-      when %r{rink.hockeyapp.net/(\S+)}
-        add_error "Download is hosted on HockeyApp, #{add_livecheck}", location: url.location
       end
     end
 
-    SOURCEFORGE_OSDN_REFERENCE_URL = "https://docs.brew.sh/Cask-Cookbook#sourceforgeosdn-urls"
-    private_constant :SOURCEFORGE_OSDN_REFERENCE_URL
+    SOURCEFORGE_REFERENCE_URL = "https://docs.brew.sh/Cask-Cookbook#sourceforge-urls"
+    private_constant :SOURCEFORGE_REFERENCE_URL
 
     sig { void }
     def audit_download_url_format
@@ -493,7 +468,7 @@ module Cask
       odebug "Auditing URL format"
       return unless bad_sourceforge_url?
 
-      add_error "SourceForge URL format incorrect. See #{Formatter.url(SOURCEFORGE_OSDN_REFERENCE_URL)}",
+      add_error "SourceForge URL format incorrect. See #{Formatter.url(SOURCEFORGE_REFERENCE_URL)}",
                 location: url.location
     end
 
@@ -503,15 +478,6 @@ module Cask
       return unless bad_osdn_url?
 
       add_error "OSDN download urls are disabled.", location: url.location, strict_only: true
-    end
-
-    sig { void }
-    def audit_unnecessary_verified
-      return unless new_cask?
-      return unless cask.url
-      return unless verified_present?
-
-      add_error "the `verified` parameter has been deprecated; use the `url` stanza without it"
     end
 
     sig { void }
@@ -537,13 +503,13 @@ module Cask
       token_auditor = Homebrew::FormulaNameCaskTokenAuditor.new(cask.token)
       return if (errors = token_auditor.errors).none?
 
-      add_error "Cask token '#{cask.token}' must not contain #{errors.to_sentence(two_words_connector: " or ",
-                                                                                  last_word_connector: " or ")}."
+      add_error "Cask token '#{cask.token}' must not contain " \
+                "#{::Utils::Text.to_sentence(errors, conjunction: "or")}."
     end
 
     sig { void }
     def audit_token_conflicts
-      Homebrew.with_no_api_env do
+      Homebrew::API.with_no_api_env do
         return unless core_formula_names.include?(cask.token)
 
         add_error("cask token conflicts with an existing homebrew/core formula: #{Formatter.url(core_formula_url)}")
@@ -610,7 +576,11 @@ module Cask
       return if url.nil?
 
       return if !cask.tap&.official? && !signing?
-      return if cask.deprecated? && cask.deprecation_reason != :fails_gatekeeper_check
+
+      deprecated_or_disabled = cask.deprecated? || cask.disabled?
+      deprecate_disable_reason = cask.disabled? ? cask.disable_reason : cask.deprecation_reason
+      gatekeeper_failure_expected = deprecate_disable_reason == :fails_gatekeeper_check
+      return if deprecated_or_disabled && !gatekeeper_failure_expected
 
       unless Quarantine.available?
         odebug "Quarantine support is not available, skipping signing audit"
@@ -665,7 +635,7 @@ module Cask
             end
           when Artifact::Binary
             # Shell scripts cannot be signed, so we skip them
-            next false if path.text_executable?
+            next false if ::Utils::Path.text_executable?(path)
 
             system_command("codesign", args:         ["--verify", "-R=notarized", "--check-notarization", path],
                                        print_stderr: false)
@@ -675,7 +645,7 @@ module Cask
           end
 
           next false if result.success?
-          next true if cask.deprecated? && cask.deprecation_reason == :fails_gatekeeper_check
+          next true if gatekeeper_failure_expected
           next true if is_in_skiplist
 
           signing_failure_message = <<~EOS
@@ -699,11 +669,10 @@ module Cask
 
         add_error "Cask is in the signing audit skiplist, but does not need to be skipped!" if is_in_skiplist
 
-        return unless cask.deprecated?
-        return if cask.deprecation_reason != :fails_gatekeeper_check
+        return unless gatekeeper_failure_expected
 
         add_error <<~EOS
-          Cask is deprecated because it failed Gatekeeper checks but all artifacts now pass!
+          Cask is deprecated/disabled because it failed Gatekeeper checks but all artifacts now pass!
           Remove the deprecate/disable stanza or update the deprecate/disable reason.
         EOS
       end
@@ -925,7 +894,7 @@ module Cask
                 app_min_os < cask_min_os
 
       min_os_definition = if cask_min_os && cask_min_os > HOMEBREW_MACOS_OLDEST_ALLOWED
-        definition = if T.must(on_system_block_min_os.to_s <=> depends_on_min_os.to_s).positive?
+        definition = if on_system_block_min_os.to_s > depends_on_min_os.to_s
           "an on_system block"
         else
           "a depends_on stanza"
@@ -934,7 +903,7 @@ module Cask
       else
         "no minimum macOS version"
       end
-      source = T.must(bundle_min_os.to_s <=> sparkle_min_os.to_s).positive? ? "Artifact" : "Upstream"
+      source = (bundle_min_os.to_s > sparkle_min_os.to_s) ? "Artifact" : "Upstream"
       message = "#{source} defined #{app_min_os.to_sym.inspect} as the minimum macOS version " \
                 "but the cask declared #{min_os_definition}"
 
@@ -1108,7 +1077,7 @@ module Cask
     def audit_conflicts_with
       return if !cask.tap&.official? || cask.conflicts_with.nil?
 
-      Homebrew.with_no_api_env do
+      Homebrew::API.with_no_api_env do
         nonexisting_conflicting_casks = cask.conflicts_with.fetch(:cask, Set.new) - core_cask_tokens
         nonexisting_conflicting_casks.each do |c|
           add_error("cask conflicts with non-existing cask `#{c}`")
@@ -1220,6 +1189,15 @@ module Cask
     end
 
     private
+
+    sig { returns(T::Array[String]) }
+    def appimage_target_basenames
+      cask.artifacts.filter_map do |artifact|
+        next unless artifact.is_a?(Artifact::AppImage)
+
+        artifact.target.basename.to_s
+      end
+    end
 
     # Rewrites the cask's source file when `--fix` was passed, restoring it if
     # the rewrite doesn't load. Returns whether the problem was corrected.
@@ -1418,7 +1396,7 @@ module Cask
       _, user, repo = *regex.match(cask.homepage) unless user
       return if !user || !repo
 
-      repo.gsub!(/.git$/, "")
+      repo.delete_suffix!(".git")
 
       [user, repo]
     end
@@ -1441,26 +1419,23 @@ module Cask
 
     sig { returns(T::Boolean) }
     def bad_sourceforge_url?
-      bad_url_format?(%r{((downloads|\.dl)\.|//)sourceforge},
+      bad_url_format?(%r{(?:(?:downloads|\.dl)\.|//)sourceforge},
                       [
                         %r{\Ahttps://sourceforge\.net/projects/[^/]+/files/latest/download\Z},
-                        %r{\Ahttps://downloads\.sourceforge\.net/(?!(project|sourceforge)/)},
+                        %r{\Ahttps://downloads\.sourceforge\.net/(?!(?:project|sourceforge)/)},
                       ])
     end
 
     sig { returns(T::Boolean) }
     def bad_osdn_url?
-      T.must(domain).match?(%r{^(?:\w+\.)*osdn\.jp(?=/|$)})
+      return false unless (host = domain)
+
+      host.match?(%r{^(?:\w+\.)*osdn\.jp(?=/|$)})
     end
 
     sig { returns(T.nilable(String)) }
     def domain
       URI(cask.url.to_s).host
-    end
-
-    sig { returns(T::Boolean) }
-    def verified_present?
-      cask.url&.verified.present?
     end
 
     sig { returns(Tap) }
