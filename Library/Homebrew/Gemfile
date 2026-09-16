@@ -44,7 +44,11 @@ group :style, optional: true do
   gem "rubocop-md", require: false
   gem "rubocop-performance", require: false
   gem "rubocop-rspec", require: false
-  gem "rubocop-sorbet", require: false
+  # 0.15.0 added `rbi` and `spoom` runtime dependencies, which pull in
+  # `sorbet-static`. That gem only ships prebuilt glibc binaries and has no
+  # `aarch64-linux-ohos` variant, so the `style` group cannot be resolved on
+  # OpenHarmony with 0.15.0 or newer.
+  gem "rubocop-sorbet", "~> 0.14.0", require: false
 end
 group :style, :tests, optional: true do
   gem "test-prof", require: false
