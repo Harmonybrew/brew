@@ -2009,8 +2009,8 @@ on_request: installed_on_request?, options:)
         old_mode = path.stat.mode
         path.chmod(old_mode | 0200)
 
-        safe_system "llvm-strip", "--remove-section=.codesign", path.to_s
-        safe_system "binary-sign-tool", "sign", "-inFile", path.to_s, "-outFile", path.to_s, "-selfSign", "1"
+        SystemCommand.safe_system "llvm-strip", "--remove-section=.codesign", path.to_s
+        SystemCommand.safe_system "binary-sign-tool", "sign", "-inFile", path.to_s, "-outFile", path.to_s, "-selfSign", "1"
 
         path.chmod(old_mode)
       rescue => e
