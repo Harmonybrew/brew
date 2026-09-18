@@ -1,6 +1,8 @@
 # typed: strict
 # frozen_string_literal: true
 
+require "utils/text"
+
 require "diagnostic"
 require "diagnostic/finding"
 require "fileutils"
@@ -37,11 +39,8 @@ module Homebrew
       def check_cc_argv(cc)
         return unless cc
 
-        opoo <<~EOS
-          You passed `--cc=#{cc}`.
-
-          #{Diagnostic::Finding.support_tier_message(tier: 3)}
-        EOS
+        opoo "You passed `--cc=#{cc}`."
+        Diagnostic.support_tiers << 3
       end
 
       sig { params(all_fatal: T::Boolean).void }
@@ -54,30 +53,7 @@ module Homebrew
       def global_post_install; end
 
       sig { void }
-      def check_prefix
-        if (Hardware::CPU.intel? || Hardware::CPU.in_rosetta2?) &&
-           HOMEBREW_PREFIX.to_s == HOMEBREW_MACOS_ARM_DEFAULT_PREFIX
-          if Hardware::CPU.in_rosetta2?
-            odie <<~EOS
-              Cannot install under Rosetta 2 in ARM default prefix (#{HOMEBREW_PREFIX})!
-              To rerun under ARM use:
-                  arch -arm64 brew install ...
-              To install under x86_64, install Homebrew into #{HOMEBREW_DEFAULT_PREFIX}.
-            EOS
-          else
-            odie "Cannot install on Intel processor in ARM default prefix (#{HOMEBREW_PREFIX})!"
-          end
-        elsif Hardware::CPU.arm? && HOMEBREW_PREFIX.to_s == HOMEBREW_DEFAULT_PREFIX
-          odie <<~EOS
-            Cannot install in Homebrew on ARM processor in Intel default prefix (#{HOMEBREW_PREFIX})!
-            Please create a new installation in #{HOMEBREW_MACOS_ARM_DEFAULT_PREFIX} using one of the
-            "Alternative Installs" from:
-              #{Formatter.url("https://docs.brew.sh/Installation")}
-            You can migrate your previously installed formula list with:
-              brew bundle dump
-          EOS
-        end
-      end
+      def check_prefix; end
 
       sig {
         params(formulae_to_install: T::Array[Formula], installed_on_request: T::Boolean,
@@ -290,7 +266,7 @@ module Homebrew
                                  cask_names.map { |name| Formatter.identifier(name) }
         return if combined_fetch_targets.empty?
 
-        "Fetching downloads for: #{combined_fetch_targets.to_sentence}"
+        "Fetching downloads for: #{Utils::Text.to_sentence(combined_fetch_targets)}"
       end
 
       # Leave the cask downloads queued so the caller fetches them alongside
@@ -690,7 +666,7 @@ module Homebrew
       def outdated_kegs(formula)
         [formula, *formula.old_installed_formulae].map(&:linked_keg)
                                                   .select(&:directory?)
-                                                  .map { |k| Keg.new(k.resolved_path) }
+                                                  .map { |k| Keg.new(Utils::Path.resolved_path(k)) }
       end
 
       sig { void }

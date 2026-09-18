@@ -1,6 +1,8 @@
 # typed: strict
 # frozen_string_literal: true
 
+require "utils/ruby"
+
 require "abstract_command"
 require "env_config"
 require "cask/config"
@@ -65,7 +67,7 @@ module Homebrew
         cmd_name = cmd_args_method_name.to_s.delete_suffix("_args").tr("_", "-")
 
         begin
-          if ENV.clear_sensitive_environment! { Homebrew.require?(cmd_path) }
+          if ENV.clear_sensitive_environment! { Utils::Ruby.require?(cmd_path) }
             cmd = Homebrew::AbstractCommand.command(cmd_name)
             if cmd
               cmd.parser
@@ -168,7 +170,7 @@ module Homebrew
 
       sig { params(option: String).returns(String) }
       def self.option_to_name(option)
-        option.sub(/\A--?(\[no-\])?/, "").tr("-", "_").delete("=")
+        option.sub(/\A--?(?:\[no-\])?/, "").tr("-", "_").delete("=")
       end
 
       sig {
@@ -251,7 +253,7 @@ module Homebrew
           end
           description += " Enabled by default if `$HOMEBREW_#{env.upcase}` is set#{affix}"
         end
-        process_option(*names, description, type: :switch, hidden:, subcommands:) unless odisabled
+        process_option(*names, description, type: :switch, hidden:, subcommands:)
 
         @parser.public_send(method, *names, *wrap_option_desc(description)) do |value|
           # This odeprecated should stick around indefinitely.
@@ -592,8 +594,8 @@ module Homebrew
                  .gsub(/\n.*?@@HIDDEN@@.*?(?=\n)/, "")
                  .sub(/^/, "#{Tty.bold}Usage: brew#{Tty.reset} ")
                  .gsub(/`(.*?)`/m, "#{Tty.bold}\\1#{Tty.reset}")
-                 .gsub(%r{<([^\s]+?://[^\s]+?)>}) { |url| Formatter.url(url) }
-                 .gsub(/\*(.*?)\*|<(.*?)>/m) do |underlined|
+                 .gsub(%r{<[^\s]+?://[^\s]+?>}) { |url| Formatter.url(url) }
+                 .gsub(/\*.*?\*|<.*?>/m) do |underlined|
                    underlined[1...-1].to_s.gsub(/^(\s*)(.*?)$/, "\\1#{Tty.underline}\\2#{Tty.reset}")
                  end
       end

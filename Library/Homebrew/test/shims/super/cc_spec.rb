@@ -80,6 +80,73 @@ RSpec.describe CcShim::Cmd do
     described_class.new("gcc", argv).args
   end
 
+  it "keeps build paths outside the sandbox temporary directory" do
+    setup_env(real_prefix)
+    buildpath = "#{root}/temp/build"
+    ENV["HOMEBREW_FORMULA_BUILDPATH"] = buildpath
+    ENV["HOMEBREW_TEMP"] = "#{root}/temp/sandbox"
+    FileUtils.mkdir_p(["#{buildpath}/include", "#{buildpath}/lib", "#{root}/temp/sandbox"])
+
+    Dir.chdir(buildpath) do
+      command = described_class.new("gcc", ["-Iinclude", "-Llib", "test.c"])
+      allow(command).to receive(:mac?).and_return(false)
+
+      expect(command.args).to include("-Iinclude", "-Llib")
+    end
+  end
+
+  it "keeps an explicit dependency -L ahead of its own library paths" do
+    setup_env(real_prefix)
+    ENV["HOMEBREW_LIBRARY_PATHS"] = "#{real_prefix}/lib:#{real_prefix}/#{opt}/ocaml/lib"
+
+    argv = ["-o", "prog", "-L#{real_prefix}/#{opt}/ocaml/lib", "prog.o"]
+    args = described_class.new("gcc", argv).args
+
+    expect(args.index("-L#{real_prefix}/#{opt}/ocaml/lib")).to be < args.index("-L#{real_prefix}/lib")
+  end
+
+  it "drops an explicit -L for a library path it appends itself" do
+    setup_env(real_prefix)
+    ENV["HOMEBREW_LIBRARY_PATHS"] = "#{real_prefix}/#{cellar}/ocaml/5.5.0/lib:#{real_prefix}/lib"
+
+    argv = ["-o", "prog", "-L#{real_prefix}/lib", "prog.o"]
+    args = described_class.new("gcc", argv).args
+
+    expect(args.count("-L#{real_prefix}/lib")).to eq(1)
+  end
+
+  it "targets x86_64 with Apple Clang under Rosetta 2" do
+    setup_env(real_prefix)
+    ENV["HOMEBREW_CC"] = "clang"
+    ENV["HOMEBREW_OPTFLAGS"] = "-march=westmere"
+    ENV["HOMEBREW_PROCESSOR"] = "Intel"
+    ENV["HOMEBREW_PHYSICAL_PROCESSOR"] = "arm64"
+
+    command = described_class.new("clang", ["-c", "test.c"])
+    allow(command).to receive(:mac?).and_return(true)
+
+    expect(command.args)
+      .to include("-arch", "x86_64", "-march=westmere")
+  end
+
+  it "raises deployment targets below the minimum macOS version" do
+    setup_env(real_prefix)
+    ENV["HOMEBREW_MACOS_OLDEST_ALLOWED"] = "11"
+
+    argv = [
+      "-mmacosx-version-min=10.15",
+      "-mmacosx-version-min=11",
+      "-mmacosx-version-min=15.2",
+    ]
+
+    deployment_targets = described_class.new("clang", argv).args.grep(/^-mmacosx-version-min=/)
+    expect(deployment_targets).to eq([
+      "-mmacosx-version-min=11",
+      "-mmacosx-version-min=11",
+      "-mmacosx-version-min=15.2",
+    ])
+  end
+
   context "when no path component of the prefix is a symlink" do
     it "keeps the prefix, declared dependencies and references to self" do
       expect(include_flags(real_prefix)).to include(

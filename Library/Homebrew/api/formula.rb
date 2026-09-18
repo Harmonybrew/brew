@@ -1,7 +1,7 @@
 # typed: strict
 # frozen_string_literal: true
 
-require "cachable"
+require "cacheable"
 require "api"
 require "api/source_download"
 require "api/formula/formula_struct_generator"
@@ -11,32 +11,13 @@ module Homebrew
     # Helper functions for using the formula JSON API.
     module Formula
       extend T::Generic
-      extend Cachable
+      extend Cacheable
 
       Cache = type_template { { fixed: T::Hash[String, T.untyped] } }
 
       DEFAULT_API_FILENAME = "formula.jws.json"
 
       private_class_method :cache
-
-      sig { params(name: String).returns(T::Hash[String, T.untyped]) }
-      def self.formula_json(name)
-        fetch_formula_json! name if !cache.key?("formula_json") || !cache.fetch("formula_json").key?(name)
-
-        cache.fetch("formula_json").fetch(name)
-      end
-
-      sig { params(name: String).void }
-      def self.fetch_formula_json!(name)
-        endpoint = "formula/#{name}.json"
-        json_formula, updated = Homebrew::API.fetch_json_api_file endpoint,
-                                                                  stale_seconds: Homebrew::API::UNSIGNED_API_STALE_SECONDS
-
-        json_formula = JSON.parse((HOMEBREW_CACHE_API/endpoint).read) unless updated
-
-        cache["formula_json"] ||= {}
-        cache["formula_json"][name] = json_formula
-      end
 
       sig {
         params(
@@ -68,7 +49,7 @@ module Homebrew
 
         if enqueue
           require "download_queue"
-          download_queue ||= Homebrew.default_download_queue
+          download_queue ||= Homebrew::DownloadQueue.default
           download_queue.enqueue(download)
         else
           begin

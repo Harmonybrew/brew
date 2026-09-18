@@ -80,7 +80,7 @@ module Homebrew
                             "This is the default unless `$HOMEBREW_NO_ASK` is set.",
                env:         :ask,
                replacement: "the default behaviour",
-               odeprecated: true
+               odisabled:   true
         [
           [:switch, "--formula", "--formulae", {
             description: "Treat all named arguments as formulae. If no named arguments " \
@@ -689,7 +689,7 @@ module Homebrew
         end
 
         if prefetch_only
-          prefetch_download_queue = download_queue || Homebrew.default_download_queue
+          prefetch_download_queue = download_queue || Homebrew::DownloadQueue.default
           dependent_formulae_installer = Upgrade.dependent_formula_installers(
             context.dependants,
             context.formulae_installer.map(&:formula),

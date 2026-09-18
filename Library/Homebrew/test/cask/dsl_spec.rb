@@ -210,9 +210,54 @@ RSpec.describe Cask::DSL, :cask, :no_api do
     end
   end
 
-  describe "no_autobump! stanze" do
+  describe "no_autobump! stanza" do
     it "returns true if no_autobump! is not set" do
       expect(cask.autobump?).to be(true)
+    end
+
+    it "rejects the disabled reason in a current cask" do
+      expect do
+        Cask::Cask.new("test-cask") do
+          no_autobump! because: :requires_manual_review
+        end
+      end.to raise_error(ArgumentError, /'because' argument/)
+    end
+
+    it "loads the disabled reason from installed cask metadata" do
+      caskfile = mktmpdir/"test-cask.rb"
+      caskfile.dirname.mkpath
+      caskfile.write <<~RUBY
+        cask "test-cask" do
+          no_autobump! because: :requires_manual_review
+        end
+      RUBY
+
+      expect(Cask::CaskLoader::FromInstalledPathLoader.new(caskfile).load(config: nil).no_autobump_message)
+        .to eq(:requires_manual_review)
+    end
+
+    it "rejects an unknown reason in a current cached cask" do
+      caskfile = Cask::Cache.path/"test-cask.rb"
+      caskfile.dirname.mkpath
+      caskfile.write <<~RUBY
+        cask "test-cask" do
+          no_autobump! because: :unknown_reason
+        end
+      RUBY
+
+      expect { Cask::CaskLoader.load(caskfile) }.to raise_error(Cask::CaskUnreadableError, /'because' argument/)
+    end
+
+    it "rejects the removed reason in a current cask loaded from a URI", :needs_utils_curl do
+      caskfile = mktmpdir/"test-cask.rb"
+      caskfile.write <<~RUBY
+        cask "test-cask" do
+          no_autobump! because: :requires_manual_review
+        end
+      RUBY
+
+      expect { Cask::CaskLoader.load("file://#{caskfile}") }
+        .to raise_error(Cask::CaskUnreadableError, /'because' argument/)
     end
 
     context "when no_autobump! is set" do
@@ -412,6 +457,14 @@ RSpec.describe Cask::DSL, :cask, :no_api do
 
     it "prevents defining multiple urls" do
       expect { cask }.to raise_error(Cask::CaskInvalidError, /'url' stanza may only appear once/)
+    end
+
+    it "deprecates the verified parameter for tap casks" do
+      expect do
+        Cask::Cask.new("legacy-verified") do
+          url "https://cdn.example.com/app.dmg", verified: "cdn.example.com/"
+        end
+      end.to raise_error(MethodDeprecatedError, /verified/)
     end
   end
 
@@ -693,9 +746,7 @@ RSpec.describe Cask::DSL, :cask, :no_api do
       end
       Homebrew::Trust.trust!(:cask, "#{tap}/requested-cask")
 
-      with_env(HOMEBREW_REQUIRE_TAP_TRUST: "1") do
-        expect { Cask::Installer.new(cask).check_conflicts }.not_to raise_error
-      end
+      expect { Cask::Installer.new(cask).check_conflicts }.not_to raise_error
     ensure
       FileUtils.rm_rf HOMEBREW_TAP_DIRECTORY/"thirdparty"
     end
@@ -720,10 +771,8 @@ RSpec.describe Cask::DSL, :cask, :no_api do
       end
       Homebrew::Trust.trust!(:cask, "#{tap}/requested-cask")
 
-      with_env(HOMEBREW_REQUIRE_TAP_TRUST: "1") do
-        expect { Cask::Installer.new(cask).check_conflicts }
-          .to raise_error(Cask::CaskConflictError, "Cask 'requested-cask' conflicts with 'conflicting-cask'.")
-      end
+      expect { Cask::Installer.new(cask).check_conflicts }
+        .to raise_error(Cask::CaskConflictError, "Cask 'requested-cask' conflicts with 'conflicting-cask'.")
     ensure
       FileUtils.rm_rf HOMEBREW_TAP_DIRECTORY/"thirdparty"
     end
@@ -831,11 +880,11 @@ RSpec.describe Cask::DSL, :cask, :no_api do
   describe "#artifacts" do
     it "sorts artifacts according to the preferable installation order" do
       cask = Cask::Cask.new("appdir-trailing-slash") do
-        postflight do
+        postflight_steps do
           next
         end
 
-        preflight do
+        preflight_steps do
           next
         end
 
@@ -845,10 +894,10 @@ RSpec.describe Cask::DSL, :cask, :no_api do
       end
 
       expect(cask.artifacts.map { |artifact| artifact.class.dsl_key }).to eq [
-        :preflight,
+        :preflight_steps,
         :app,
         :binary,
-        :postflight,
+        :postflight_steps,
       ]
     end
   end

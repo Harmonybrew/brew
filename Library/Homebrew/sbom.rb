@@ -1,6 +1,8 @@
 # typed: strict
 # frozen_string_literal: true
 
+require "utils/ruby"
+
 require "json"
 require "development_tools"
 require "utils/curl"
@@ -31,11 +33,7 @@ class SBOM
   # Instantiates a {SBOM} for a new installation of a formula.
   sig { params(formula: Formula, tab: Tab).returns(T.attached_class) }
   def self.create(formula, tab)
-    active_spec = if formula.stable?
-      T.must(formula.stable)
-    else
-      T.must(formula.head)
-    end
+    active_spec = formula.active_spec
     active_spec_sym = formula.active_spec_sym
 
     new(
@@ -202,7 +200,7 @@ class SBOM
 
   sig { params(data: T.nilable(T::Hash[Symbol, T.anything]), bottling: T::Boolean).returns(T::Array[String]) }
   def schema_validation_errors(data = nil, bottling: false)
-    unless Homebrew.require? "json_schemer"
+    unless Utils::Ruby.require? "json_schemer"
       error_message = "Need json_schemer to validate SBOM, run `brew install-bundler-gems --add-groups=bottle`!"
       odie error_message if ENV["HOMEBREW_ENFORCE_SBOM"]
       return []

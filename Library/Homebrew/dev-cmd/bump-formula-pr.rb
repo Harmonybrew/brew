@@ -1,6 +1,8 @@
 # typed: strict
 # frozen_string_literal: true
 
+require "utils/browser"
+
 require "abstract_command"
 require "bump"
 require "fileutils"
@@ -52,7 +54,7 @@ module Homebrew
                     description: "Use the specified <URL> as a mirror URL. If <URL> is a comma-separated list " \
                                  "of URLs, multiple mirrors will be added."
         flag   "--fork-org=",
-               description: "Use the specified GitHub organization for forking."
+               description: "Use the specified GitHub organisation for forking."
         flag   "--version=",
                description: "Use the specified <version> to override the value parsed from the URL or tag. Note " \
                             "that `--version=0` can be used to delete an existing version override from a " \
@@ -97,7 +99,7 @@ module Homebrew
 
       sig { override.void }
       def run
-        Homebrew.install_bundler_gems!(groups: ["ast"])
+        Utils::GemSetup.install_bundler_gems!(groups: ["ast"])
         require "utils/ast"
         require "utils/pypi"
 
@@ -117,7 +119,7 @@ module Homebrew
           formula = args.named.to_formulae.first
           raise FormulaUnspecifiedError if formula.blank?
 
-          raise ArgumentError, "This formula is disabled!" if formula.disabled?
+          raise ArgumentError, "This formula is disabled!" if DeprecateDisable.disabled_on_all_platforms?(formula)
           if formula.deprecation_reason == :does_not_build
             raise ArgumentError, "This formula is deprecated and does not build!"
           end
@@ -150,7 +152,7 @@ module Homebrew
 
         # This will be run by `brew audit` later so run it first to not start
         # spamming during normal output.
-        Homebrew.install_bundler_gems!(groups: ["audit", "style"]) unless args.no_audit?
+        Utils::GemSetup.install_bundler_gems!(groups: ["audit", "style"]) unless args.no_audit?
 
         tap_remote_repo = tap.remote_repository
         odie "#{tap.name} tap does not have a remote repository!" if tap_remote_repo.nil?
@@ -201,7 +203,8 @@ module Homebrew
           new_hash = args.sha256
           new_tag = args.tag
           new_revision = args.revision
-          old_url = T.must(commit_formula_spec.url)
+          old_url = commit_formula_spec.url
+          odie "#{commit_formula}: no stable URL found!" if old_url.nil?
           old_tag = commit_formula_spec.specs[:tag]
           old_formula_version = formula_version(commit_formula)
           old_version = old_formula_version.to_s
@@ -270,25 +273,28 @@ module Homebrew
           formula_ast.remove_stable_stanzas(:mirror) if commit_formula_spec.mirrors.present?
 
           if new_url_hash.present?
-            formula_ast.replace_stable_stanza_value(:url, T.must(new_url))
-            formula_ast.replace_stable_stanza_value(:sha256, new_hash)
-          elsif new_tag.present?
-            formula_ast.replace_stable_stanza_hash_value(:url, :tag, new_tag)
-            formula_ast.replace_stable_stanza_hash_value(:url, :revision, T.must(new_revision))
-          elsif new_url.present?
+            odie "#{commit_formula}: no new URL found!" if new_url.nil?
+
             formula_ast.replace_stable_stanza_value(:url, new_url)
-            formula_ast.replace_stable_stanza_hash_value(:url, :revision, T.must(new_revision))
+            formula_ast.replace_stable_stanza_value(:sha256, new_hash)
           else
-            formula_ast.replace_stable_stanza_hash_value(:url, :revision, T.must(new_revision))
+            odie "#{commit_formula}: no new revision found!" if new_revision.nil?
+
+            if new_tag.present?
+              formula_ast.replace_stable_stanza_hash_value(:url, :tag, new_tag)
+            elsif new_url.present?
+              formula_ast.replace_stable_stanza_value(:url, new_url)
+            end
+            formula_ast.replace_stable_stanza_hash_value(:url, :revision, new_revision)
           end
 
           stanzas_to_add = []
           new_mirrors&.each { |mirror| stanzas_to_add << [:mirror, "mirror #{mirror.inspect}"] } if new_url.present?
-          if forced_version && new_version != "0"
+          if forced_version && new_version && new_version != "0"
             if formula_ast.stable_stanza?(:version)
-              formula_ast.replace_stable_stanza_value(:version, T.must(new_version))
+              formula_ast.replace_stable_stanza_value(:version, new_version)
             else
-              stanzas_to_add << [:version, T.must(new_version)]
+              stanzas_to_add << [:version, "version #{new_version.inspect}"]
             end
           elsif forced_version && new_version == "0"
             formula_ast.remove_stable_stanza(:version) if formula_ast.stable_stanza?(:version)
@@ -359,7 +365,7 @@ module Homebrew
 
           formula_checkboxes = []
 
-          if failed_updates.any? || (resources_checked.nil? && unchecked_resources.any?)
+          if failed_updates.any? || (!resources_checked && unchecked_resources.any?)
             formula_checkboxes << "- [ ] `resource` blocks have been checked for updates."
 
             if failed_updates.any?
@@ -500,7 +506,7 @@ module Homebrew
         if args.no_browse?
           puts url
         else
-          exec_browser url
+          Utils::Browser.open url
         end
       end
 
@@ -569,6 +575,7 @@ module Homebrew
           end
 
           is_downgraded = Version.new(current_version) > Version.new(latest_version)
+          is_downgraded &&= current_version != resource.specs[:revision]
 
           begin
             result = update_resource_block!(formula, resource, latest_version)
@@ -633,10 +640,13 @@ module Homebrew
 
       sig {
         params(formula_or_resource: T.any(Formula, Resource), new_version: T.nilable(String), url: String,
-               specs: String).returns(T::Array[T.untyped])
+               specs: T.any(String, Symbol, T::Class[AbstractDownloadStrategy]))
+          .returns(T::Array[T.untyped])
       }
       def fetch_resource_and_forced_version(formula_or_resource, new_version, url, **specs)
-        resource = Resource.new
+        # Name it so each resource gets a distinct download cache path
+        resource_name = formula_or_resource.name if formula_or_resource.is_a?(Resource)
+        resource = Resource.new(resource_name)
         resource.url(url, **specs)
         resource.owner = if formula_or_resource.is_a?(Formula)
           Resource.new(formula_or_resource.name)
@@ -731,9 +741,8 @@ module Homebrew
         nil
       end
 
-      # TODO: Add support for resources using `tag` and/or `revision` instead of
-      # `url`+`sha256`, resource URLs with options, and resources inside `on_os`
-      # or `on_arch` blocks.
+      # TODO: Add support for resource URLs with options and resources inside
+      # `on_os` or `on_arch` blocks.
       sig {
         params(
           formula:     Formula,
@@ -742,9 +751,69 @@ module Homebrew
         ).returns(Symbol)
       }
       def update_resource_block!(formula, resource, new_version)
-        ohai "Updating resource \"#{resource.name}\" from #{resource.version} to #{new_version}"
+        old_version = resource.version.to_s
+        ohai "Updating resource \"#{resource.name}\" from #{old_version} to #{new_version}"
 
-        old_url = T.must(resource.url)
+        old_url = resource.url
+        raise ArgumentError, "resource \"#{resource.name}\" has no URL" if old_url.nil?
+
+        if resource.download_strategy <= GitDownloadStrategy
+          old_tag = resource.specs[:tag].presence
+          old_revision = resource.specs[:revision].presence
+
+          # `specs` omits `using:`, so pass it through to keep an explicit strategy
+          git_specs = {}
+          if (using = resource.using.presence)
+            git_specs[:using] = using
+          end
+
+          if old_tag
+            git_specs[:tag] = tag = update_url(old_tag, old_version, new_version)
+            if tag == old_tag
+              opoo <<~EOS
+                You need to bump resource "#{resource.name}" manually since the new tag
+                and old tag are both:
+                  #{tag}
+              EOS
+              return :tag_unchanged
+            end
+          elsif old_revision == old_version
+            git_specs[:revision] = new_revision = new_version
+          else
+            opoo "Could not resolve a revision for resource \"#{resource.name}\" version #{new_version}."
+            return :revision_unresolved
+          end
+
+          resource_path, forced_version = fetch_resource_and_forced_version(resource, new_version, old_url,
+                                                                            **git_specs)
+          new_revision ||= Utils.popen_read("git", "-C", resource_path.to_s, "rev-parse", "-q", "--verify",
+                                            "HEAD").strip
+          if new_revision.blank?
+            opoo "Could not resolve a revision for resource \"#{resource.name}\" tag #{tag}."
+            return :revision_unresolved
+          end
+
+          resource_name = resource.name.to_s
+          formula_ast = Utils::AST::FormulaAST.new(formula.path.read)
+          formula_ast.replace_resource_stanza_hash_value(resource_name, :url, :tag, tag) if tag
+          if old_revision.present?
+            formula_ast.replace_resource_stanza_hash_value(resource_name, :url, :revision, new_revision)
+          end
+
+          if forced_version
+            if formula_ast.resource_stanza?(resource_name, :version)
+              formula_ast.replace_resource_stanza_value(resource_name, :version, new_version)
+            else
+              formula_ast.add_stanzas_after(:url, [[:version, "version #{new_version.inspect}"]],
+                                            parent: formula_ast.resource(resource_name))
+            end
+          end
+
+          formula.path.atomic_write(formula_ast.process)
+
+          return :success
+        end
+
         new_url = update_url(old_url, resource.version.to_s, new_version)
 
         if new_url == old_url
@@ -782,7 +851,7 @@ module Homebrew
           if formula_ast.resource_stanza?(resource_name, :version)
             formula_ast.replace_resource_stanza_value(resource_name, :version, new_version)
           else
-            formula_ast.add_stanzas_after(:sha256, [[:version, new_version]],
+            formula_ast.add_stanzas_after(:sha256, [[:version, "version #{new_version.inspect}"]],
                                           parent: formula_ast.resource(resource_name))
           end
         end

@@ -144,7 +144,7 @@ RSpec.describe Formulary do
       RUBY
       full_name = "#{tap.name}/sensitive-env"
 
-      with_env(HOMEBREW_REQUIRE_TAP_TRUST: "1", HOMEBREW_USER_CONFIG_HOME: mktmpdir) do
+      with_env(HOMEBREW_USER_CONFIG_HOME: mktmpdir) do
         expect { described_class.factory(formula_path) }
           .to raise_error(Homebrew::UntrustedTapError, /#{tap.name}/)
 
@@ -272,6 +272,95 @@ RSpec.describe Formulary do
         specify do
           expect(formula).to be_a(Formula)
           expect(formula.local_bottle_path).to eq(bottle.realpath)
+        end
+      end
+
+      context "with a disabled no_autobump! reason" do
+        before do
+          stub_const("HOMEBREW_CACHE_FORMULA", HOMEBREW_CACHE/"Formula")
+        end
+
+        let(:formula_content) do
+          super().sub("\n", "\n  no_autobump! because: :requires_manual_review\n")
+        end
+
+        it "rejects the reason in a current formula" do
+          expect { described_class.factory(formula_name) }
+            .to raise_error(TapFormulaUnreadableError, /'because' argument/)
+        end
+
+        it "rejects the reason in a cached current formula" do
+          cached_formula = HOMEBREW_CACHE_FORMULA/"#{formula_name}.rb"
+          cached_formula.dirname.mkpath
+          cached_formula.write(formula_content)
+
+          expect do
+            described_class.factory(cached_formula)
+          end.to raise_error(FormulaUnreadableError, /'because' argument/)
+        end
+
+        it "rejects the reason through the cached-name loader" do
+          cached_formula = HOMEBREW_CACHE_FORMULA/"#{formula_name}.rb"
+          cached_formula.dirname.mkpath
+          cached_formula.write(formula_content)
+
+          expect { described_class::FromCacheLoader.new(formula_name, cached_formula).get_formula(:stable) }
+            .to raise_error(FormulaUnreadableError, /'because' argument/)
+        end
+
+        it "rejects the reason in a current formula loaded from a URI", :needs_utils_curl do
+          expect { described_class.factory("file://#{formula_path}") }
+            .to raise_error(FormulaUnreadableError, /'because' argument/)
+        end
+
+        it "rejects the reason in a current formula loaded while evaluating metadata" do
+          expect do
+            described_class.from_contents("legacy", mktmpdir/".brew/legacy.rb", <<~RUBY, from_metadata: true)
+              class Legacy < Formula
+                Formulary.factory(#{formula_path.to_s.inspect})
+                url "https://brew.sh/legacy-1.0.tar.gz"
+              end
+            RUBY
+          end.to raise_error(FormulaUnreadableError, /'because' argument/)
+        end
+
+        it "loads the reason from a bottle" do
+          allow(Utils::Bottles).to receive(:formula_contents).with(bottle.realpath, name: formula_name)
+                                                             .and_return(formula_content)
+
+          expect(described_class.factory(bottle).no_autobump_message).to eq(:requires_manual_review)
+        end
+
+        it "loads the reason from a keg formula path for post-install hooks" do
+          keg_formula = HOMEBREW_CELLAR/formula_name/"0.1/.brew/#{formula_name}.rb"
+          keg_formula.dirname.mkpath
+          keg_formula.write(formula_content)
+
+          expect(described_class.factory(keg_formula).no_autobump_message).to eq(:requires_manual_review)
+        end
+
+        it "rejects the reason in a current formula under a .brew directory" do
+          current_formula = mktmpdir/".brew/#{formula_name}.rb"
+          current_formula.dirname.mkpath
+          current_formula.write(formula_content)
+
+          expect { described_class.factory(current_formula) }
+            .to raise_error(FormulaUnreadableError, /'because' argument/)
+        end
+
+        it "loads the reason from an installed keg after the formula is removed" do
+          keg_path = HOMEBREW_CELLAR/formula_name/"0.1"
+          (keg_path/".brew/#{formula_name}.rb").tap do |keg_formula|
+            keg_formula.dirname.mkpath
+            keg_formula.write(formula_content)
+          end
+          tab = Tab.empty
+          tab.tabfile = keg_path/AbstractTab::FILENAME
+          tab.write
+          (HOMEBREW_PREFIX/"opt/#{formula_name}").make_relative_symlink(keg_path)
+          formula_path.unlink
+
+          expect(described_class.factory(formula_name).no_autobump_message).to eq(:requires_manual_review)
         end
       end
 
@@ -847,7 +936,7 @@ RSpec.describe Formulary do
 
       it "raises an error when given a bottle URL" do
         expect do
-          described_class.factory("https://brew.sh/foo-1.0.arm64_catalina.bottle.tar.gz")
+          described_class.factory("https://brew.sh/foo-1.0.arm64_big_sur.bottle.tar.gz")
         end.to raise_error(UnsupportedInstallationMethod)
       end
 
@@ -923,7 +1012,7 @@ RSpec.describe Formulary do
       RUBY
       rack_path.mkpath
 
-      with_env(HOMEBREW_REQUIRE_TAP_TRUST: "1", HOMEBREW_USER_CONFIG_HOME: mktmpdir) do
+      with_env(HOMEBREW_USER_CONFIG_HOME: mktmpdir) do
         expect(described_class.to_rack("#{tap.name}/#{formula_name}")).to eq(rack_path)
         expect(eval_marker).not_to exist
       end
@@ -950,6 +1039,14 @@ RSpec.describe Formulary do
   end
 
   describe "::loader_for" do
+    it "does not select formulae from the download cache by name" do
+      stub_const("HOMEBREW_CACHE_FORMULA", HOMEBREW_CACHE/"Formula")
+      HOMEBREW_CACHE_FORMULA.mkpath
+      (HOMEBREW_CACHE_FORMULA/"cached-only.rb").write("# cache data")
+
+      expect(described_class.loader_for("cached-only")).to be_a(described_class::NullLoader)
+    end
+
     context "when given a relative path with two slashes" do
       it "returns a `FromPathLoader`" do
         mktmpdir.cd do

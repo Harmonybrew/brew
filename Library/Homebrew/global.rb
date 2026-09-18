@@ -31,7 +31,7 @@ HOMEBREW_USER_AGENT_FAKE_SAFARI =
   # Don't update this beyond 10.15.7 until Safari actually updates their
   # user agent to be beyond 10.15.7 (not the case as-of macOS 26)
   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 " \
-  "(KHTML, like Gecko) Version/26.0 Safari/605.1.15"
+  "(KHTML, like Gecko) Version/27.0 Safari/605.1.15"
 HOMEBREW_GITHUB_PACKAGES_AUTH = T.let(ENV.fetch("HOMEBREW_GITHUB_PACKAGES_AUTH", "").freeze, String)
 HOMEBREW_DEFAULT_PREFIX = T.let(ENV.fetch("HOMEBREW_GENERIC_DEFAULT_PREFIX").freeze, String)
 
@@ -115,7 +115,7 @@ module Homebrew
 
     sig { returns(Integer) }
     def owner_uid
-      @owner_uid ||= T.let(HOMEBREW_ORIGINAL_BREW_FILE.stat.uid, T.nilable(Integer))
+      @owner_uid ||= T.let(HOMEBREW_BREW_FILE.stat.uid, T.nilable(Integer))
     end
 
     sig { returns(T::Boolean) }
@@ -153,7 +153,7 @@ require "extend/kernel"
 require "os"
 
 require "extend/array"
-require "cachable"
+require "cacheable"
 require "extend/enumerable"
 require "extend/string"
 require "extend/pathname"

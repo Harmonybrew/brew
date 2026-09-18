@@ -1,6 +1,8 @@
 # typed: strict
 # frozen_string_literal: true
 
+require "utils/executable"
+
 require "utils/curl"
 require "utils/gzip"
 require "utils/output"
@@ -61,7 +63,7 @@ class GitHubPackages
     raise UsageError, "HOMEBREW_GITHUB_PACKAGES_USER is unset." if user.blank?
     raise UsageError, "HOMEBREW_GITHUB_PACKAGES_TOKEN is unset." if token.blank?
 
-    skopeo = ensure_executable!("skopeo", reason: "upload")
+    skopeo = Utils::Executable.ensure!("skopeo", reason: "upload")
 
     require "json_schemer"
 

@@ -36,9 +36,11 @@ require "timeout"
 
 $LOAD_PATH.unshift(File.expand_path("#{ENV.fetch("HOMEBREW_LIBRARY")}/Homebrew/test/support/lib"))
 
-require_relative "support/extend/cachable"
+require_relative "support/extend/cacheable"
 
 require_relative "../global"
+
+require "system_command"
 
 require "debug" if ENV["HOMEBREW_DEBUG"]
 
@@ -254,13 +256,8 @@ RSpec.configure do |config|
 
     svn_paths = PATH.new(ENV.fetch("PATH"))
 
-    if OS.mac?
-      xcrun_svn = Utils.popen_read("xcrun", "-f", "svn")
-      svn_paths.append(File.dirname(xcrun_svn)) if $CHILD_STATUS.success? && xcrun_svn.present?
-    end
-
     svn_shim = HOMEBREW_SHIMS_PATH/"shared/svn"
-    unless quiet_system svn_shim, "--version"
+    unless SystemCommand.quiet_system svn_shim, "--version"
       svn_client_skip_reason = "Subversion is not installed."
       ensure_test_dependency!(false, svn_client_skip_reason)
     end
@@ -310,7 +307,7 @@ RSpec.configure do |config|
     Homebrew.raise_deprecation_exceptions = true
 
     Tap.installed.each(&:clear_cache)
-    Cachable::Registry.clear_all_caches
+    Cacheable::Registry.clear_all_caches
     FormulaInstaller.attempted.clear
     FormulaInstaller.installed.clear
     FormulaInstaller.fetched.clear
@@ -363,8 +360,6 @@ RSpec.configure do |config|
     if package_path
       [:generic, :linux, :macos, *MacOSVersion::SYMBOLS.keys].product([:arm, :intel]).each do |system, arch|
         tag = Utils::Bottles::Tag.new(system:, arch:)
-        next unless tag.valid_combination?
-
         target = target_api_internal_cache/"packages.#{tag}.jws.json"
         FileUtils.ln package_path, target unless target.exist?
       end
@@ -397,7 +392,7 @@ RSpec.configure do |config|
       # Shut down and drop any memoized download queue so an example that
       # stubbed `DownloadQueue.new` cannot leak a double into later examples
       # or the `at_exit` shutdown hook.
-      Homebrew.reset_default_download_queue if Homebrew.respond_to?(:reset_default_download_queue)
+      Homebrew::DownloadQueue.reset_default if defined?(Homebrew::DownloadQueue)
 
       $stdout.reopen(@__stdout)
       $stderr.reopen(@__stderr)
@@ -407,7 +402,7 @@ RSpec.configure do |config|
       @__stdin.close
 
       Tap.all.each(&:clear_cache)
-      Cachable::Registry.clear_all_caches
+      Cacheable::Registry.clear_all_caches
 
       # Refuse to clean a config home outside the sandboxed `HOME`, else this deletes the user's
       # real `~/.homebrew/trust.json`; canonicalise first so `..`/symlinks can't slip past.
@@ -426,6 +421,7 @@ RSpec.configure do |config|
         HOMEBREW_PINNED_CASKS,
         user_config_home/"trust.json",
         HOMEBREW_PREFIX/"Caskroom",
+        HOMEBREW_PREFIX/"var/homebrew/sandbox",
         HOMEBREW_PREFIX/"Frameworks",
         HOMEBREW_LIBRARY/"Taps/homebrew/homebrew-cask",
         HOMEBREW_LIBRARY/"Taps/homebrew/homebrew-bar",

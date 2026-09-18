@@ -5,12 +5,12 @@ require "cxxstdlib"
 require "options"
 require "json"
 require "development_tools"
-require "cachable"
+require "cacheable"
 
 # Rather than calling `new` directly, use one of the class methods like {Tab.create}.
 class AbstractTab
   extend T::Generic
-  extend Cachable
+  extend Cacheable
   extend T::Helpers
 
   Cache = type_template { { fixed: T::Hash[T.any(Pathname, String), T.untyped] } }
@@ -158,7 +158,7 @@ class AbstractTab
       "full_name"             => formula.full_name,
       "version"               => formula.version.to_s,
       "revision"              => formula.revision,
-      "bottle_rebuild"        => formula.bottle&.rebuild,
+      "bottle_rebuild"        => formula.bottle_for_tag(Utils::Bottles.tag)&.rebuild,
       "pkg_version"           => formula.pkg_version.to_s,
       "declared_directly"     => declared_deps.include?(formula.full_name),
       "compatibility_version" => formula.compatibility_version,

@@ -1,6 +1,8 @@
 # typed: strict
 # frozen_string_literal: true
 
+require "utils/text"
+
 require "deprecate_disable"
 require "formula_versions"
 require "formula_name_cask_token_auditor"
@@ -35,23 +37,23 @@ module Homebrew
     sig {
       params(
         formula:             Formula,
-        new_formula:         T.nilable(T::Boolean),
-        strict:              T.nilable(T::Boolean),
-        online:              T.nilable(T::Boolean),
-        git:                 T.nilable(T::Boolean),
-        display_cop_names:   T.nilable(T::Boolean),
+        new_formula:         T::Boolean,
+        strict:              T::Boolean,
+        online:              T::Boolean,
+        git:                 T::Boolean,
+        display_cop_names:   T::Boolean,
         only:                T.nilable(T::Array[String]),
         except:              T.nilable(T::Array[String]),
         style_offenses:      T.nilable(T::Array[Style::Offense]),
-        core_tap:            T.nilable(T::Boolean),
-        tap_audit:           T.nilable(T::Boolean),
+        core_tap:            T::Boolean,
+        tap_audit:           T::Boolean,
         spdx_license_data:   T.nilable(T::Hash[String, T.untyped]),
         spdx_exception_data: T.nilable(T::Hash[String, T.untyped]),
       ).void
     }
-    def initialize(formula, new_formula: nil, strict: nil, online: nil, git: nil, display_cop_names: nil, only: nil,
-                   except: nil, style_offenses: nil, core_tap: nil, tap_audit: nil, spdx_license_data: nil,
-                   spdx_exception_data: nil)
+    def initialize(formula, new_formula: false, strict: false, online: false, git: false, display_cop_names: false,
+                   only: nil, except: nil, style_offenses: nil, core_tap: false, tap_audit: false,
+                   spdx_license_data: nil, spdx_exception_data: nil)
       @formula = formula
       @versioned_formula = T.let(formula.versioned_formula?, T::Boolean)
       @new_formula_inclusive = new_formula
@@ -206,8 +208,8 @@ module Homebrew
 
       name_auditor = Homebrew::FormulaNameCaskTokenAuditor.new(name)
       if (errors = name_auditor.errors).any?
-        problem "Formula name '#{name}' must not contain #{errors.to_sentence(two_words_connector: " or ",
-                                                                              last_word_connector: " or ")}."
+        problem "Formula name '#{name}' must not contain " \
+                "#{Utils::Text.to_sentence(errors, conjunction: "or")}."
       end
 
       return unless @core_tap
@@ -544,13 +546,15 @@ module Homebrew
     sig { void }
     def audit_conflicts
       tap = formula.tap
+      return if tap.nil?
+
       formula.conflicts.each do |conflict|
         conflicting_formula = Formulary.factory(conflict.name)
         next if tap != conflicting_formula.tap
 
         problem "Formula should not conflict with itself" if formula == conflicting_formula
 
-        if T.must(tap).formula_renames.key?(conflict.name) || T.must(tap).aliases.include?(conflict.name)
+        if tap.formula_renames.key?(conflict.name) || tap.aliases.include?(conflict.name)
           problem "Formula conflict should be declared using " \
                   "canonical name (#{conflicting_formula.name}) instead of '#{conflict.name}'"
         end
@@ -558,8 +562,7 @@ module Homebrew
         reverse_conflict_found = T.let(false, T::Boolean)
         conflicting_formula.conflicts.each do |reverse_conflict|
           reverse_conflict_formula = Formulary.factory(reverse_conflict.name)
-          if T.must(tap).formula_renames.key?(reverse_conflict.name) ||
-             T.must(tap).aliases.include?(reverse_conflict.name)
+          if tap.formula_renames.key?(reverse_conflict.name) || tap.aliases.include?(reverse_conflict.name)
             problem "Formula #{conflicting_formula.name} conflict should be declared using " \
                     "canonical name (#{reverse_conflict_formula.name}) instead of '#{reverse_conflict.name}'"
           end
@@ -746,9 +749,9 @@ module Homebrew
       return if formula.deprecated? || formula.disabled?
 
       regex = %r{^https?://web\.archive\.org}
-      problem_prefix = "Formula with a Internet Archive Wayback Machine"
+      problem_prefix = "Formula with an Internet Archive Wayback Machine"
 
-      if formula.stable && regex.match?(T.must(formula.stable).url)
+      if (stable = formula.stable) && regex.match?(stable.url)
         problem "#{problem_prefix} `url` should be deprecated with `:repo_removed`"
       end
 
@@ -756,9 +759,8 @@ module Homebrew
         problem "#{problem_prefix} `homepage` should find an alternative `homepage` or be deprecated."
       end
 
-      return unless formula.head
-
-      return unless regex.match?(T.must(formula.head).url)
+      return unless (head = formula.head)
+      return unless regex.match?(head.url)
 
       problem "Remove Internet Archive Wayback Machine `head` URL"
     end
@@ -856,9 +858,11 @@ module Homebrew
       return unless @core_tap
       return unless @online
 
-      _, user, repo = *regex.match(T.must(formula.stable).url) if formula.stable
+      stable = formula.stable
+      _, user, repo = *regex.match(stable.url) if stable
       _, user, repo = *regex.match(formula.homepage) unless user
-      _, user, repo = *regex.match(T.must(formula.head).url) if !user && formula.head
+      head = formula.head
+      _, user, repo = *regex.match(head.url) if !user && head
       return if !user || !repo
 
       repo.delete_suffix!(".git")
@@ -963,14 +967,15 @@ module Homebrew
         return if stable_url_minor_version.even?
 
         problem "Stable: version (#{stable.version}) is a development release"
-      when %r{isc.org/isc/bind\d*/}i
+      when %r{isc\.org/isc/bind\d*/}i
         return if stable_url_minor_version.even?
 
         problem "Stable: version (#{stable.version}) is a development release"
 
       when %r{https?://gitlab\.com/([\w-]+)/([\w-]+)}
-        owner = T.must(Regexp.last_match(1))
-        repo = T.must(Regexp.last_match(2))
+        owner = Regexp.last_match(1)
+        repo = Regexp.last_match(2)
+        raise "Could not determine the GitLab owner and repository from #{url}" if owner.nil? || repo.nil?
 
         tag = SharedAudits.gitlab_tag_from_url(url)
         tag ||= stable.specs[:tag]
@@ -980,9 +985,11 @@ module Homebrew
           error = SharedAudits.gitlab_release(owner, repo, tag, formula:)
           problem error if error
         end
-      when %r{^https://github.com/([\w-]+)/([\w-]+)}
-        owner = T.must(Regexp.last_match(1))
-        repo = T.must(Regexp.last_match(2))
+      when %r{^https://github\.com/([\w-]+)/([\w-]+)}
+        owner = Regexp.last_match(1)
+        repo = Regexp.last_match(2)
+        raise "Could not determine the GitHub owner and repository from #{url}" if owner.nil? || repo.nil?
+
         tag = SharedAudits.github_tag_from_url(url)
         tag ||= formula.stable&.specs&.[](:tag)
 
@@ -991,8 +998,10 @@ module Homebrew
           problem error if error
         end
       when %r{^https://codeberg\.org/([\w-]+)/([\w-]+)}
-        owner = T.must(Regexp.last_match(1))
-        repo = T.must(Regexp.last_match(2))
+        owner = Regexp.last_match(1)
+        repo = Regexp.last_match(2)
+        raise "Could not determine the Codeberg owner and repository from #{url}" if owner.nil? || repo.nil?
+
         tag = SharedAudits.forgejo_tag_from_url(url)
         tag ||= formula.stable&.specs&.[](:tag)
 
@@ -1008,9 +1017,9 @@ module Homebrew
       return unless @git
       return unless formula.tap # skip formula not from core or any taps
       return unless formula.tap!.git? # git log is required
-      return if formula.stable.blank?
+      return unless (stable = formula.stable)
 
-      current_version = T.must(formula.stable).version
+      current_version = stable.version
       current_version_scheme = formula.version_scheme
 
       previous_version_info, base_ref_version_info = committed_version_info
@@ -1032,9 +1041,9 @@ module Homebrew
       tap = formula.tap
       return if tap.nil?
       return unless tap.git?
-      return if formula.stable.blank?
+      return unless (stable = formula.stable)
 
-      current_version = T.must(formula.stable).version
+      current_version = stable.version
       current_revision = formula.revision
 
       previous_version_info, base_ref_version_info = committed_version_info
@@ -1372,8 +1381,6 @@ module Homebrew
 
       MacOSVersion::SYMBOLS.keys.product(OnSystem::ARCH_OPTIONS).each do |os, arch|
         bottle_tag = Utils::Bottles::Tag.new(system: os, arch:)
-        next unless bottle_tag.valid_combination?
-
         variation_dependencies = variations.dig(bottle_tag.to_sym, "dependencies")
         # This variation either:
         #   1. does not exist

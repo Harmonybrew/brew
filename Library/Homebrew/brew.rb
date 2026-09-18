@@ -23,6 +23,7 @@ std_trap = trap("INT") { exit! 130 } # no backtrace thanks
 
 require_relative "global"
 require "utils/output"
+require "utils/ruby"
 
 require "utils/phase_timings"
 if phase_timings_output
@@ -121,6 +122,10 @@ begin
     # `Homebrew::Help.help` never returns, except for unknown and deferred commands.
   end
 
+  if !help_flag && (internal_cmd || external_ruby_v2_cmd || external_ruby_cmd_path || external_cmd_path)
+    Homebrew::EnvConfig.check_deprecated_bash_variables
+  end
+
   if cmd.nil?
     raise UsageError, "Unknown command: brew #{ARGV.join(" ")}"
   elsif internal_cmd || external_ruby_v2_cmd
@@ -141,23 +146,11 @@ begin
       Utils::Analytics.report_command_run(command_instance)
       command_instance.run
     else
-      Utils::Output.odisabled "Calling `brew #{cmd}` without subclassing `AbstractCommand`",
-                              "subclassing of `Homebrew::AbstractCommand` " \
-                              "(see https://docs.brew.sh/External-Commands)"
-      begin
-        Homebrew.public_send Commands.method_name(cmd)
-      rescue NoMethodError => e
-        converted_cmd = cmd.downcase.tr("-", "_")
-        case_error = "undefined method `#{converted_cmd}' for module Homebrew"
-        private_method_error = "private method `#{converted_cmd}' called for module Homebrew"
-        Utils::Output.odie "Unknown command: brew #{cmd}" if [case_error, private_method_error].include?(e.message)
-
-        raise
-      end
+      Utils::Output.odie "Unknown command: brew #{cmd}"
     end
   elsif external_ruby_cmd_path
     Homebrew.running_command = cmd
-    Homebrew.require?(external_ruby_cmd_path)
+    Utils::Ruby.require?(external_ruby_cmd_path)
     exit Homebrew.failed? ? 1 : 0
   elsif external_cmd_path
     ENV["HOMEBREW_CACHE"] = HOMEBREW_CACHE.to_s

@@ -1,6 +1,8 @@
 # typed: strict
 # frozen_string_literal: true
 
+require "utils/data"
+
 require "timeout"
 
 require "services/system"
@@ -46,7 +48,7 @@ module Cask
 
       sig { params(cask: Cask, directives: DirectivesType).void }
       def initialize(cask, **directives)
-        directives.assert_valid_keys(*ORDERED_DIRECTIVES, *METADATA_KEYS)
+        ::Utils::Data.assert_valid_keys(directives, *ORDERED_DIRECTIVES, *METADATA_KEYS)
 
         super
         directives[:signal] = Array(directives[:signal]).flatten.each_slice(2).to_a
@@ -92,8 +94,13 @@ module Cask
         bundle_ids.each do |bundle_id|
           next unless running?(bundle_id)
 
-          unless T.must(User.current).gui?
+          unless User.current&.gui?
             opoo "Not logged into a GUI; skipping quitting application ID '#{bundle_id}'."
+            next
+          end
+
+          if hosting_brew?(bundle_id)
+            opoo "Skipping quitting application '#{bundle_id}' as `brew` is running inside it."
             next
           end
 
@@ -133,7 +140,7 @@ module Cask
         return enum_for(:each_resolved_path, action, paths) unless block_given?
 
         paths.each do |path|
-          resolved_path = Pathname.new(path.to_s.sub(%r{^~(?=(/|$))}, Dir.home))
+          resolved_path = Pathname.new(path.to_s.sub(%r{^~(?=(?:/|$))}, Dir.home))
 
           if resolved_path.relative?
             opoo "Skipping #{Formatter.identifier(action)} for relative path '#{path}'."
@@ -169,7 +176,7 @@ module Cask
           .stdout.lines.drop(1) # skip stdout column headers
           .filter_map do |line|
             pid, _state, id = line.chomp.split(/\s+/)
-            id if pid.to_i.nonzero? && T.must(id).match?(regex)
+            id if pid.to_i.nonzero? && id&.match?(regex)
           end
       end
 
@@ -340,7 +347,7 @@ module Cask
 
         # Listing running applications needs a GUI session, so warn once for the
         # pattern rather than enumerating and matching nothing.
-        unless T.must(User.current).gui?
+        unless User.current&.gui?
           opoo "Not logged into a GUI; skipping applications matching '#{bundle_id}'."
           return []
         end
@@ -355,6 +362,41 @@ module Cask
       sig { params(search: String).returns(String) }
       def wildcard_pattern(search)
         Regexp.escape(search).gsub("\\*", ".*")
+      end
+
+      # Whether the application with the given bundle ID is an ancestor of this
+      # `brew` process, e.g. the terminal emulator the shell is running in.
+      # Quitting or signalling it would take down `brew` itself.
+      sig { params(bundle_id: String).returns(T::Boolean) }
+      def hosting_brew?(bundle_id)
+        AbstractUninstall.ancestor_bundle_ids.any? { |id| id.casecmp?(bundle_id) }
+      end
+
+      class << self
+        # Bundle IDs of the applications this `brew` process is running inside.
+        # The ancestry of the `brew` process cannot change while it runs, so the
+        # lookup is shared by every artifact of every cask in the same invocation.
+        sig { returns(T::Array[String]) }
+        def ancestor_bundle_ids
+          @ancestor_bundle_ids ||= begin
+            pids = [Process.pid]
+            # `launchd` (PID 1) reports a parent of `0` rather than failing.
+            while (ppid = parent_pid(pids.last)) && ppid > 1 && pids.exclude?(ppid)
+              pids << ppid
+            end
+
+            pids.filter_map { |pid| bundle_identifier_for_pid(pid) }
+          end
+        end
+
+        sig { params(ancestor_bundle_ids: T.nilable(T::Array[String])).returns(T.nilable(T::Array[String])) }
+        attr_writer :ancestor_bundle_ids
+
+        sig { params(_pid: Integer).returns(T.nilable(Integer)) }
+        def parent_pid(_pid) = nil
+
+        sig { params(_pid: Integer).returns(T.nilable(String)) }
+        def bundle_identifier_for_pid(_pid) = nil
       end
 
       sig { returns(T::Array[String]) }
@@ -408,9 +450,15 @@ module Cask
 
         signals.each do |pair|
           signal, bundle_id = pair
-          ohai "Signalling '#{signal}' to application ID '#{bundle_id}'"
           pids = running_processes(bundle_id).map(&:first)
           next if pids.none?
+
+          if hosting_brew?(bundle_id)
+            opoo "Skipping signalling application '#{bundle_id}' as `brew` is running inside it."
+            next
+          end
+
+          ohai "Signalling '#{signal}' to application ID '#{bundle_id}'"
 
           # Note that unlike :quit, signals are sent from the current user (not
           # upgraded to the superuser). This is a todo item for the future, but
@@ -603,6 +651,7 @@ module Cask
       def recursive_rmdir(*directories, command:, **_kwargs)
         directories.all? do |resolved_path|
           puts resolved_path.sub(Dir.home, "~")
+          next false if resolved_path.symlink?
 
           if resolved_path.readable?
             children = resolved_path.children

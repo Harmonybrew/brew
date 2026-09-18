@@ -7,6 +7,7 @@ old_trap = trap("INT") { exit! 130 }
 
 require_relative "global"
 
+require "digest"
 require "json"
 require "cask/config"
 require "extend/ENV"
@@ -22,6 +23,9 @@ module Cask
 
     sig { returns(String) }
     attr_reader :token
+
+    sig { returns(T.nilable(String)) }
+    attr_reader :arch
 
     sig { returns(String) }
     attr_reader :version
@@ -42,6 +46,7 @@ module Cask
     def initialize(context)
       @name = T.let(context.fetch("name"), T.any(String, T::Array[String]))
       @token = T.let(context.fetch("token"), String)
+      @arch = T.let(context["arch"], T.nilable(String))
       @version = T.let(context.fetch("version"), String)
       @staged_path = T.let(Pathname(context.fetch("staged_path")), Pathname)
       @caskroom_path = T.let(Pathname(context.fetch("caskroom_path")), Pathname)
@@ -74,7 +79,12 @@ begin
   ENV.activate_extensions!
   Pathname.activate_extensions!
 
-  payload = T.cast(JSON.parse(Pathname(ARGV.fetch(0)).read), T::Hash[String, T.untyped])
+  payload_json = File.binread(ARGV.fetch(0))
+  if Digest::SHA256.hexdigest(payload_json) != ARGV.fetch(1)
+    raise "Cask sandbox payload checksum mismatch."
+  end
+
+  payload = T.cast(JSON.parse(payload_json), T::Hash[String, T.untyped])
   case payload.fetch("action")
   when "install_steps"
     context = Cask::InstallStepsContext.new(payload.fetch("context"))
