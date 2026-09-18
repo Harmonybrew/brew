@@ -160,6 +160,12 @@ case "$1" in
     ;;
 esac
 
+#####
+##### Next, define all other helper functions.
+#####
+
+source "${HOMEBREW_LIBRARY}/Homebrew/utils.sh"
+
 # find available git
 # if no git in system, install portable-git in vendor
 if [[ -n "${HOMEBREW_OHOS}" ]]
@@ -167,12 +173,6 @@ then
   source "${HOMEBREW_LIBRARY}/Homebrew/utils/git.sh"
   setup-vendor-git-path
 fi
-
-#####
-##### Next, define all other helper functions.
-#####
-
-source "${HOMEBREW_LIBRARY}/Homebrew/utils.sh"
 
 check-run-command-as-root() {
   [[ -z ${HOMEBREW_OHOS} ]] || return
