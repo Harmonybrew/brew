@@ -53,6 +53,314 @@ RSpec.describe Homebrew::DevCmd::AdvisoryMatch do
     )
   end
 
+  context "with --reconcile-history" do
+    let(:matcher) { Homebrew::Vulns::Match.new(strict_upstream: true) }
+    let(:result) do
+      Homebrew::Vulns::Match::ReconciledHistory.new(state: :range, introduced: "2.20.0", fixed: "2.28.1", reasons: [])
+    end
+    let(:stored) do
+      hit = matcher.advisories_for(requests).fetch(0)
+      JSON.parse(JSON.generate(matcher.to_brew_record(requests, hit, now: Time.utc(2020))))
+    end
+
+    before do
+      stub_osv_hit("CVE-2024-1234", fixed: "2.28.1")
+      allow(Formulary).to receive(:factory).with(requests.path).and_return(requests)
+      allow(matcher).to receive(:reconcile_history).and_return(result)
+      allow(Homebrew::Vulns::Match).to receive(:new).and_return(matcher)
+    end
+
+    def reconcile_record
+      Dir.mktmpdir do |dir|
+        path = File.join(dir, "#{stored.fetch("id")}.json")
+        original = JSON.generate(stored)
+        File.write(path, original)
+        overrides = File.join(dir, "overrides.yml")
+        File.write(overrides, "{}\n")
+        cmd_for("requests", "--output", dir, "--overrides", overrides, "--reconcile-history").run
+        yield path, original
+      end
+    end
+
+    it "requires an explicit overrides file" do
+      expect { cmd_for("requests", "--output", "/unused", "--reconcile-history").run }
+        .to raise_error(UsageError, /explicit.*--overrides/)
+    end
+
+    it "reports distinct failed revisions separately from platform loads and held records" do
+      failures = [:arm, :intel].map do |arch|
+        Homebrew::Vulns::History::LoadFailure.new(
+          formula: "requests", revision: "abc123", path: "Formula/r/requests.rb",
+          platform: "linux/#{arch}", error_class: "NoMethodError", message: "missing DSL"
+        )
+      end
+      allow(matcher).to receive(:history_load_failures).and_return(failures)
+      command = cmd_for("--verbose")
+
+      expect { command.report_history_load_failures(matcher) }.to output(
+        "  History loads: 1 failed formula revisions across 1 formulae (2 platform loads)\n    " \
+        "requests: abc123:Formula/r/requests.rb [linux/arm] NoMethodError: missing DSL\n    " \
+        "requests: abc123:Formula/r/requests.rb [linux/intel] NoMethodError: missing DSL\n",
+      ).to_stdout
+    end
+
+    it "keeps failed-load details out of non-verbose summaries" do
+      allow(matcher).to receive(:history_load_failures).and_return([
+        Homebrew::Vulns::History::LoadFailure.new(
+          formula: "requests", revision: "abc123", path: "Formula/r/requests.rb",
+          platform: "linux/arm", error_class: "NoMethodError", message: "missing DSL"
+        ),
+      ])
+
+      expect { cmd_for.report_history_load_failures(matcher) }
+        .to output("  History loads: 1 failed formula revisions across 1 formulae (1 platform loads)\n").to_stdout
+    end
+
+    it "reconciles a CPANSA fallback without an upstream hold after a supplemental 404" do
+      perl = formula("perl-example") do
+        T.bind(self, T.class_of(Formula))
+        url "https://cpan.metacpan.org/authors/id/X/XY/XYZ/Example-2.0.tar.gz"
+      end
+      allow(Homebrew::Vulns::CPANSec).to receive(:load).and_return(
+        Homebrew::Vulns::CPANSec.new({ "meta" => {}, "dists" => {
+          "Example" => { "advisories" => [{ "id" => "CPANSA-Example-1", "cves" => ["CVE-2022-4988"],
+            "affected_versions" => ["<1.0"], "fixed_versions" => [">=1.0"] }] },
+        } }),
+      )
+      allow(Homebrew::Vulns::OSV).to receive(:query_batch).and_return([[]])
+      allow(Homebrew::Vulns::OSV).to receive(:vulnerability)
+        .and_raise(Homebrew::Vulns::OSV::NotFoundError, "404")
+      allow(Formulary).to receive(:factory).with(perl.path).and_return(perl)
+      hit = matcher.advisories_for(perl).fetch(0)
+      record = matcher.to_brew_record(perl, hit, now: Time.utc(2020))
+      allow(matcher).to receive(:reconcile_history).and_return(result.with(state: :never_affected))
+
+      Dir.mktmpdir do |dir|
+        path = File.join(dir, "#{record.fetch(:id)}.json")
+        File.write(path, JSON.generate(record))
+        overrides = File.join(dir, "overrides.yml")
+        File.write(overrides, "{}\n")
+        expect do
+          cmd_for("perl-example", "--output", dir, "--overrides", overrides,
+                  "--reconcile-history", formulae: [perl]).run
+        end.to output(/Reconciliation: 1 deleted; 0 matched records not revisited\n\z/).to_stdout
+        expect([File.exist?(path), Homebrew.failed?]).to eq [false, false]
+      end
+    end
+
+    it "loads a real preservation override before any history walk" do
+      stored
+      allow(Homebrew::Vulns::Match).to receive(:new).and_call_original
+      Dir.mktmpdir do |dir|
+        path = File.join(dir, "#{stored.fetch("id")}.json")
+        original = JSON.generate(stored)
+        File.write(path, original)
+        overrides = File.join(dir, "overrides.yml")
+        File.write(overrides, "requests:\n  advisories:\n    CVE-2024-1234:\n      preserve_homebrew_ranges: true\n")
+        expect { cmd_for("requests", "--output", dir, "--overrides", overrides, "--reconcile-history").run }
+          .to output(/0 history walks.*preserved: 1/m).to_stdout
+        expect(File.read(path)).to eq original
+      end
+    end
+
+    it "loads and walks distinct formula views under each platform" do
+      walked = []
+      allow(Formulary).to receive(:factory).with(requests.path) do
+        Formulary.from_contents("requests", requests.path, <<~RUBY)
+          class Requests < Formula
+            url "https://files.pythonhosted.org/packages/aa/bb/cc/requests-2.31.0.tar.gz"
+            head "https://github.com/psf/requests.git"
+          end
+        RUBY
+      end
+      allow(matcher).to receive(:reconcile_history) do |view, _hit|
+        walked << [Homebrew::SimulateSystem.current_os, Homebrew::SimulateSystem.current_arch, view.object_id]
+        result
+      end
+      reconcile_record do |_path, _original|
+        expect([walked.map(&:last).uniq.length, walked.map { |os, arch, _| [os == :linux, arch] }]).to eq(
+          [4, [[false, :arm], [false, :intel], [true, :arm], [true, :intel]]],
+        )
+      end
+    end
+
+    it "holds failed upstream fetches instead of deleting a partially matched record" do
+      stored
+      allow(Homebrew::Vulns::Match).to receive(:new).and_call_original
+      allow(Homebrew::Vulns::OSV).to receive(:vulnerability).and_raise(Homebrew::Vulns::OSV::ApiError, "unavailable")
+      expect do
+        reconcile_record do |path, original|
+          expect([File.read(path), Homebrew.failed?]).to eq [original, false]
+        end
+      end
+        .to output(/upstream_unavailable: 1/).to_stdout
+    end
+
+    it "holds the formula when a later platform cannot fetch upstream records" do
+      stored
+      allow(matcher).to receive(:advisories_for).and_raise(Homebrew::Vulns::OSV::ApiError, "503")
+      expect do
+        reconcile_record do |path, original|
+          expect([File.read(path), Homebrew.failed?]).to eq [original, false]
+        end
+      end
+        .to output(/upstream_unavailable: 1/).to_stdout
+    end
+
+    it "shrinks a matched terminal range while preserving every other field" do
+      reconcile_record do |path, _original|
+        updated = JSON.parse(File.read(path))
+        expected = stored.deep_dup
+        expected["modified"] = updated.fetch("modified")
+        expected.fetch("affected").fetch(0)["ranges"] = [{ "type" => "ECOSYSTEM", "events" => [
+          { "introduced" => "2.20.0" }, { "fixed" => "2.28.1" }
+        ] }]
+        expect(updated).to eq expected
+      end
+    end
+
+    it "deletes a matched record only after all platforms prove it was never affected" do
+      allow(matcher).to receive(:reconcile_history).and_return(result.with(state: :never_affected))
+      reconcile_record { |path, _| expect(File).not_to exist(path) }
+    end
+
+    it "leaves a corrected record byte-identical on a later reconciliation" do
+      allow(Time).to receive(:now).and_return(Time.utc(2025))
+      reconcile_record do |path, _original|
+        corrected = File.read(path)
+        dir = File.dirname(path)
+        allow(Time).to receive(:now).and_return(Time.utc(2026))
+
+        expect do
+          cmd_for("requests", "--output", dir, "--overrides", File.join(dir, "overrides.yml"),
+                  "--reconcile-history").run
+        end.to output(/0 records written.*1 unchanged/).to_stdout
+        expect(File.read(path)).to eq corrected
+      end
+    end
+
+    it "does not recreate a deleted record on a later reconciliation" do
+      allow(matcher).to receive(:reconcile_history).and_return(result.with(state: :never_affected))
+      reconcile_record do |path, _original|
+        dir = File.dirname(path)
+        expect(matcher).not_to receive(:reconcile_history)
+
+        cmd_for("requests", "--output", dir, "--overrides", File.join(dir, "overrides.yml"),
+                "--reconcile-history").run
+        expect(File).not_to exist(path)
+      end
+    end
+
+    it "does not reconcile a generated record" do
+      stored.fetch("database_specific")["source"] = "generated"
+      expect(matcher).not_to receive(:reconcile_history)
+      reconcile_record { |path, original| expect(File.read(path)).to eq original }
+    end
+
+    it "does not reconcile a patch fix even if its source is matched" do
+      stored.fetch("affected").fetch(0).fetch("ecosystem_specific")["fix"] = "patch"
+      expect(matcher).not_to receive(:reconcile_history)
+      reconcile_record { |path, original| expect(File.read(path)).to eq original }
+    end
+
+    it "leaves a preserved record byte-identical" do
+      allow(matcher).to receive(:reconcile_history).and_return(result.with(state: :preserved))
+      reconcile_record { |path, original| expect(File.read(path)).to eq original }
+    end
+
+    it "leaves unresolved history byte-identical" do
+      allow(matcher).to receive(:reconcile_history).and_return(result.with(state:   :unresolved,
+                                                                           reasons: [:subject_changed]))
+      reconcile_record { |path, original| expect(File.read(path)).to eq original }
+    end
+
+    it "leaves a disappeared current match unchanged" do
+      stored
+      allow(Homebrew::Vulns::OSV).to receive(:query_batch).and_return([[], []])
+      reconcile_record { |path, original| expect(File.read(path)).to eq original }
+    end
+
+    it "does not create new records" do
+      Dir.mktmpdir do |dir|
+        overrides = File.join(dir, "overrides.yml")
+        File.write(overrides, "{}\n")
+        cmd_for("requests", "--output", dir, "--overrides", overrides, "--reconcile-history").run
+        expect(Dir.glob(File.join(dir, "BREW-*.json"))).to be_empty
+      end
+    end
+
+    it "rejects changed stored provenance before walking history" do
+      stored.fetch("database_specific").fetch("upstream_evidence").fetch(0)["name"] = "another-package"
+      expect(matcher).not_to receive(:reconcile_history)
+      reconcile_record { |path, original| expect(File.read(path)).to eq original }
+    end
+
+    it "does not expand an existing affected interval" do
+      allow(matcher).to receive(:reconcile_history).and_return(result.with(fixed: "2.32.0"))
+      reconcile_record { |path, original| expect(File.read(path)).to eq original }
+    end
+
+    it "classifies an open reconciliation result as reopened" do
+      allow(matcher).to receive(:reconcile_history).and_return(result.with(fixed: nil))
+      expect { reconcile_record { |path, original| expect(File.read(path)).to eq original } }
+        .to output(/reopened: 1/).to_stdout
+    end
+
+    it "distinguishes an invalid interval from range expansion" do
+      allow(matcher).to receive(:reconcile_history).and_return(result.with(introduced: "2.28.1"))
+      expect { reconcile_record { |path, original| expect(File.read(path)).to eq original } }
+        .to output(/invalid_interval: 1/).to_stdout
+    end
+
+    it "reports a generated alias as protected" do
+      stored.fetch("database_specific")["source"] = "generated"
+      expect { reconcile_record { |path, original| expect(File.read(path)).to eq original } }
+        .to output(/alias_protected: 1/).to_stdout
+    end
+
+    it "does not replace multiple intervals" do
+      stored.fetch("affected").fetch(0).fetch("ranges").fetch(0).fetch("events") << { "introduced" => "2.32.0" }
+      expect(matcher).not_to receive(:reconcile_history)
+      reconcile_record { |path, original| expect(File.read(path)).to eq original }
+    end
+
+    it "holds differing platform histories" do
+      allow(matcher).to receive(:reconcile_history) do
+        Homebrew::Vulns::Match::ReconciledHistory.new(state: :range, introduced: "2.20.0",
+                                                      fixed: if Homebrew::SimulateSystem.simulating_or_running_on_linux?
+                                                               "2.29.0"
+                                                             else
+                                                               "2.28.1"
+                                                      end, reasons: [])
+      end
+      reconcile_record { |path, original| expect(File.read(path)).to eq original }
+    end
+
+    it "holds a match missing from an alternate platform" do
+      stored
+      allow(Homebrew::Vulns::OSV).to receive(:query_batch) do
+        Homebrew::SimulateSystem.simulating_or_running_on_linux? ? [[], []] : [[{ "id" => "CVE-2024-1234" }], []]
+      end
+      reconcile_record { |path, original| expect(File.read(path)).to eq original }
+    end
+
+    it "does not overwrite a record edited during the history walk" do
+      Dir.mktmpdir do |dir|
+        path = File.join(dir, "#{stored.fetch("id")}.json")
+        File.write(path, JSON.generate(stored))
+        overrides = File.join(dir, "overrides.yml")
+        File.write(overrides, "{}\n")
+        edited = stored.merge("summary" => "Reviewed concurrently")
+        allow(matcher).to receive(:reconcile_history) do
+          File.write(path, JSON.generate(edited))
+          result
+        end
+        cmd_for("requests", "--output", dir, "--overrides", overrides, "--reconcile-history").run
+        expect(JSON.parse(File.read(path))).to eq edited
+      end
+    end
+  end
+
   it "updates one existing matched alias without creating a canonical duplicate" do
     stub_osv_hit("GHSA-old", aliases: ["CVE-2024-1234"], fixed: "2.28.1")
 
@@ -1123,6 +1431,36 @@ RSpec.describe Homebrew::DevCmd::AdvisoryMatch do
     end
   end
 
+  it "holds unavailable reintroduction history without failing the run" do
+    stub_osv_hit("CVE-2024-1234", fixed: "2.32.0")
+    matcher = Homebrew::Vulns::Match.new
+    allow(matcher).to receive(:first_reintroduced_version).and_return(:history_unavailable)
+    allow(Homebrew::Vulns::Match).to receive(:new).and_return(matcher)
+
+    Dir.mktmpdir do |dir|
+      path = File.join(dir, "BREW-requests-CVE-2024-1234.json")
+      original = JSON.generate({
+        "id"                => "BREW-requests-CVE-2024-1234",
+        "affected"          => [{
+          "package"            => { "ecosystem" => "Homebrew", "name" => "requests" },
+          "ranges"             => [{ "type" => "ECOSYSTEM", "events" => [
+            { "introduced" => "0" }, { "fixed" => "2.30.0" }
+          ] }],
+          "ecosystem_specific" => { "upstream_fixed_in" => "2.32.0" },
+        }],
+        "database_specific" => {
+          "source"            => "matched",
+          "upstream_evidence" => reviewed_git_evidence,
+        },
+      })
+      File.write(path, original)
+      output = capture_stdout { cmd_for("requests", "--output", dir, "--new-history").run }
+
+      expect([File.read(path), Homebrew.failed?, output.include?("1 history-unavailable skips")])
+        .to eq [original, false, true]
+    end
+  end
+
   it "leaves a terminal range unchanged when the new boundary precedes the reviewed boundary" do
     stub_osv_hit("CVE-2024-1234", fixed: "2.32.0")
     matcher = Homebrew::Vulns::Match.new
@@ -1254,6 +1592,136 @@ RSpec.describe Homebrew::DevCmd::AdvisoryMatch do
     )
 
     expect(JSON.parse(capture_stdout { cmd_for("requests", "--json", "--no-history").run })).to eq []
+  end
+
+  context "with an ambiguous current prerelease" do
+    let(:current) do
+      formula("openclaw-cli") do
+        T.bind(self, T.class_of(Formula))
+        url "https://registry.npmjs.org/openclaw/-/openclaw-2026.2.22-2.tgz"
+      end
+    end
+    let(:matcher) { Homebrew::Vulns::Match.new }
+
+    before do
+      allow(Homebrew::Vulns::OSV).to receive(:query_batch).and_return([[{ "id" => "CVE-2026-22217" }]])
+      allow(Homebrew::Vulns::OSV).to receive(:vulnerability).with("CVE-2026-22217").and_return({
+        "id" => "CVE-2026-22217", "summary" => "Current upstream summary", "affected" => [{
+          "package" => { "ecosystem" => "npm", "name" => "openclaw" },
+          "ranges"  => [{ "type" => "SEMVER", "events" => [{ "introduced" => "2026.2.22" }] }],
+        }]
+      })
+      allow(Homebrew::Vulns::Match).to receive(:new).and_return(matcher)
+    end
+
+    it "emits the current ambiguity as a JSON review lead instead of dropping the hit" do
+      expect(matcher).not_to receive(:first_fixed_version)
+      expect(matcher).not_to receive(:first_introduced_version)
+      records = JSON.parse(capture_stdout { cmd_for("openclaw-cli", "--json", formulae: [current]).run })
+
+      expect([records.length, records.dig(0, "database_specific", "confidence"),
+              records.dig(0, "affected", 0, "ecosystem_specific"),
+              records.dig(0, "database_specific", "review_reason")])
+        .to eq [1, "medium", { "fix" => nil }, "prerelease_boundary"]
+    end
+
+    it "writes an uncomparable lead for a new candidate under --new-history" do
+      expect(matcher).not_to receive(:first_fixed_version)
+      expect(matcher).not_to receive(:first_introduced_version)
+      Dir.mktmpdir do |dir|
+        cmd_for("openclaw-cli", "--output", dir, "--new-history", formulae: [current]).run
+        paths = Dir.glob(File.join(dir, "*.json"))
+        expect(paths.length).to eq 1
+        record = JSON.parse(File.read(paths.fetch(0)))
+        expect([record.dig("database_specific", "confidence"), record.dig("affected", 0, "ecosystem_specific"),
+                record.dig("database_specific", "review_reason")])
+          .to eq ["medium", { "fix" => nil }, "prerelease_boundary"]
+      end
+    end
+
+    it "refreshes a reviewed interval after a state override resolves current ambiguity" do
+      hit = matcher.advisories_for(current).fetch(0)
+      record = matcher.to_brew_record(current, hit)
+      record[:database_specific].delete(:review_reason)
+      record[:summary] = "Before review"
+      record[:affected].fetch(0)[:ranges].fetch(0)[:events] = [{ introduced: "2026.2.22-2" }]
+      record[:affected].fetch(0)[:ecosystem_specific] = { range_state: "affected", fix: nil }
+      expect(FormulaVersions).not_to receive(:new)
+      allow(Homebrew::Vulns::Match).to receive(:new).and_call_original
+
+      Dir.mktmpdir do |dir|
+        overrides_path = File.join(dir, "overrides.yml")
+        File.write(overrides_path, <<~YAML)
+          openclaw-cli:
+            advisories:
+              CVE-2026-22217:
+                range_state: affected
+        YAML
+        record_path = File.join(dir, "#{record.fetch(:id)}.json")
+        File.write(record_path, JSON.generate(record))
+        expect do
+          cmd_for("openclaw-cli", "--output", dir, "--new-history", "--overrides", overrides_path,
+                  formulae: [current]).run
+        end.to output(/1 records written.*0 history walks/).to_stdout.and output("").to_stderr
+        updated = JSON.parse(File.read(record_path))
+        expect([updated["summary"], updated.dig("affected", 0, "ranges", 0, "events"),
+                updated.dig("affected", 0, "ecosystem_specific", "range_state"),
+                updated.dig("database_specific", "review_reason"), Homebrew.failed?])
+          .to eq ["Current upstream summary", [{ "introduced" => "2026.2.22-2" }], "affected", nil, false]
+      end
+    end
+
+    it "still requires reviewed ranges for a new record with an ambiguous state override" do
+      expect(FormulaVersions).not_to receive(:new)
+      allow(Homebrew::Vulns::Match).to receive(:new).and_call_original
+      Dir.mktmpdir do |dir|
+        overrides_path = File.join(dir, "overrides.yml")
+        File.write(overrides_path, <<~YAML)
+          openclaw-cli:
+            advisories:
+              CVE-2026-22217:
+                range_state: affected
+        YAML
+        expect do
+          cmd_for("openclaw-cli", "--output", dir, "--new-history", "--overrides", overrides_path,
+                  formulae: [current]).run
+        end.to output(/state override cannot be checked against upstream history.*Review its ranges and provenance/m)
+          .to_stderr
+        expect(Dir.glob(File.join(dir, "*.json"))).to be_empty
+      end
+    end
+
+    def with_reviewed_prerelease_record(state)
+      expect(matcher).not_to receive(:first_fixed_version)
+      expect(matcher).not_to receive(:first_introduced_version)
+      hit = matcher.advisories_for(current).fetch(0)
+      record = matcher.to_brew_record(current, hit)
+      record[:affected].fetch(0)[:ecosystem_specific] = { range_state: "affected", fix: nil }
+      if state == :terminal
+        record[:affected].fetch(0)[:ranges].fetch(0)[:events] << { fixed: "2026.2.23" }
+        record[:affected].fetch(0)[:ecosystem_specific] = { range_state: "fixed", fix: "bump" }
+      end
+      original = JSON.generate(record)
+      Dir.mktmpdir do |dir|
+        path = File.join(dir, "#{record.fetch(:id)}.json")
+        File.write(path, original)
+        expect { cmd_for("openclaw-cli", "--output", dir, "--new-history", formulae: [current]).run }
+          .to output(/prerelease_boundary.*leaving.*unchanged/).to_stderr
+        yield path, original
+      end
+    end
+
+    it "leaves a reviewed open record intact when the current version becomes ambiguous" do
+      with_reviewed_prerelease_record(:open) do |path, original|
+        expect([File.read(path), Homebrew.failed?]).to eq [original, false]
+      end
+    end
+
+    it "leaves a reviewed terminal record intact when the current version becomes ambiguous" do
+      with_reviewed_prerelease_record(:terminal) do |path, original|
+        expect([File.read(path), Homebrew.failed?]).to eq [original, false]
+      end
+    end
   end
 
   it "does not overwrite an existing source: generated record" do
@@ -1453,6 +1921,107 @@ RSpec.describe Homebrew::DevCmd::AdvisoryMatch do
         .to output(/1 records written/).to_stdout
         .and output(/Error loading formula 'broken': boom/).to_stderr
       expect(File).to exist(File.join(dir, "BREW-requests-CVE-2024-1234.json"))
+    end
+  end
+
+  context "with --formula-list" do
+    before do
+      requests
+      core_tap = instance_double(CoreTap, installed?: true, name: "homebrew/core",
+                                 formula_names: ["requests", "unselected"])
+      allow(CoreTap).to receive(:instance).and_return(core_tap)
+      allow(Formulary).to receive(:factory).with("requests").and_return(requests)
+      allow(Homebrew::Vulns::OSV).to receive(:query_batch).and_return([[], []])
+    end
+
+    def run_formula_list(contents, *extra_args, mode: "--reconcile-history")
+      Dir.mktmpdir do |dir|
+        list = File.join(dir, "formulae.txt")
+        overrides = File.join(dir, "overrides.yml")
+        File.write(list, contents)
+        File.write(overrides, "{}\n")
+        described_class.new(["--formula-list", list, mode, "--output", dir,
+                             "--overrides", overrides, *extra_args]).run
+      end
+    end
+
+    it "loads only listed core formulae once and keeps live Repology lookups disabled" do
+      expect(Formulary).to receive(:factory).with("requests").once.and_return(requests)
+      expect(Formulary).not_to receive(:factory).with("unselected")
+      expect(Homebrew::Vulns::Repology).not_to receive(:lookup)
+      run_formula_list("requests\nrequests\n")
+    end
+
+    it "leaves removed formulae unqueried" do
+      expect(Homebrew::Vulns::OSV).not_to receive(:query_batch)
+      expect { run_formula_list("removed\n") }.to output(%r{removed: no longer in homebrew/core}).to_stderr
+    end
+
+    it "does not expand an empty list to the whole tap" do
+      expect(Homebrew::Vulns::OSV).not_to receive(:query_batch)
+      run_formula_list("")
+    end
+
+    it "rejects named formulae alongside a list" do
+      expect { run_formula_list("requests\n", "requests") }.to raise_error(UsageError, /does not take named/)
+    end
+
+    it "requires a history mode" do
+      expect { described_class.new(["--formula-list", "/unused"]).run }
+        .to raise_error(UsageError, /--formula-list.*--reconcile-history/)
+    end
+
+    it "rejects combining a list with --all" do
+      expect { run_formula_list("requests\n", "--all") }.to raise_error(UsageError, /mutually exclusive/)
+    end
+
+    context "with --new-history" do
+      it "writes only the selected formula without overrides" do
+        stub_osv_hit("CVE-2024-1234", fixed: "2.28.1")
+        matcher = Homebrew::Vulns::Match.new(bulk: true)
+        allow(matcher).to receive_messages(first_fixed_version: "2.28.1", first_introduced_version: "2.20.0")
+        expect(Homebrew::Vulns::Match).to receive(:new)
+          .with(repology: nil, overrides: nil, bulk: true, strict_upstream: false).and_return(matcher)
+        expect(Formulary).to receive(:factory).with("requests").once.and_return(requests)
+        expect(Formulary).not_to receive(:factory).with("unselected")
+        expect(Homebrew::Vulns::Repology).not_to receive(:lookup)
+
+        Dir.mktmpdir do |dir|
+          list = File.join(dir, "formulae.txt")
+          File.write(list, "requests\nrequests\n")
+          unselected = File.join(dir, "BREW-unselected-CVE-2024-1234.json")
+          original = JSON.generate({
+            "id" => "BREW-unselected-CVE-2024-1234", "upstream" => ["CVE-2024-1234"],
+            "affected" => [{ "package" => { "ecosystem" => "Homebrew", "name" => "unselected" } }]
+          })
+          File.write(unselected, original)
+
+          described_class.new(["--formula-list", list, "--new-history", "--output", dir]).run
+
+          selected = JSON.parse(File.read(File.join(dir, "BREW-requests-CVE-2024-1234.json")))
+          expect([selected.dig("affected", 0, "ranges", 0, "events"), File.read(unselected)])
+            .to eq [[{ "introduced" => "2.20.0" }, { "fixed" => "2.28.1" }], original]
+        end
+      end
+
+      it "does not expand an empty daily list to the whole tap" do
+        expect(Homebrew::Vulns::OSV).not_to receive(:query_batch)
+        run_formula_list("", mode: "--new-history")
+      end
+    end
+  end
+
+  it "counts only selected formulae in a reconciliation shard's unvisited summary" do
+    Dir.mktmpdir do |dir|
+      %w[requests unrelated].each do |name|
+        File.write(File.join(dir, "BREW-#{name}-CVE-1.json"), JSON.generate({
+          "id" => "BREW-#{name}-CVE-1", "database_specific" => { "source" => "matched" },
+          "affected" => [{ "package" => { "name" => name } }]
+        }))
+      end
+      emitter = Homebrew::DevCmd::AdvisoryMatch::DirEmitter.new(dir, verbose: false, close_open_ranges: false,
+                                                reconcile_history: true, formula_names: ["requests"])
+      expect { emitter.finish }.to output(/1 matched records not revisited/).to_stdout
     end
   end
 

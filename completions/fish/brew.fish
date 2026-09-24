@@ -217,8 +217,8 @@ end
 
 function __fish_brew_suggest_services -d "Lists available services"
     command find (brew --cellar) -mindepth 3 -maxdepth 3 -name '*.service' \
-      | awk -F'homebrew.|.service' '{print $3}' \
-      | sort -d
+      | awk -F/ '{print $(NF-2)}' \
+      | sort -u
 end
 
 
@@ -336,6 +336,7 @@ __fish_brew_complete_arg '--version' -l verbose -d 'Make some output more verbos
 complete -f -c brew -n 'not __fish_brew_command; and set -q HOMEBREW_DEVELOPER' -a 'advisory-match' -d 'Match formula against OSV.dev (GIT, language-registry and distro ecosystems) and CPANSA to produce candidate `BREW-*` advisory records for https://github.com/Homebrew/advisory-database'
 __fish_brew_complete_arg 'advisory-match' -l all -d 'Match every formula in `homebrew/core`'
 __fish_brew_complete_arg 'advisory-match' -l debug -d 'Display any debugging information'
+__fish_brew_complete_arg 'advisory-match' -l formula-list -d 'Match only the core formula names in a newline-separated file with `--new-history` or `--reconcile-history`, using bulk queries'
 __fish_brew_complete_arg 'advisory-match' -l help -d 'Show this message'
 __fish_brew_complete_arg 'advisory-match' -l index -d 'Emit the formula-identity index as JSON and exit'
 __fish_brew_complete_arg 'advisory-match' -l json -d 'Output candidate records as a JSON array'
@@ -344,6 +345,7 @@ __fish_brew_complete_arg 'advisory-match' -l no-history -d 'Skip `FormulaVersion
 __fish_brew_complete_arg 'advisory-match' -l output -d 'Write each record to directory as `BREW-formula-id.json`, preserving existing `published`/`ranges` fields'
 __fish_brew_complete_arg 'advisory-match' -l overrides -d 'Load reviewed formula and advisory matching overrides from file'
 __fish_brew_complete_arg 'advisory-match' -l quiet -d 'Make some output more quiet'
+__fish_brew_complete_arg 'advisory-match' -l reconcile-history -d 'Reconcile existing matched terminal ranges against complete history; requires `--overrides`'
 __fish_brew_complete_arg 'advisory-match' -l repology -d 'Load the formula to distro-package index from file instead of the published `data/repology.json`'
 __fish_brew_complete_arg 'advisory-match' -l verbose -d 'Make some output more verbose'
 __fish_brew_complete_arg 'advisory-match' -a '(__fish_brew_suggest_formulae_all)'

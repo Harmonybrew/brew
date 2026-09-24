@@ -43,6 +43,7 @@ module OS
             (xpc-service-name "com.apple.MTLCompilerService")
             (global-name "com.apple.mobileassetd.v2")
             (global-name "com.apple.sysmond")
+            (global-name "com.apple.lsd.mapdb")
             (global-name "com.apple.bsd.dirhelper")
             (global-name "com.apple.system.opendirectoryd.libinfo")
             (global-name "com.apple.system.opendirectoryd.membership")
@@ -66,7 +67,7 @@ module OS
       private_constant :SANDBOX_EXEC, :TIOCSCTTY, :SEATBELT_ERB
 
       sig { void }
-      def allow_write_temp_and_cache
+      def allow_write_system_temp
         allow_write_path "/private/tmp"
         allow_write_path "/private/var/tmp"
         allow_write path: "^/private/var/folders/[^/]+/[^/]+/[C,T]/", type: :regex

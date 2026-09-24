@@ -2,13 +2,7 @@
 
 source "https://mirrors.aliyun.com/rubygems"
 
-# The default case (no envs), should always be a restrictive bound on the lowest supported minor version.
-# This is the branch that Dependabot will use.
-if ENV.fetch("HOMEBREW_USE_RUBY_FROM_PATH", "").empty?
-  ruby "~> 4.0.0"
-else
-  ruby ">= 4.0.0"
-end
+ruby ">= 4.0.0"
 
 # disallowed gems (should not be used)
 # * nokogiri - use rexml instead for XML parsing

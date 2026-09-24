@@ -3300,7 +3300,7 @@ RSpec.describe Formula do
 
           FileUtils.chmod "+x", bin/"foo"
 
-          generate_completions_from_executable(bin/"foo", "test")
+          generate_completions_from_executable(bin/"foo", "test", shells: [:bash, :zsh, :fish, :pwsh])
         end
       end.new
     end
@@ -3310,6 +3310,7 @@ RSpec.describe Formula do
       expect(f.bash_completion/"foo").to be_a_file
       expect(f.zsh_completion/"_foo").to be_a_file
       expect(f.fish_completion/"foo.fish").to be_a_file
+      expect(f.pwsh_completion/"_foo.ps1").to be_a_file
     end
   end
 
@@ -3633,6 +3634,16 @@ RSpec.describe Formula do
     end
   end
 
+  describe "#std_cargo_fetch_args" do
+    it "returns the standard dependency fetch arguments" do
+      f = formula do
+        T.bind(self, T.class_of(Formula))
+        url "foo-1.0"
+      end
+      expect(f.std_cargo_fetch_args).to eq(["--locked", "--target", "host-tuple"])
+    end
+  end
+
   describe "#std_cargo_args" do
     before { allow(ENV).to receive(:make_jobs).and_return(10) }
 
@@ -3838,15 +3849,20 @@ RSpec.describe Formula do
         TMPDIR:        HOMEBREW_TEMP.to_s,
         TEMP:          HOMEBREW_TEMP.to_s,
         TMP:           HOMEBREW_TEMP.to_s,
-        _JAVA_OPTIONS: "-Duser.home=#{Homebrew::PackageManagerCache.path("java_cache")} " \
-                       "-Djava.io.tmpdir=#{HOMEBREW_TEMP}",
+        _JAVA_OPTIONS: a_string_starting_with(
+          "-Duser.home=#{Homebrew::PackageManagerCache.path("java_cache")} -Djava.io.tmpdir=#{HOMEBREW_TEMP}",
+        ),
       )
     end
 
     it "sets the Java temporary directory without cache options" do
       allow(Homebrew::PackageManagerCache).to receive(:env).and_return({})
 
-      expect(f.common_sandbox_env(mktmpdir)[:_JAVA_OPTIONS]).to eq("-Djava.io.tmpdir=#{HOMEBREW_TEMP}")
+      expect(f.common_sandbox_env(mktmpdir)[:_JAVA_OPTIONS]).to start_with("-Djava.io.tmpdir=#{HOMEBREW_TEMP}")
+    end
+
+    it "does not set options for the java launcher" do
+      expect(f.common_sandbox_env(mktmpdir)).not_to have_key(:JDK_JAVA_OPTIONS)
     end
 
     it "does not configure Cargo cooldown before stable support" do

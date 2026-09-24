@@ -11,6 +11,7 @@ require "vulns/identify"
 require "vulns/osv"
 require "vulns/osv_export"
 require "vulns/repology"
+require "vulns/scanner"
 require "vulns/vulnerability"
 
 module Homebrew
@@ -42,6 +43,22 @@ module Homebrew
         { git: "high", registry: "high", cpansa: "medium", distro: "low" }.freeze,
         T::Hash[Symbol, String],
       )
+
+      # A single-platform history decision, not permission to replace a stored
+      # record. Callers must also validate its provenance and other platforms.
+      class ReconciledHistory < T::Struct
+        const :state, Symbol
+        const :introduced, T.nilable(String)
+        const :fixed, T.nilable(String)
+        const :reasons, T::Array[Symbol]
+      end
+
+      class HistoricalObservation < T::Struct
+        const :version, PkgVersion
+        const :state, Symbol
+        const :patched, T::Boolean
+        const :reasons, T::Array[Symbol]
+      end
 
       Identity = Struct.new(
         :git_repo, :git_tag, :primary_package, :resource_packages, :distro_packages,
@@ -121,16 +138,21 @@ module Homebrew
 
       sig {
         params(repology: T.nilable(Repology), cpan_sec: T.nilable(CPANSec),
-               overrides: T.nilable(AdvisoryOverrides), bulk: T::Boolean).void
+               overrides: T.nilable(AdvisoryOverrides), bulk: T::Boolean, strict_upstream: T::Boolean).void
       }
-      def initialize(repology: nil, cpan_sec: nil, overrides: nil, bulk: false)
+      def initialize(repology: nil, cpan_sec: nil, overrides: nil, bulk: false, strict_upstream: false)
         @repology = repology
         @cpan_sec = cpan_sec
         @overrides = overrides
         @bulk = bulk
+        @strict_upstream = strict_upstream
         @vuln_cache = T.let({}, T::Hash[String, T.nilable(Vulnerability)])
+        @vuln_errors = T.let({}, T::Hash[String, OSV::Error])
         @history = T.let(History.new, History)
       end
+
+      sig { returns(T::Array[History::LoadFailure]) }
+      def history_load_failures = @history.load_failures
 
       sig { returns(Repology) }
       def repology
@@ -209,9 +231,11 @@ module Homebrew
       # whole tap's queries or records; the `@vuln_cache` still spans chunks.
       sig {
         params(formulae: T::Enumerable[Formula],
+               on_error: T.nilable(T.proc.params(formula: Formula, error: OSV::Error).void),
                _blk:     T.proc.params(formula: Formula, hits: T::Array[Hit]).void).void
       }
-      def each_advisory_batch(formulae, &_blk)
+      def each_advisory_batch(formulae, on_error: nil, &_blk)
+        e = T.let(nil, T.nilable(OSV::Error))
         formulae.each_slice(BULK_CHUNK) do |chunk|
           identities = T.let({}, T::Hash[Formula, Identity])
           chunk.each do |formula|
@@ -230,7 +254,15 @@ module Homebrew
 
           by_formula = T.let({}, T::Hash[Formula, T::Hash[String, T::Array[Evidence]]])
           if labelled.any?
-            OSV.query_batch(labelled.map(&:first)).each_with_index do |stubs, i|
+            begin
+              responses = OSV.query_batch(labelled.map(&:first))
+            rescue OSV::Error => e
+              raise unless on_error
+
+              chunk.each { |formula| on_error.call(formula, e) }
+              next
+            end
+            responses.each_with_index do |stubs, i|
               formula, evidence = labelled.fetch(i).last
               id_evidence = by_formula[formula] ||= {}
               stubs.each { |stub| (id_evidence[stub.fetch("id")] ||= []) << evidence }
@@ -243,7 +275,15 @@ module Homebrew
             identity = identities[f]
             next yield f, [] unless identity&.identifiable?
 
-            yield f, hits_from(by_formula[f] || {}, identity)
+            begin
+              hits = hits_from(by_formula[f] || {}, identity)
+            rescue OSV::Error => e
+              raise unless on_error
+
+              on_error.call(f, e)
+              next
+            end
+            yield f, hits
           end
         end
       end
@@ -258,7 +298,12 @@ module Homebrew
             annotated = Evidence.new(**ev.to_h, advisory: adv).freeze
             if adv.cves.any?
               adv.cves.each do |cve|
-                record = fetch_vulnerability(cve) || cpansa_vulnerability(adv, id: cve)
+                record = begin
+                  fetch_vulnerability(cve)
+                rescue OSV::NotFoundError
+                  nil
+                end
+                record ||= cpansa_vulnerability(adv, id: cve)
                 hits << Hit.new(vulnerability: record, evidence: [annotated])
               end
             else
@@ -407,6 +452,10 @@ module Homebrew
 
           upstream = fetch_vulnerability(ref)
           upstream ? resolve_to_cves(upstream, seen, budget - 1) : []
+        rescue OSV::NotFoundError
+          # A dangling upstream link supplies no record. Keep the cached error
+          # so fetching this ID directly from query results still fails closed.
+          []
         end.uniq(&:id)
       end
 
@@ -450,22 +499,43 @@ module Homebrew
       # {#resolve_upstream} reads mostly from cache.
       sig { params(ids: T::Array[String]).void }
       def prefetch_vulnerabilities(ids)
-        missing = ids.uniq.reject { |id| @vuln_cache.key?(id) }
+        missing = ids.uniq.reject { |id| @vuln_cache.key?(id) || @vuln_errors.key?(id) }
         missing.each_slice(MAX_VULN_FETCH_THREADS) do |slice|
-          slice.map { |id| [id, Thread.new { load_vulnerability(id) }] }
-               .each { |id, t| @vuln_cache[id] = t.value }
+          threads = slice.map do |id|
+            [id, Thread.new do
+              load_vulnerability(id)
+            rescue OSV::Error => e
+              e
+            end]
+          end
+          threads.each do |id, thread|
+            result = thread.value
+            if result.is_a?(OSV::Error)
+              @vuln_errors[id] = result
+            else
+              @vuln_cache[id] = result
+            end
+          end
         end
       end
 
       sig { params(id: String).returns(T.nilable(Vulnerability)) }
       def fetch_vulnerability(id)
+        error = @vuln_errors[id]
+        raise error if error
+
         @vuln_cache.fetch(id) { @vuln_cache[id] = load_vulnerability(id) }
+      rescue OSV::Error => e
+        @vuln_errors[id] = e
+        raise
       end
 
       sig { params(id: String).returns(T.nilable(Vulnerability)) }
       def load_vulnerability(id)
         Vulnerability.new(OSV.vulnerability(id))
       rescue OSV::Error => e
+        raise if @strict_upstream
+
         odebug "OSV.vulnerability(#{id}) failed: #{e.message}"
         nil
       end
@@ -519,12 +589,15 @@ module Homebrew
       # `[status, evidence]` where `evidence` is the one whose result was
       # chosen (used by {#first_fixed_version} and for the emitted record's
       # resource attribution), or `nil` if no evidence produced a checkable
-      # answer.
+      # answer. A current prerelease ambiguity needs an explicit reviewed state.
       sig {
         params(hit: Hit, formula_name: T.nilable(String))
           .returns(T.nilable([Vulnerability::RangeStatus, Evidence]))
       }
       def range_status(hit, formula_name: nil)
+        override = @overrides&.advisory_override(formula_name, hit.identifiers) if formula_name
+        return if !override&.state && current_prerelease_boundary?(hit)
+
         subjects = hit.evidence.reject { |ev| ev.strategy == :distro && ev.subject_version.nil? }
                       .group_by(&:resource).map do |_, evidence|
           results = evidence.filter_map do |ev|
@@ -536,7 +609,6 @@ module Homebrew
         results = subjects.compact
         selected = results.find { |s, _| s.affected? }
         selected ||= results.find { |s, _| s.fixed? } || results.first unless subjects.include?(nil)
-        override = @overrides&.advisory_override(formula_name, hit.identifiers) if formula_name
         return selected unless override
 
         status, evidence = selected ||
@@ -547,6 +619,21 @@ module Homebrew
 
         fixed_in = override.fixed_in_overridden ? override.fixed_in : status&.fixed_in
         [Vulnerability::RangeStatus.new(state:, fixed_in:).freeze, evidence]
+      end
+
+      # Reuse the same ambiguity rule as historical observations for every
+      # current subject, including evidence retained from other aliases.
+      sig { params(hit: Hit).returns(T::Boolean) }
+      def current_prerelease_boundary?(hit)
+        hit.evidence.any? { |ev| evidence_prerelease_boundary?(ev, ev.subject_version) }
+      end
+
+      # CPANSA uses its own constraints rather than the attached OSV ranges.
+      sig { params(evidence: Evidence, version: T.nilable(String)).returns(T::Boolean) }
+      def evidence_prerelease_boundary?(evidence, version)
+        return false if evidence.strategy == :cpansa || version.nil?
+
+        evidence.source_record&.prerelease_boundary?(evidence.ecosystem, evidence.name, version) || false
       end
 
       sig {
@@ -605,6 +692,10 @@ module Homebrew
             upstream_evidence: hit.evidence.map { |e| e.to_h.except(:advisory, :source_record).compact }.uniq,
           },
         }, T::Hash[Symbol, T.untyped])
+
+        if status.nil? && current_prerelease_boundary?(hit)
+          record[:database_specific][:review_reason] = "prerelease_boundary"
+        end
 
         record[:summary] = vuln.summary if vuln.summary
         record[:details] = vuln.details if vuln.details
@@ -704,6 +795,101 @@ module Homebrew
         result || :never_affected
       end
 
+      # Reconstruct one representable affected interval from complete history.
+      # Callers may only reconcile matched records; generated patch-fix records
+      # must retain their annotation-based ranges.
+      # Unlike first_fixed_version, this must visit builds before the first
+      # transition, including below-introduced versions and removed resources.
+      # An unresolved or protected result never supplies replacement boundaries.
+      sig { params(formula: Formula, hit: Hit).returns(ReconciledHistory) }
+      def reconcile_history(formula, hit)
+        if @overrides&.preserve_homebrew_ranges?(formula.name, hit.identifiers)
+          return ReconciledHistory.new(state: :preserved, reasons: [])
+        end
+
+        observations = [reconciliation_observation(formula, hit)]
+        result = @history.walk(formula, complete: true) do |old|
+          observations << reconciliation_observation(old, hit)
+          nil
+        end
+        reasons = observations.flat_map(&:reasons)
+        reasons << :history_unavailable unless result.nil?
+        if @overrides&.advisory_override(formula.name, hit.identifiers)
+          reasons << :upstream_override_requires_review
+        end
+
+        affected = observations.select { |row| row.state == :affected }.map(&:version)
+        unaffected = observations.select { |row| [:fixed, :not_applicable].include?(row.state) }.map(&:version)
+        introduced = affected.min
+        last_affected = affected.max
+        fixed = T.let(nil, T.nilable(PkgVersion))
+        if introduced && last_affected
+          fixed = unaffected.select { |version| version > last_affected }.min
+          if unaffected.any? { |version| version.between?(introduced, last_affected) }
+            reasons << :unrepresentable_interval
+          end
+          reasons << :unrepresentable_interval if fixed.nil? && observations.fetch(0).state != :affected
+        end
+
+        if observations.any? do |row|
+          row.patched && (!introduced ||
+            (row.version >= introduced && (!fixed || row.version <= fixed)))
+        end
+          reasons << :advisory_patch_requires_review
+        end
+
+        return ReconciledHistory.new(state: :unresolved, reasons: reasons.uniq.sort) if reasons.any?
+        return ReconciledHistory.new(state: :never_affected, reasons: []) unless introduced
+
+        ReconciledHistory.new(state: :range, introduced: introduced.to_s, fixed: fixed&.to_s, reasons: [])
+      end
+
+      # Preserve disagreements within an upstream alias family and unknown
+      # subjects even when another subject is affected. Both prevent a history
+      # rewrite, although ordinary matching can still report the affected hit.
+      sig { params(formula: Formula, hit: Hit).returns(HistoricalObservation) }
+      def reconciliation_observation(formula, hit)
+        reasons = T.let([], T::Array[Symbol])
+        subjects = hit.evidence.reject { |ev| ev.strategy == :distro && ev.subject_version.nil? }
+                      .group_by { |ev| [ev.ecosystem, ev.name, ev.resource] }.map do |_, evidence|
+          states = evidence.map do |ev|
+            next :unknown if ev.subject_version.nil?
+
+            present, version = subject_version_at(formula, ev)
+            next(ev.resource ? :fixed : :subject_changed) unless present
+            next :prerelease_boundary if evidence_prerelease_boundary?(ev, version)
+
+            evidence_range_status(ev, version)&.state || :unknown
+          end.uniq
+          reasons << :uncomparable_source if states.include?(:unknown)
+          reasons << :subject_changed if states.include?(:subject_changed)
+          reasons << :prerelease_boundary if states.include?(:prerelease_boundary)
+          if states.include?(:affected) && states.intersect?([:fixed, :not_applicable])
+            reasons << :conflicting_upstream
+          end
+          states
+        end.flatten
+        reasons << :uncomparable_source if subjects.empty?
+        state = if subjects.include?(:affected)
+          :affected
+        elsif subjects.intersect?([:unknown, :subject_changed, :prerelease_boundary]) || subjects.empty?
+          :unknown
+        elsif subjects.include?(:fixed)
+          :fixed
+        else
+          :not_applicable
+        end
+
+        resolved = Scanner.resolved_ids(formula.serialized_patches)
+        formula.resources.each do |resource|
+          resource.patches.each do |patch|
+            resolved.concat(patch.resolves.map(&:upcase)) if patch.is_a?(ExternalPatch) || patch.is_a?(LocalPatch)
+          end
+        end
+        HistoricalObservation.new(version: formula.pkg_version, state:,
+                                  patched: resolved.intersect?(hit.identifiers.map(&:upcase)), reasons:)
+      end
+
       # Return the earliest affected `pkg_version` for a new record. Check all
       # history: one interval must cover every affected build and no known
       # non-affected build, including resource changes without a revision bump.
@@ -747,10 +933,9 @@ module Homebrew
       # a `version_scheme` change. After finding the transition, the remaining
       # history is checked so the new interval cannot cover a known
       # non-affected formula version.
-      # `:not_reintroduced` means no prior non-affected revision was verified,
-      # either because all loadable history remained affected, the tap is a
-      # shallow clone, the formula has no git history or a revision could not
-      # be loaded or compared safely.
+      # `:history_unavailable` means a revision could not be loaded or compared,
+      # or the formula's history is missing or shallow. `:not_reintroduced`
+      # means no representable transition was found in the available history.
       sig { params(formula: Formula, hit: Hit).returns(T.nilable(T.any(String, Symbol))) }
       def first_reintroduced_version(formula, hit)
         return unless range_status(hit, formula_name: formula.name)&.first&.affected?
@@ -759,7 +944,7 @@ module Homebrew
         transition_found = T.let(false, T::Boolean)
         result = @history.walk(formula) do |old|
           aggregate = aggregate_state_at(old, hit)
-          next :not_reintroduced if aggregate.nil?
+          next :history_unavailable if aggregate.nil?
 
           pkg_version = old.pkg_version.to_s
           begin
@@ -775,13 +960,11 @@ module Homebrew
               transition_found = true
             end
           rescue ArgumentError
-            next :not_reintroduced
+            next :history_unavailable
           end
           nil
         end
-        # Every early result is fail-closed: untrusted history, an uncomparable
-        # revision or a known non-affected version above the boundary.
-        return :not_reintroduced unless result.nil?
+        return result unless result.nil?
 
         transition_found ? first_affected : :not_reintroduced
       end
@@ -803,10 +986,11 @@ module Homebrew
           # find an older affected revision.
           next :fixed unless present
           next :unknown if subject.nil?
+          next :prerelease_boundary if evidence_prerelease_boundary?(ev, subject)
 
           evidence_range_status(ev, subject)&.state || :unknown
         end
-        return if results.empty?
+        return if results.empty? || results.include?(:prerelease_boundary)
         return :affected if results.include?(:affected)
         return if results.include?(:unknown)
         return :fixed if results.include?(:fixed)
