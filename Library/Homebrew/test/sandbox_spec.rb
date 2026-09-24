@@ -27,6 +27,17 @@ RSpec.describe Sandbox, :needs_macos do
       end.new
     end
 
+    it "keeps the per-user system temporary directories writable without the download cache" do
+      sandbox.allow_write_system_temp
+      expect(sandbox.profile.rules.select { |rule| rule.allow && rule.operation == "file-write*" }
+        .map { |rule| [rule.filter&.path, rule.filter&.type] }).to contain_exactly(
+          ["/private/tmp", :subpath],
+          ["/private/var/tmp", :subpath],
+          ["^/private/var/folders/[^/]+/[^/]+/[C,T]/", :regex],
+          [HOMEBREW_TEMP.to_s, :subpath],
+        )
+    end
+
     it "restricts macOS services even when network access is allowed" do
       expect(sandbox.seatbelt_profile).to include(
         "(deny mach-lookup)", "(deny lsopen)", "(deny appleevent-send)",
@@ -39,6 +50,18 @@ RSpec.describe Sandbox, :needs_macos do
       sandbox.deny_all_network
       sandbox.allow_network path: dir, type: :subpath
       expect(sandbox.seatbelt_profile).not_to include("mDNSResponder")
+    end
+
+    it "keeps offline socket access separate from system temporary writes" do
+      sandbox.allow_write_system_temp
+      sandbox.deny_all_network
+      sandbox.allow_network path: dir, type: :subpath
+
+      expect(sandbox.seatbelt_profile.lines.grep(/\A\((?:allow|deny) network/).map(&:chomp)).to eq([
+        "(deny network-outbound (to unix-socket))",
+        "(deny network*)",
+        "(allow network* network-outbound (subpath \"#{dir}\"))",
+      ])
     end
 
     it "explicitly allows outbound access to a permitted socket" do
@@ -71,6 +94,12 @@ RSpec.describe Sandbox, :needs_macos do
       sandbox.deny_all_network
 
       expect(sandbox.seatbelt_profile).to include('(global-name "com.apple.sysmond")')
+    end
+
+    it "allows icon type lookup when network access is denied" do
+      sandbox.deny_all_network
+
+      expect(sandbox.seatbelt_profile).to include('(global-name "com.apple.lsd.mapdb")')
     end
   end
 
@@ -455,6 +484,19 @@ RSpec.describe Sandbox, :needs_macos do
           end
         RUBY
       end.not_to raise_error
+    end
+
+    it "converts an iconset when network access is denied" do
+      SystemCommand.run!("/usr/bin/iconutil", args: [
+        "-c", "iconset",
+        "/System/Library/CoreServices/CoreTypes.bundle/Contents/Resources/GenericApplicationIcon.icns",
+        "-o", dir/"Test.iconset"
+      ])
+      sandbox.allow_write_temp_and_cache
+      sandbox.deny_all_network
+      sandbox.run "/usr/bin/iconutil", "-c", "icns", dir/"Test.iconset", "-o", dir/"Test.icns"
+
+      expect(dir/"Test.icns").to exist
     end
 
     it "reports an empty array for an unregistered URL scheme" do

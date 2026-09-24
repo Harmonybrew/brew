@@ -28,6 +28,8 @@ RSpec.describe Homebrew::DevCmd::GenerateVulnsAdvisories do
         .and_return({ "patches" => f.serialized_patches, "variations" => {} })
     end
 
+    allow(nvi).to receive(:tap_path).and_return(nvi.path)
+
     core_tap = instance_double(CoreTap, installed?: true, name: "homebrew/core", formula_names: ["nvi", "plain"])
     allow(CoreTap).to receive(:instance).and_return(core_tap)
     allow(Formulary).to receive(:enable_factory_cache!)
@@ -118,9 +120,9 @@ RSpec.describe Homebrew::DevCmd::GenerateVulnsAdvisories do
     end
 
     def with_history(revisions)
-      fv = instance_double(FormulaVersions)
+      fv = instance_double(FormulaVersions, load_error: nil)
       allow(FormulaVersions).to receive(:new).with(current).and_return(fv)
-      allow(fv).to receive(:rev_list).with("HEAD") do |&blk|
+      allow(fv).to receive(:rev_list).with("HEAD", all_history: false) do |&blk|
         revisions.each_key { |rev| blk.call(rev, "Formula/x/x.rb") }
       end
       allow(fv).to receive(:formula_at_revision) do |rev, _entry, &blk|
