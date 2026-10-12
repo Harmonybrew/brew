@@ -166,6 +166,7 @@ __brew_internal_commands() {
     '--version:Print the version numbers of Homebrew, Homebrew/homebrew-core and Homebrew/homebrew-cask (if tapped) to standard output'
     'alias:Show an alias'\''s command'
     'analytics:Control Homebrew'\''s anonymous aggregate user behaviour analytics'
+    'as-brew-user:Run a Homebrew command as the owner of `HOMEBREW_PREFIX` on macOS or Linux'
     'as-console-user:Run a Homebrew command as the active macOS console user'
     'audit:Check formula or cask for Homebrew coding style violations'
     'autoremove:Uninstall formulae that were only installed as a dependency of another formula and are now no longer needed'
@@ -522,6 +523,15 @@ off)
   esac
 }
 
+# brew as-brew-user
+_brew_as_brew_user() {
+  _arguments \
+    '--debug[Display any debugging information]' \
+    '--help[Show this message]' \
+    '--quiet[Make some output more quiet]' \
+    '--verbose[Make some output more verbose]'
+}
+
 # brew as-console-user
 _brew_as_console_user() {
   _arguments \
@@ -653,9 +663,11 @@ _brew_bump_cask_pr() {
     '--sha256[Specify the SHA-256 checksum of the new download]' \
     '--url[Specify the URL for the new download]' \
     '--verbose[Make some output more verbose]' \
-    '(--version-arm --version-intel)--version[Specify the new version for the cask]' \
-    '(--version)--version-arm[Specify the new cask version for the ARM architecture]' \
-    '(--version)--version-intel[Specify the new cask version for the Intel architecture]' \
+    '(--version-arm --version-intel --version-linux-arm --version-linux-intel)--version[Specify the new version for the cask]' \
+    '(--version)--version-arm[Specify the new cask version for macOS on ARM]' \
+    '(--version)--version-intel[Specify the new cask version for macOS on Intel]' \
+    '(--version)--version-linux-arm[Specify the new cask version for Linux on ARM]' \
+    '(--version)--version-linux-intel[Specify the new cask version for Linux on Intel]' \
     '--write-only[Make the expected file modifications without taking any Git actions]' \
     - cask \
     '*:cask:__brew_casks'
@@ -1184,16 +1196,16 @@ _brew_contributions() {
   _arguments \
     '--csv[Print a CSV of contributions across repositories over the time period]' \
     '--debug[Display any debugging information]' \
-    '(--maintainer-report-csv)--from[Date (ISO 8601 format) to start searching contributions. Omitting this flag searches the past year]' \
+    '--from[Date (ISO 8601 format) to start searching contributions. Omitting this flag searches the past year]' \
     '--help[Show this message]' \
-    '(--repositories --organisation --team --quarter --from --to)--maintainer-report-csv[Print a CSV of Maintainer and Lead Maintainer activity criteria using fetched Git histories and GitHub'\''s existing approved-review search for the Homebrew governance quarter, for example `--maintainer-report-csv=2026-2`. Also write it in the current directory as `brew-contributions-FROM-to-TO.csv`, or `brew-contributions-FROM-to-TO-USER.csv` when filtered with `--user`. Only Maintainers listed at the end of that quarter are included. Review searches return at most 100 results and other counts are capped at 500 per repository and contribution type. Repository-scoped follow-up searches ensure role activity checks remain accurate when a count is capped. Completed-period GitHub searches are cached in Homebrew'\''s cache and removed by normal cache pruning. `YEAR-1` is December of the previous year through February, `YEAR-2` is March through May, `YEAR-3` is June through August and `YEAR-4` is September through November]' \
+    '(--repositories --organisation --team --quarter)--maintainer-report-csv[Print a CSV of Maintainer and Lead Maintainer activity criteria using fetched Git histories and GitHub'\''s existing approved-review search for the Homebrew governance quarter, for example `--maintainer-report-csv=2026-2`. Alternatively, omit the value and set `--from` and `--to` for any reporting period. Also write it in the current directory as `brew-contributions-FROM-to-TO.csv`, or `brew-contributions-FROM-to-TO-USER.csv` when filtered with `--user`. Only Maintainers listed at the end of that period are included. Activity checks use the latest completed governance quarter; role recommendations use up to four full quarters of reports. Review searches return at most 100 results and other counts are capped at 500 per repository and contribution type. Repository-scoped follow-up searches ensure role activity checks remain accurate when a count is capped. Completed-period GitHub searches are cached in Homebrew'\''s cache and removed by normal cache pruning. `YEAR-1` is December of the previous year through February, `YEAR-2` is March through May, `YEAR-3` is June through August and `YEAR-4` is September through November]' \
     '(--repositories --team --maintainer-report-csv)--organisation[Specify the organisation to populate sources repositories from. Omitting this flag searches the Homebrew primary repositories]' \
     '(--maintainer-report-csv)--quarter[Homebrew contributions quarter to search (1-4). Omitting this flag searches the past year. If `--from` or `--to` are set, they take precedence]' \
     '--quiet[Make some output more quiet]' \
     '(--organisation --maintainer-report-csv)--repositories[Specify a comma-separated list of repositories to search. All repositories must be under the same user or organisation. Omitting this flag, or specifying `--repositories=primary`, searches only the main repositories: `Homebrew/brew`, `Homebrew/homebrew-core`, `Homebrew/homebrew-cask`]' \
     '(--organisation --user --maintainer-report-csv)--team[Specify the team to populate users from. The first part of the team name will be used as the organisation]' \
-    '(--maintainer-report-csv)--to[Date (ISO 8601 format) to stop searching contributions]' \
-    '(--team)--user[Specify a comma-separated list of GitHub usernames or email addresses to find contributions from. Omitting this flag searches Homebrew maintainers and requires access to the `Homebrew/maintainers` team. With `--maintainer-report-csv`, only matching quarter-end Maintainers are included]' \
+    '--to[Date (ISO 8601 format) to stop searching contributions]' \
+    '(--team)--user[Specify a comma-separated list of GitHub usernames or email addresses to find contributions from. Omitting this flag searches Homebrew maintainers and requires access to the `Homebrew/maintainers` team. With `--maintainer-report-csv`, only matching period-end Maintainers are included]' \
     '--verbose[Make some output more verbose]'
 }
 
@@ -1460,12 +1472,13 @@ _brew_fetch() {
     '(--bottle-tag --all-platforms)--os[Download for the given operating system. (Pass `all` to download for all operating systems.)]' \
     '--quiet[Make some output more quiet]' \
     '--retry[Retry if downloading fails or re-download if the checksum of a previously cached version no longer matches. Tries at most 5 times with exponential backoff]' \
+    '(--cask)--test[Also download test resources and their patches for each formula]' \
     '--verbose[Do a verbose VCS checkout, if the URL represents a VCS. This is useful for seeing if an existing VCS cache has been updated]' \
     - formula \
     '(--cask)--formula[Treat all named arguments as formulae]' \
     '*:formula:__brew_formulae' \
     - cask \
-    '(--HEAD --deps -s --build-bottle --force-bottle --bottle-tag --formula)--cask[Treat all named arguments as casks]' \
+    '(--HEAD --deps --test -s --build-bottle --force-bottle --bottle-tag --formula)--cask[Treat all named arguments as casks]' \
     '*:cask:__brew_casks'
 }
 
@@ -1732,7 +1745,7 @@ _brew_install() {
     '(--cask --only-dependencies)--ignore-dependencies[An unsupported Homebrew development option to skip installing any dependencies of any kind. If the dependencies are not already present, the formula will have issues. If you'\''re not developing Homebrew, consider adjusting your PATH rather than using this option]' \
     '(--cask)--include-test[Install testing dependencies required to run `brew test` formula]' \
     '(--formula)--input-methoddir[Target location for Input Methods (default: `~/Library/Input Methods`)]' \
-    '(--cask)--interactive[Download and patch formula, then open a shell. This allows the user to run `./configure --help` and otherwise determine how to turn the software package into a Homebrew package]' \
+    '(--cask)--interactive[Download and patch formula, then open a shell. This allows the user to run `./configure --help` and otherwise determine how to turn the software package into a Homebrew package. If formula has a `fetch` block, first open a shell with network access after it runs]' \
     '(--formula)--internet-plugindir[Target location for Internet Plugins (default: `~/Library/Internet Plug-Ins`)]' \
     '(--cask)--keep-tmp[Retain the temporary files created during installation]' \
     '(--formula)--keyboard-layoutdir[Target location for Keyboard Layouts (default: `/Library/Keyboard Layouts`)]' \
@@ -2163,7 +2176,7 @@ _brew_reinstall() {
     '(--cask)--git[Create a Git repository, useful for creating patches to the software]' \
     '--help[Show this message]' \
     '(--formula)--input-methoddir[Target location for Input Methods (default: `~/Library/Input Methods`)]' \
-    '(--cask)--interactive[Download and patch formula, then open a shell. This allows the user to run `./configure --help` and otherwise determine how to turn the software package into a Homebrew package]' \
+    '(--cask)--interactive[Download and patch formula, then open a shell. This allows the user to run `./configure --help` and otherwise determine how to turn the software package into a Homebrew package. If formula has a `fetch` block, first open a shell with network access after it runs]' \
     '(--formula)--internet-plugindir[Target location for Internet Plugins (default: `~/Library/Internet Plug-Ins`)]' \
     '(--cask)--keep-tmp[Retain the temporary files created during installation]' \
     '(--formula)--keyboard-layoutdir[Target location for Keyboard Layouts (default: `/Library/Keyboard Layouts`)]' \
@@ -2923,7 +2936,7 @@ _brew_upgrade() {
     '(--formula)--greedy-latest[Also include casks with `version :latest`]' \
     '--help[Show this message]' \
     '(--formula)--input-methoddir[Target location for Input Methods (default: `~/Library/Input Methods`)]' \
-    '(--cask)--interactive[Download and patch formula, then open a shell. This allows the user to run `./configure --help` and otherwise determine how to turn the software package into a Homebrew package]' \
+    '(--cask)--interactive[Download and patch formula, then open a shell. This allows the user to run `./configure --help` and otherwise determine how to turn the software package into a Homebrew package. If formula has a `fetch` block, first open a shell with network access after it runs]' \
     '(--formula)--internet-plugindir[Target location for Internet Plugins (default: `~/Library/Internet Plug-Ins`)]' \
     '(--cask)--keep-tmp[Retain the temporary files created during installation]' \
     '(--formula)--keyboard-layoutdir[Target location for Keyboard Layouts (default: `/Library/Keyboard Layouts`)]' \

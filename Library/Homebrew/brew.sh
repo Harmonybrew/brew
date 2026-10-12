@@ -7,6 +7,13 @@
 # shellcheck disable=SC2154
 source "${HOMEBREW_LIBRARY}/Homebrew/utils/os.sh"
 
+# Prevent other staff members from modifying new files, including subprocess output.
+# Keep in sync with Homebrew/install's install.sh and package/scripts/postinstall.
+if [[ -n "${HOMEBREW_MACOS}" && "$(id -gn)" == staff && " $(id -Gn) " != *" admin "* ]]
+then
+  umask go-w
+fi
+
 realpath() {
   (cd "$1" &>/dev/null && pwd -P)
 }
@@ -68,16 +75,20 @@ fi
 # shellcheck disable=SC2249
 case "$1" in
   formulae)
-    if [ -z "${HOMEBREW_FORCE_RUBY_COMMAND:-}" ]; then
+    if [[ -z "${HOMEBREW_FORCE_RUBY_COMMAND:-}" ]]
+    then
       source "${HOMEBREW_LIBRARY}/Homebrew/cmd/formulae.sh"
       homebrew-formulae
       exit 0
     fi
     ;;
   casks)
-    source "${HOMEBREW_LIBRARY}/Homebrew/cmd/casks.sh"
-    homebrew-casks
-    exit 0
+    if [[ -z "${HOMEBREW_FORCE_RUBY_COMMAND:-}" ]]
+    then
+      source "${HOMEBREW_LIBRARY}/Homebrew/cmd/casks.sh"
+      homebrew-casks
+      exit 0
+    fi
     ;;
   shellenv)
     source "${HOMEBREW_LIBRARY}/Homebrew/cmd/shellenv.sh"
@@ -183,9 +194,9 @@ check-run-command-as-root() {
   [[ -f /run/.containerenv ]] && return
   [[ -f /proc/1/cgroup ]] && grep -E "azpl_job|actions_job|docker|garden|kubepods" -q /proc/1/cgroup && return
 
-  # `brew as-console-user` is run by root-owned MDM/Munki/Jamf workflows so it
-  # can immediately dispatch the requested Homebrew command as the console user.
-  [[ "${HOMEBREW_COMMAND}" == "as-console-user" ]] && return
+  # These commands immediately dispatch as the selected user, including when
+  # invoked by root-owned MDM/Munki/Jamf workflows.
+  [[ "${HOMEBREW_COMMAND}" == "as-console-user" || "${HOMEBREW_COMMAND}" == "as-brew-user" ]] && return
 
   # `brew setup-sandbox` is intended to be run with `sudo` to prepare the
   # Homebrew sandbox.
@@ -342,7 +353,7 @@ HOMEBREW_BOTTLE_DEFAULT_DOMAIN="https://harmonybrew.atomgit.com/bottles"
 # - https://github.com/Homebrew/install/blob/HEAD/install.sh
 # - Library/Homebrew/os/mac.rb (latest_sdk_version)
 # - Library/Homebrew/os/mac/xcode.rb (latest_version), (minimum_version)
-# - Library/Homebrew/os/mac/xcode.rb (detect_version_from_clang_version), (latest_clang_version)
+# - Library/Homebrew/os/mac/xcode.rb (latest_clang_version)
 # and, if needed:
 # - MacOSVersion::RELEASES
 HOMEBREW_MACOS_NEWEST_UNSUPPORTED="28"

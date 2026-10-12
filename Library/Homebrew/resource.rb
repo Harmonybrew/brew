@@ -44,12 +44,13 @@ class Resource
   sig { returns(T.nilable(String)) }
   attr_accessor :name
 
-  sig { params(name: T.nilable(String), block: T.nilable(T.proc.bind(Resource).void)).void }
-  def initialize(name = nil, &block)
+  sig { params(name: T.nilable(String), test: T::Boolean, block: T.nilable(T.proc.bind(Resource).void)).void }
+  def initialize(name = nil, test: false, &block)
     super()
     # Generally ensure this is synced with `initialize_dup` and `freeze`
     # (excluding simple objects like integers & booleans, weak refs like `owner` or permafrozen objects)
     @name = name
+    @test = test
     @source_modified_time = T.let(nil, T.nilable(Time))
     @patches = T.let([], T::Array[T.any(EmbeddedPatch, ExternalPatch)])
     @owner = T.let(nil, T.nilable(Owner))
@@ -58,6 +59,12 @@ class Resource
     @insecure = T.let(false, T::Boolean)
     instance_eval(&block) if block
   end
+
+  # Whether this resource is only needed for formula tests.
+  #
+  # @api public
+  sig { returns(T::Boolean) }
+  def test? = @test
 
   sig { override.params(other: T.any(Resource, Downloadable)).void }
   def initialize_dup(other)
@@ -167,7 +174,15 @@ class Resource
         else
           downloader.source_modified_time
         end
-        source_modified_time_path&.write(source_modified_time.to_i.to_s) unless staged
+        if source_modified_time_path && !staged
+          source_modified_time_path.write(source_modified_time.to_i.to_s)
+          # Don't dirty the git tree for git clones, which some builds embed in their version.
+          git_dir = staging_path/".git"
+          if git_dir.directory? && !git_dir.symlink?
+            (git_dir/"info").mkpath
+            (git_dir/"info/exclude").open("a") { |file| file.puts source_modified_time_path.basename }
+          end
+        end
         @source_modified_time = source_modified_time.freeze
         apply_patches unless staged
         if block

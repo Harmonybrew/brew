@@ -27,6 +27,55 @@ RSpec.describe Homebrew::Cleanup do
     FileUtils.rm_rf HOMEBREW_LIBRARY/"Homebrew"
   end
 
+  describe "#cleanup_lockfiles" do
+    it "preserves active locks" do
+      lock_file.open(File::RDWR) do |file|
+        file.flock(File::LOCK_EX | File::LOCK_NB)
+
+        cleanup.cleanup_lockfiles
+
+        expect(lock_file).to exist
+      end
+    end
+
+    it "skips a lock replaced by a symlink before it is opened" do
+      allow(lock_file).to receive(:readable?) do
+        lock_file.unlink
+        lock_file.make_symlink(ds_store)
+        true
+      end
+
+      cleanup.cleanup_lockfiles(lock_file)
+
+      expect(lock_file).to be_a_symlink
+    end
+
+    it "preserves a replacement lock acquired after opening the original" do
+      allow(lock_file).to receive(:open).and_wrap_original do |original, *args, &block|
+        original.call(*args) do |file|
+          lock_file.unlink
+          original.call(File::RDWR | File::CREAT) do |replacement|
+            replacement.flock(File::LOCK_EX | File::LOCK_NB)
+            block.call(file)
+          end
+        end
+      end
+
+      cleanup.cleanup_lockfiles(lock_file)
+
+      expect(lock_file).to exist
+    end
+
+    it "ignores lock files deleted before they are opened" do
+      allow(lock_file).to receive(:readable?) do
+        lock_file.unlink
+        true
+      end
+
+      expect { cleanup.cleanup_lockfiles(lock_file) }.not_to raise_error
+    end
+  end
+
   describe "::install_formula_clean!" do
     it "does not report a formula when nothing was cleaned" do
       formula = Testball.new
@@ -162,11 +211,14 @@ RSpec.describe Homebrew::Cleanup do
     end
 
     it "doesn't remove the lock file if it is locked" do
-      lock_file.open(File::RDWR | File::CREAT).flock(File::LOCK_EX | File::LOCK_NB)
+      lock_file.open(File::RDWR | File::CREAT) do |file|
+        file.flock(File::LOCK_EX | File::LOCK_NB)
+        GC.start
 
-      cleanup.clean!
+        cleanup.clean!
 
-      expect(lock_file).to exist
+        expect(lock_file).to exist
+      end
     end
 
     it "cleans up unreferenced downloads once, however many formulae are installed" do
@@ -409,6 +461,32 @@ RSpec.describe Homebrew::Cleanup do
     end
   end
 
+  describe "#cleanup_temp_staging" do
+    it "removes leftover staged cask downloads" do
+      staged_path = HOMEBREW_TEMP_CASKROOM/"local-caffeine/1.2.3"
+      staged_path.mkpath
+      FileUtils.ln_s staged_path, "#{staged_path}.staged"
+
+      cleanup.cleanup_temp_staging
+
+      expect(HOMEBREW_TEMP_CASKROOM/"local-caffeine").not_to exist
+    end
+
+    it "warns and continues when a leftover cannot be removed" do
+      read_only = HOMEBREW_TEMP_CASKROOM/"a-read-only/1.0/App.app/Contents"
+      (read_only/"file").dirname.mkpath
+      FileUtils.touch read_only/"file"
+      read_only.chmod 0555
+      removable = HOMEBREW_TEMP_CASKROOM/"b-removable/1.0"
+      removable.mkpath
+
+      expect { cleanup.cleanup_temp_staging }.to output(/Permission denied/).to_stderr
+      expect(HOMEBREW_TEMP_CASKROOM/"b-removable").not_to exist
+    ensure
+      read_only&.chmod 0755
+    end
+  end
+
   describe "#cleanup_cask", :cask do
     before do
       Cask::Cache.path.mkpath
@@ -475,6 +553,23 @@ RSpec.describe Homebrew::Cleanup do
         cleanup.cleanup_cask(cask)
 
         expect(download).to exist
+      end
+
+      it "removes downloads when the cask has no version on the current system" do
+        cask = instance_double(Cask::Cask,
+                               token:             "macos-only",
+                               version:           nil,
+                               installed_version: nil,
+                               url:               nil,
+                               caskroom_path:     Cask::Caskroom.path/"macos-only")
+        download = Cask::Cache.path/"#{cask.token}--1.0.AppImage"
+
+        allow(Cask::CaskLoader).to receive(:load).with(cask.token, warn: false).and_return(cask)
+        FileUtils.touch download
+
+        cleanup.cleanup_cask(cask)
+
+        expect(download).not_to exist
       end
     end
 

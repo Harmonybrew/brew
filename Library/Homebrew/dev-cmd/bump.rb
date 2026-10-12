@@ -6,6 +6,7 @@ require "abstract_command"
 require "bump_version_parser"
 require "livecheck/livecheck"
 require "release_cooldown"
+require "semver"
 require "utils/curl"
 require "utils/repology"
 require "utils/atomgit"
@@ -249,12 +250,52 @@ module Homebrew
           end
         end
 
-        arch_options.each do |arch|
-          SimulateSystem.with(arch:) do
-            version_key = is_cask_with_blocks ? arch : :general
+        # Only resolve every platform for casks that already resolve to one version per operating system.
+        # Casks with a shared version resolve versions by architecture only.
+        platform_specific = false
+        system_options = arch_options.map do |arch|
+          [nil, arch, is_cask_with_blocks ? arch : :general]
+        end
+        if formula_or_cask.is_a?(Cask::Cask) && formula_or_cask.on_os_blocks_exist?
+          sourcefile_path = formula_or_cask.sourcefile_path
+          raise "unexpected nil sourcefile_path" unless sourcefile_path
 
+          current_os = Homebrew::SimulateSystem.current_os
+          macos = if MacOSVersion::SYMBOLS.include?(current_os)
+            current_os
+          else
+            MacOSVersion.new(HOMEBREW_MACOS_NEWEST_SUPPORTED).to_sym
+          end
+          systems = { macos:, linux: :linux }
+          detected_versions = {}
+          loaded_cask = Cask::CaskLoader.load(sourcefile_path)
+          detected_system_options = BumpVersionParser::VERSION_PLATFORMS.filter_map do |version_type, (system, arch)|
+            os = systems.fetch(system)
+            tag = Utils::Bottles::Tag.new(system: os, arch:)
+            loaded_cask.refresh_for_tag(tag) do
+              next if tag.macos? && !loaded_cask.supports_macos?
+              next if tag.linux? && !loaded_cask.supports_linux?
+
+              supported_archs = loaded_cask.depends_on.arch&.filter_map { |dep| dep[:type] }&.uniq
+              next if supported_archs.present? && supported_archs.exclude?(arch)
+              next unless loaded_cask.version
+
+              detected_versions[version_type] = Version.new(loaded_cask.version)
+              [os, arch, version_type]
+            end
+          end
+          macos_versions = detected_versions.values_at(:arm, :intel).compact.uniq
+          linux_versions = detected_versions.values_at(:linux_arm, :linux_intel).compact.uniq
+          if macos_versions.one? && linux_versions.one? && macos_versions != linux_versions
+            platform_specific = true
+            system_options = detected_system_options
+          end
+        end
+
+        system_options.each do |os, arch, version_key|
+          SimulateSystem.with(os:, arch:) do
             # We reload the formula/cask here to ensure we're getting the
-            # correct version for the current arch
+            # correct version for the current platform
             if formula_or_cask.is_a?(Formula)
               loaded_formula_or_cask = formula_or_cask
               stable = loaded_formula_or_cask.stable
@@ -301,11 +342,22 @@ module Homebrew
           end
         end
 
+        # Collapse identical platform results to `general`
+        # only when every platform returned a result.
+        if platform_specific
+          new_version_values = new_versions.values.compact
+          if new_version_values.size == system_options.size && new_version_values.uniq.one?
+            new_versions = { general: new_version_values.first }
+          end
+          cooldown_skipped_version_values = cooldown_skipped_versions.values
+          if cooldown_skipped_version_values.size == system_options.size && cooldown_skipped_version_values.uniq.one?
+            cooldown_skipped_versions = { general: cooldown_skipped_version_values.first }
+          end
         # Consolidate into a single general version when only one architecture
         # was simulated (e.g. `depends_on arch:` restricts to a single arch) or
         # when the arm and intel versions are identical, as happens with casks
         # where only the checksums differ.
-        if is_cask_with_blocks && arch_options.length == 1
+        elsif is_cask_with_blocks && arch_options.length == 1
           single_arch = arch_options[0]
           current_versions = { general: current_versions[single_arch] }
           new_versions = { general: new_versions[single_arch] }
@@ -323,14 +375,18 @@ module Homebrew
           end
         end
 
-        current_version = BumpVersionParser.new(general: current_versions[:general],
-                                                arm:     current_versions[:arm],
-                                                intel:   current_versions[:intel])
+        current_version = BumpVersionParser.new(general:     current_versions[:general],
+                                                arm:         current_versions[:arm],
+                                                intel:       current_versions[:intel],
+                                                linux_arm:   current_versions[:linux_arm],
+                                                linux_intel: current_versions[:linux_intel])
 
         begin
-          new_version = BumpVersionParser.new(general: new_versions[:general],
-                                              arm:     new_versions[:arm],
-                                              intel:   new_versions[:intel])
+          new_version = BumpVersionParser.new(general:     new_versions[:general],
+                                              arm:         new_versions[:arm],
+                                              intel:       new_versions[:intel],
+                                              linux_arm:   new_versions[:linux_arm],
+                                              linux_intel: new_versions[:linux_intel])
         rescue
           # When livecheck fails, we fail gracefully. Otherwise VersionParser
           # will raise a usage error
@@ -340,7 +396,9 @@ module Homebrew
         compare_versions(current_version, new_version, formula_or_cask) =>
           { multiple_versions:, newer_than_upstream: }
         if !multiple_versions[:current] && deprecated[:general].nil?
-          deprecated = { general: deprecated[:arm] || deprecated[:intel] || false }
+          deprecated = { general: deprecated[:arm] || deprecated[:intel] ||
+                                  deprecated[:linux_arm] || deprecated[:linux_intel] ||
+                                  false }
         end
 
         # Collect resource version info for formulae with resources that have explicit livecheck blocks
@@ -364,6 +422,14 @@ module Homebrew
                 !message?(new_version_intel) &&
                 (new_version_intel != current_version.intel)
             pull_request_version = new_version_intel.to_s
+          elsif (new_version_linux_arm = new_version.linux_arm) &&
+                !message?(new_version_linux_arm) &&
+                (new_version_linux_arm != current_version.linux_arm)
+            pull_request_version = new_version_linux_arm.to_s
+          elsif (new_version_linux_intel = new_version.linux_intel) &&
+                !message?(new_version_linux_intel) &&
+                (new_version_linux_intel != current_version.linux_intel)
+            pull_request_version = new_version_linux_intel.to_s
           elsif (new_version_general = new_version.general) &&
                 !message?(new_version_general) &&
                 (new_version_general != current_version.general)
@@ -437,7 +503,17 @@ module Homebrew
         end
 
         # Conditionally format output based on type of formula_or_cask
-        current_versions = if multiple_versions[:current]
+        current_versions = if multiple_versions[:current] &&
+                              (current_version.linux_arm || current_version.linux_intel)
+          [:arm, :intel, :linux_arm, :linux_intel].filter_map do |type|
+            version = current_version.public_send(type)
+            next unless version
+
+            "#{type.to_s.tr("_", " ")}: #{version}" \
+              "#{NEWER_THAN_UPSTREAM_MSG if newer_than_upstream[type]}" \
+              "#{" (deprecated)" if deprecated[type]}"
+          end.join("\n                          ")
+        elsif multiple_versions[:current]
           "arm:   #{current_version.arm || current_version.general}" \
             "#{NEWER_THAN_UPSTREAM_MSG if newer_than_upstream[:arm]}" \
             "#{" (deprecated)" if deprecated[:arm]}" \
@@ -451,7 +527,14 @@ module Homebrew
             "#{" (deprecated)" if deprecated[:general]}"
         end
 
-        new_versions = if multiple_versions[:new] && new_version.arm && new_version.intel
+        new_versions = if multiple_versions[:new] && (new_version.linux_arm || new_version.linux_intel)
+          [:arm, :intel, :linux_arm, :linux_intel].filter_map do |type|
+            version = new_version.public_send(type)
+            next unless version
+
+            "#{type.to_s.tr("_", " ")}: #{version}"
+          end.join("\n                          ")
+        elsif multiple_versions[:new] && new_version.arm && new_version.intel
           "arm:   #{new_version.arm}
                           intel: #{new_version.intel}"
         else
@@ -529,6 +612,8 @@ module Homebrew
         end
 
         if repology_latest.is_a?(Version) &&
+           current_version.general &&
+           new_version.general &&
            repology_latest > current_version.general &&
            repology_latest > new_version.general &&
            formula_or_cask.livecheck_defined?
@@ -597,7 +682,7 @@ module Homebrew
             end
             next if current_arch_version.blank? || new_arch_version <= current_arch_version
 
-            version_args << "--version-#{arch}=#{new_arch_version}"
+            version_args << "--version-#{arch.to_s.tr("_", "-")}=#{new_arch_version}"
           end
         elsif multiple_versions[:current]
           if (new_version_general = new_version.general) && !message?(new_version_general)
@@ -605,7 +690,7 @@ module Homebrew
               current_arch_version = current_version.public_send(arch)
               next if current_arch_version.blank? || new_version_general <= current_arch_version
 
-              version_args << "--version-#{arch}=#{new_version_general}"
+              version_args << "--version-#{arch.to_s.tr("_", "-")}=#{new_version_general}"
             end
           end
 
@@ -698,6 +783,13 @@ module Homebrew
         value.match?(LIVECHECK_MESSAGE_REGEX)
       end
 
+      sig { params(strategy: T.nilable(String), left: String, right: String).returns(T.nilable(Integer)) }
+      def compare_versions_for_strategy(strategy, left, right)
+        return Semver.compare(left, right) if strategy == "Npm"
+
+        Version.new(left) <=> Version.new(right)
+      end
+
       # Identifies the highest upstream version that has been released before
       # the cooldown interval.
       #
@@ -714,9 +806,10 @@ module Homebrew
 
         latest = Version.new(version_info[:latest]) if version_info[:latest]
         return unless latest
-        return if latest <= current
 
         strategy = T.cast(version_info.dig(:meta, :strategy), T.nilable(String))
+        return unless compare_versions_for_strategy(strategy, latest.to_s, current.to_s)&.positive?
+
         case strategy
         when "Npm"
           url = version_info.dig(:meta, :url, :strategy)&.delete_suffix("/latest")
@@ -732,17 +825,20 @@ module Homebrew
           return unless release_dates.present?
 
           current_str = current.to_s
-          current_is_prerelease = current_str.include?("-")
+          latest_str = latest.to_s
+          current_is_prerelease = Semver.prerelease?(current_str)
           cooldown_interval = (DateTime.now - Homebrew::RELEASE_COOLDOWN_DAYS)
           release_dates.sort_by { |_, date| date }.reverse_each do |version_str, date|
-            version = Version.new(version_str)
-            return version if version_str == current_str
-            next if (version > latest) || (version < current)
+            return Version.new(version_str) if version_str == current_str
 
-            # TODO: Properly handle prerelease version comparison
-            next if !current_is_prerelease && version_str.include?("-")
+            latest_comparison = compare_versions_for_strategy(strategy, version_str, latest_str)
+            next if latest_comparison.nil? || latest_comparison.positive?
 
-            return version if date < cooldown_interval
+            current_comparison = compare_versions_for_strategy(strategy, version_str, current_str)
+            next if current_comparison.nil? || current_comparison.negative?
+            next if !current_is_prerelease && Semver.prerelease?(version_str)
+
+            return Version.new(version_str) if date < cooldown_interval
           end
         when "Pypi"
           url = version_info.dig(:meta, :url, :strategy)
@@ -984,7 +1080,10 @@ module Homebrew
         if !version_info.key?(:latest_throttled)
           latest = Version.new(version_info[:latest])
           cooldown_version = version_with_cooldown(version_info, current)
-          cooldown_skipped = (latest if cooldown_version && cooldown_version < latest)
+          cooldown_skipped = if cooldown_version
+            strategy = version_info.dig(:meta, :strategy)
+            latest if compare_versions_for_strategy(strategy, cooldown_version.to_s, latest.to_s)&.negative?
+          end
           [cooldown_version || latest, cooldown_skipped]
         elsif version_info[:latest_throttled].nil?
           ["unable to get throttled versions", nil]

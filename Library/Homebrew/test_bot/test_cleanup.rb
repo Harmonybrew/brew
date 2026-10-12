@@ -37,6 +37,7 @@ module Homebrew
         paths.select!(&:exist?)
         return if paths.blank?
 
+        sudo &&= SystemCommand.sudo_available?
         if ENV["GITHUB_ACTIONS_HOMEBREW_SELF_HOSTED"].present?
           if sudo
             test "sudo", "rm", "-rf", *paths.map(&:to_s)

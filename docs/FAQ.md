@@ -79,6 +79,30 @@ Homebrew doesn't support arbitrary mixing and matching of formula versions, so e
 
 Which is usually: `~/Library/Caches/Homebrew`
 
+## How do I authenticate private Git source downloads?
+
+Prefer HTTPS source URLs and the `gh` credential helper for GitHub.
+[GitHub recommends `gh` for HTTPS authentication](https://docs.github.com/en/get-started/git-basics/caching-your-github-credentials-in-git).
+Homebrew uses your configured Git helpers and passes `HOMEBREW_GITHUB_API_TOKEN` as `GH_TOKEN` during downloads only when `gh` is on your original `PATH` and a helper is configured for the download URL:
+
+```sh
+HOMEBREW_GITHUB_API_TOKEN="$HOMEBREW_MY_TOKEN" brew fetch user/tap/formula
+```
+
+Restrict the token to the required repositories: download subprocesses receive it, but local Git inspections, builds and tests do not.
+Homebrew also supports SSH through an agent. Before downloading, check that the required key is listed, or load it:
+
+```sh
+ssh-add -l
+ssh-add ~/.ssh/id_ed25519 # If the required key is missing.
+```
+
+The following do not work for sandboxed Git downloads:
+
+* Helpers that read the macOS login keychain: the sandbox blocks keychain access to protect unrelated credentials.
+* Bare `GH_TOKEN` or arbitrary token variables: Homebrew filters the environment to limit credential exposure; select the token through `HOMEBREW_GITHUB_API_TOKEN` instead.
+* Interactive password or key-passphrase prompts: Homebrew disables them to prevent unattended downloads from hanging.
+
 ## My macOS `.app`s don’t find Homebrew utilities
 
 GUI apps on macOS don't have Homebrew's prefix in their `PATH` by default. You can fix this by running `sudo launchctl config user path "$(brew --prefix)/bin:${PATH}"` and then rebooting, as documented in `man launchctl`. Note that this sets the `launchctl` `PATH` for *all users*.
@@ -114,7 +138,7 @@ We aim to bottle everything.
 Homebrew's default prefix supports its pre-built binary packages (known as [bottles](Bottles.md)) and is used by the installer:
 
 * `/opt/homebrew` for macOS on Apple Silicon,
-* `/usr/local` for macOS on Intel, and
+* `/usr/local` for macOS on Intel (legacy, [Tier 3 support](Support-Tiers.md#tier-3)), and
 * `/home/linuxbrew/.linuxbrew` for Linux.
 
 Compatible [custom prefixes](Support-Tiers.md#custom-prefixes) can also use bottles.
@@ -125,39 +149,30 @@ The prefix `/opt/homebrew` was chosen to allow installations in `/opt/homebrew` 
 
 ## Why is the default installation prefix `/home/linuxbrew/.linuxbrew` on Linux?
 
-The prefix `/home/linuxbrew/.linuxbrew` was chosen to avoid writing to system-owned directories after installation while still allowing most precompiled binaries (bottles) to be used. Homebrew is designed for single-user installations rather than shared role accounts. See [Support Tiers](Support-Tiers.md#unsupported) for unsupported multi-user environments.
+The prefix `/home/linuxbrew/.linuxbrew` was chosen to avoid writing to system-owned directories after installation while still allowing most precompiled binaries (bottles) to be used.
+Homebrew is designed for one owning account, which can be a [dedicated account](Installation.md#running-as-the-homebrew-owner).
+See [Support Tiers](Support-Tiers.md#unsupported) for unsupported multi-user environments.
 
 ## Why does Homebrew say sudo is bad?
 
-__tl;dr__ Sudo is dangerous, and you installed TextMate.app without sudo anyway.
-
-Homebrew refuses to work using sudo.
-
-Use `sudo` only with software that you trust.
-Even when you trust Homebrew itself, a source build can run large upstream build scripts that have not received a security review from Homebrew.
-Running those scripts as `root` would allow them to modify or upload files anywhere permitted by the operating system.
-Some build scripts have attempted to modify `/usr` even when configured with another installation prefix.
-
-We use the macOS sandbox to stop this but this doesn't work when run as the `root` user (which also has read and write access to almost everything on the system).
-The sandbox is part of Homebrew's wider [Software Supply Chain Security](Homebrew-Security-and-Supply-Chain.md) measures.
-
-Did you `chown root /Applications/TextMate.app`? Probably not. So is it that important to `chown root wget`?
-
-Note: Homebrew is primarily designed for single-user use and does not work well in multi-user configurations.
+Homebrew runs formula builds and installations as the owning account because upstream build scripts should not have unrestricted system access.
+Some casks and system services need elevated privileges; see [running without sudo](Installation.md#running-without-sudo).
 
 ## What are the default ownership and permissions used by Homebrew?
 
-First, see previous question regarding sudo.
-
-Ownership on macOS, all subdirectories and files use a forced default of `admin` user group (instead of lower default user group `staff`) and the current user that executed the installation.
+The macOS installer uses the selected account and the `admin` group for administrators, or the account's primary group otherwise.
+Casks use the managing account's effective group when it is not an administrator or sudo is disabled.
 
 Ownership on Linux, all subdirectories and files default to the current user and the user group that executed the installation.
 
-By default, permissions for Homebrew-managed directories and files are `0755 (u=rwx,g=rx,o=rx)` on both macOS and Linux. This means that only the owning user (typically the installing user) can modify or replace files within the Homebrew prefix, while all users are allowed to read and execute installed binaries.
+Installed executable files commonly use `0755 (u=rwx,g=rx,o=rx)`, allowing other accounts to read and execute them.
+The installers also make some managed directories group-writable for administrators and custom primary groups.
+For non-admin macOS accounts whose primary group is `staff`, the installers remove group and other write permissions from the prefix and cache, and Homebrew restricts its umask while preserving stricter settings.
+Check directory permissions, group membership and access control lists when provisioning a dedicated owner.
 
 When a Homebrew-installed binary is executed, it runs with the privileges of the user who launched it.
 
-Note: Homebrew is primarily designed for single-user use and does not work well in multi-user configurations.
+Use a [single owning account](Installation.md#running-as-the-homebrew-owner) to manage the installation.
 
 ## Why isn’t a particular command documented?
 

@@ -4,6 +4,19 @@
 require "dev-cmd/test-bot"
 
 RSpec.describe Homebrew::TestBot do
+  it "cleans writable paths without sudo when sudo is disabled" do
+    ENV["HOMEBREW_NO_SUDO"] = "1"
+    ENV["HOMEBREW_GITHUB_ACTIONS"] = "1"
+    ENV["GITHUB_ACTIONS_HOMEBREW_SELF_HOSTED"] = "1"
+    cleanup = Class.new(Homebrew::TestBot::TestCleanup) do
+      public :delete_or_move
+    end.new
+
+    expect(cleanup).not_to receive(:test)
+
+    cleanup.delete_or_move([mktmpdir], sudo: true)
+  end
+
   describe Homebrew::TestBot::CleanupAfter do
     # Regression test: checkout_branch_if_needed, reset_if_needed, and clean_if_needed
     # expect a String (repository path). Passing HOMEBREW_REPOSITORY (Pathname) would cause
@@ -41,6 +54,21 @@ RSpec.describe Homebrew::TestBot do
   end
 
   describe Homebrew::TestBot::CleanupBefore do
+    it "cleans all preinstalled cask records", :needs_macos do
+      stub_const("HOMEBREW_CASKROOM", Cask::Caskroom.path)
+      cleanup = described_class.new
+      (HOMEBREW_CASKROOM/"gcloud-cli").mkpath
+      (HOMEBREW_CASKROOM/"session-manager-plugin").mkpath
+      allow(cleanup).to receive(:delete_or_move)
+
+      expect(cleanup).to receive(:delete_or_move).with([
+        HOMEBREW_CASKROOM/"gcloud-cli",
+        HOMEBREW_CASKROOM/"session-manager-plugin",
+      ])
+
+      cleanup.cleanup_github_actions_hosted_runner
+    end
+
     describe "#run!" do
       it "restores trust for the tap being tested after cleanup" do
         tap = Tap.fetch("thirdparty", "foo")

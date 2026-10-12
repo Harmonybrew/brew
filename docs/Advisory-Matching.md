@@ -15,11 +15,17 @@ This applies even when the current formula is known to be affected: knowing toda
 An `introduced: "0"` boundary asserts that every earlier version is affected; it is not a marker for an unknown introduction.
 
 Automatic matching deliberately favours range accuracy over coverage.
-Unreadable or uncomparable history, disjoint affected intervals and affected and unaffected builds sharing a `pkg_version` can prevent a new record from being emitted.
+Unreadable or uncomparable history and disjoint affected intervals can prevent a new record from being emitted.
 The command warns and counts these as history-unavailable skips instead of inventing a boundary.
 This includes a historical subject whose prerelease suffix changes its `SEMVER` range state compared with its release version.
 A skip does not mean the formula is unaffected, so an ingest run can omit a currently affected formula and is not evidence of complete vulnerability coverage.
 Reviewers must establish the ranges and matching provenance together from upstream evidence and formula build history, then contribute the record manually.
+
+For a new record, a `pkg_version` shared by affected and unaffected builds is conservatively included in the affected interval, because the advisory cannot distinguish those builds by version.
+This can happen when a resource changes without a formula revision bump.
+For the same reason, a fix that shares its `pkg_version` with affected builds is recorded at the next version with only fixed builds, and a range stays unchanged while the current version also has an affected build.
+A distinct unaffected version inside the interval still requires review.
+Existing-range reconciliation and reintroduction checks retain their stricter rules for mixed builds, so reconciliation reports a record whose `introduced` version has mixed builds as an unrepresentable interval and leaves it unchanged.
 
 Current-version prerelease ambiguity produces an uncomparable review lead with no `range_state`, reduced confidence and `database_specific.review_reason: "prerelease_boundary"`.
 Ingest drops these leads and lists their IDs by reason in its run summary.
@@ -43,7 +49,13 @@ It is an unchecked authoring mode, not a way to validate a skipped candidate.
 It requires complete formula history and matching provenance, with the same result on the latest supported macOS and Linux for both ARM and Intel.
 These simulations check declared formula and resource versions; they do not rebuild historical bottles or verify installation steps.
 It can narrow an affected interval or delete a record proven never affected; it preserves other fields and updates `modified` only for a range change.
-Generated records, patch fixes, open or multiple intervals and records no longer rediscovered by current matching are left unchanged.
+Generated records, patch fixes and open or multiple intervals are left unchanged.
+For records missed by current matching, complete registry-resource evidence can supply versionless upstream queries even after a resource has been removed.
+The fresh results must reproduce the stored upstream family and range basis, and every resource identity must occur in formula history on every platform.
+Stored subject versions only reproduce the range basis; historical decisions use versions from the formula sources.
+A missing historical resource holds the record as `resource_not_found`; a stored family absent from the fresh query results is `resource_not_rediscovered`.
+Mixed, incomplete or non-resource provenance still requires current discovery.
+These fallback queries cannot create records and respect formula skips and preserved Homebrew ranges.
 When a prerelease suffix changes a subject’s `SEMVER` range state compared with its release version, `prerelease_boundary` holds the record for review.
 The command reports skip reasons and the number of matched records it did not revisit; success does not establish complete coverage.
 

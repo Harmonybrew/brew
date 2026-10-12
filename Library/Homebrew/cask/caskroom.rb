@@ -180,28 +180,36 @@ module Cask
     def self.ensure_caskroom_exists
       return if path.exist?
 
-      sudo = !path.parent.writable?
-
-      if sudo && !ENV.key?("SUDO_ASKPASS") && $stdout.tty?
+      if !path.parent.writable? && !ENV.key?("SUDO_ASKPASS") && $stdout.tty? && SystemCommand.sudo_available?
         ohai "Creating Caskroom directory: #{path}",
              "We'll set permissions properly so we won't need sudo in the future."
       end
 
-      SystemCommand.run("mkdir", args: ["-p", path], sudo:)
-      SystemCommand.run("chmod", args: ["g+rwx", path], sudo:)
-      SystemCommand.run("chown", args: [User.current.to_s, path], sudo:)
+      SystemCommand.run("mkdir", args: ["-p", path], sudo: nil)
+      mode = "g+rwx"
+      mode = "go-w" if expected_caskroom_group == shared_caskroom_group || expected_caskroom_group.match?(/\A\d+\z/)
+      SystemCommand.run("chmod", args: [mode, path], sudo: nil)
+      SystemCommand.run("chown", args: [User.current.to_s, path], sudo: nil)
 
-      chgrp_path(path, sudo) unless caskroom_group_correct?(path)
+      chgrp_path(path, nil) unless caskroom_group_correct?(path)
     end
 
-    sig { params(path: Pathname, sudo: T::Boolean).void }
+    sig { returns(T.nilable(String)) }
+    def self.shared_caskroom_group
+      "staff"
+    end
+
+    sig { params(path: Pathname, sudo: T.nilable(T::Boolean)).void }
     def self.chgrp_path(path, sudo)
       SystemCommand.run("chgrp", args: [expected_caskroom_group, path], sudo:)
     end
 
     sig { params(path: Pathname).returns(T::Boolean) }
     def self.caskroom_group_correct?(path)
-      group = Etc.getgrnam(expected_caskroom_group)
+      group = expected_caskroom_group
+      return path.stat.gid == group.to_i if group.match?(/\A\d+\z/)
+
+      group = Etc.getgrnam(group)
       return false if group.nil?
 
       path.stat.gid == group.gid
@@ -216,7 +224,13 @@ module Cask
 
     sig { returns(String) }
     def self.expected_caskroom_group
-      "admin"
+      if !Homebrew::EnvConfig.no_sudo? && (group = Etc.getgrnam("admin")) && Process.groups.include?(group.gid)
+        return "admin"
+      end
+
+      Etc.getgrgid(Process.egid)&.name || Process.egid.to_s
+    rescue ArgumentError
+      Process.egid.to_s
     end
 
     # Get all installed casks.
