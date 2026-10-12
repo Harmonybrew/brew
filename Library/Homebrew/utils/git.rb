@@ -134,19 +134,45 @@ module Utils
       Utils.popen_read(git, "-C", repository, "diff", "--name-only", "--no-relative", base_ref).split("\n")
     end
 
+    # Extract commit ID using `git get-tar-commit-id`.
+    #
+    # The file can be an uncompressed .tar or gzip-compressed .tar.gz.
+    sig { params(file: T.any(Pathname, String)).returns(T.nilable(String)) }
+    def self.get_tar_commit_id(file)
+      file = Pathname(file)
+      return unless file.file?
+      return unless file.readable?
+
+      # `git get-tar-commit-id` is documented to only read the first 1024 bytes.
+      # See https://git-scm.com/docs/git-get-tar-commit-id
+      headersize = 1024
+      filename = file.basename.to_s
+      header = if filename.end_with?(".tar.gz", ".tgz")
+        Utils.popen_read("gunzip", "-c", "-q", "--", file) { |io| io.read(headersize) }
+      elsif filename.end_with?(".tar")
+        file.binread(headersize)
+      end
+      return if header.nil? || header.size < headersize
+
+      commit = Utils.popen_write(git, "get-tar-commit-id") { |io| io.write(header) }
+      return unless $CHILD_STATUS.success?
+
+      commit.chomp.presence
+    end
+
     sig { void }
     def self.ensure_installed!
       return if available?
 
-      # we cannot install brewed git if homebrew/core is unavailable.
-      if CoreTap.instance.installed?
+      # Keep Git bootstrapping in sync with cmd/update.sh.
+      if CoreTap.instance.installed? || !Homebrew::EnvConfig.no_install_from_api?
         begin
           # Otherwise `git` will be installed from source in tests that need it. This is slow
           # and will also likely fail due to `OS::Linux` and `OS::Mac` being undefined.
           raise "Refusing to install Git on a generic OS." if ENV["HOMEBREW_TEST_GENERIC_OS"]
 
           require "formula"
-          Formula["git"].ensure_installed!(executable: "git")
+          Formula["git"].ensure_installed!
           clear_available_cache
         rescue
           raise "Git is unavailable"

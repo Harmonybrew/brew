@@ -432,6 +432,22 @@ off)
   esac
 }
 
+_brew_as_brew_user() {
+  local cur="${COMP_WORDS[COMP_CWORD]}"
+  case "${cur}" in
+    -*)
+      __brewcomp "
+      --debug
+      --help
+      --quiet
+      --verbose
+      "
+      return
+      ;;
+    *) ;;
+  esac
+}
+
 _brew_as_console_user() {
   local cur="${COMP_WORDS[COMP_CWORD]}"
   case "${cur}" in
@@ -603,6 +619,8 @@ _brew_bump_cask_pr() {
       --version
       --version-arm
       --version-intel
+      --version-linux-arm
+      --version-linux-intel
       --write-only
       "
       return
@@ -1627,6 +1645,7 @@ _brew_fetch() {
       --os
       --quiet
       --retry
+      --test
       --verbose
       "
       return
@@ -3881,6 +3900,7 @@ _brew() {
     advisory-match) _brew_advisory_match ;;
     alias) _brew_alias ;;
     analytics) _brew_analytics ;;
+    as-brew-user) _brew_as_brew_user ;;
     as-console-user) _brew_as_console_user ;;
     audit) _brew_audit ;;
     autoremove) _brew_autoremove ;;

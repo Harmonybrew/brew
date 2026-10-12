@@ -101,7 +101,10 @@ module Homebrew
 
       sig { params(pathname: Pathname, cask: Cask::Cask, name: String).returns(T::Boolean) }
       def cask_cache_file_current?(pathname, cask, name)
-        pathname.basename.to_s.match?(/\A#{Regexp.escape(name)}--#{Regexp.escape(cask.version)}(?:\.|\z)/)
+        # Casks that only define a version inside OS-specific blocks have none on other systems.
+        return false unless (version = cask.version)
+
+        pathname.basename.to_s.match?(/\A#{Regexp.escape(name)}--#{Regexp.escape(version)}(?:\.|\z)/)
       end
 
       sig { params(pathname: Pathname, cask: Cask::Cask, name: String, scrub: T::Boolean).returns(T::Boolean) }
@@ -471,7 +474,7 @@ module Homebrew
         cleanup_empty_api_source_directories
         cleanup_bootsnap
         cleanup_logs
-        cleanup_temp_cellar
+        cleanup_temp_staging
         cleanup_reinstall_kegs
         cleanup_lockfiles
         cleanup_python_site_packages
@@ -631,11 +634,15 @@ module Homebrew
     end
 
     sig { void }
-    def cleanup_temp_cellar
-      return unless HOMEBREW_TEMP_CELLAR.directory?
+    def cleanup_temp_staging
+      [HOMEBREW_TEMP_CELLAR, HOMEBREW_TEMP_CASKROOM].each do |temp_dir|
+        next unless temp_dir.directory?
 
-      HOMEBREW_TEMP_CELLAR.each_child do |child|
-        cleanup_path(child) { FileUtils.rm_r(child) }
+        temp_dir.each_child do |child|
+          cleanup_path(child) { FileUtils.rm_r(child) }
+        rescue Errno::EACCES, Errno::ENOTEMPTY => e
+          opoo e.message
+        end
       end
     end
 
@@ -811,15 +818,14 @@ module Homebrew
       lockfiles.each do |file|
         next unless file.readable?
 
-        file.open(File::RDWR) do |lockfile|
+        file.open(File::RDWR | File::NOFOLLOW) do |lockfile|
           next unless lockfile.flock(File::LOCK_EX | File::LOCK_NB)
+          next unless File.identical?(file, lockfile)
 
-          begin
-            file.unlink
-          ensure
-            lockfile.flock(File::LOCK_UN) if file.exist?
-          end
+          file.unlink
         end
+      rescue Errno::ELOOP, Errno::ENOENT
+        next
       end
     end
 

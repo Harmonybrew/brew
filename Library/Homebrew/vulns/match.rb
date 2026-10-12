@@ -89,6 +89,13 @@ module Homebrew
         end
       end
 
+      # Stored resource provenance is a query hint, never a historical verdict.
+      class ResourceRecord < T::Struct
+        const :id, String
+        const :upstream, T::Array[String]
+        const :evidence, T::Array[Evidence]
+      end
+
       class Hit
         sig { returns(Vulnerability) }
         attr_reader :vulnerability
@@ -239,7 +246,7 @@ module Homebrew
         formulae.each_slice(BULK_CHUNK) do |chunk|
           identities = T.let({}, T::Hash[Formula, Identity])
           chunk.each do |formula|
-            next if @overrides&.skip_formula?(formula.name)
+            next if skip_formula?(formula.name)
 
             identities[formula] = identify(formula)
           end
@@ -366,6 +373,42 @@ module Homebrew
         end
 
         queries
+      end
+
+      # Rediscover stored resource subjects using fresh versionless queries.
+      # Stored versions only reproduce the candidate's range basis. The history
+      # walk must establish every version and witness each resource's identity.
+      sig { params(records: T::Array[ResourceRecord]).returns(T::Array[Hit]) }
+      def resource_advisories_for(records)
+        evidence = records.flat_map(&:evidence).uniq
+        return [] if evidence.empty?
+
+        subjects = evidence.group_by { |ev| [ev.ecosystem, ev.name] }
+        packages = subjects.keys.map { |ecosystem, name| { ecosystem:, name:, version: nil } }
+        results = OSV.query_batch(packages)
+        id_evidence = T.let({}, T::Hash[String, T::Array[Evidence]])
+        subjects.values.zip(results).each do |rows, stubs|
+          Array(stubs).each do |stub|
+            id = stub["id"]
+            next unless id.is_a?(String)
+
+            (id_evidence[id] ||= []).concat(rows)
+          end
+        end
+        prefetch_vulnerabilities(id_evidence.keys)
+        identity = Identity.new(resource_packages: [], distro_packages: {})
+        hits = dedup_by_aliases(resolve_upstream(id_evidence, identity))
+        hits.select { |hit| records.any? { |record| record.upstream.intersect?(hit.identifiers) } }
+      end
+
+      sig { params(formula_name: String, identifiers: T::Array[String]).returns(T::Boolean) }
+      def preserve_homebrew_ranges?(formula_name, identifiers)
+        !!@overrides&.preserve_homebrew_ranges?(formula_name, identifiers)
+      end
+
+      sig { params(formula_name: String).returns(T::Boolean) }
+      def skip_formula?(formula_name)
+        !!@overrides&.skip_formula?(formula_name)
       end
 
       sig { params(identity: Identity).returns(T::Array[Evidence]) }
@@ -773,20 +816,37 @@ module Homebrew
       #   candidate rather than emitting `{introduced: "0", fixed: <first>}`.
       # - `:history_unavailable` when the tap is a shallow clone, the formula
       #   has no git history or a revision cannot be loaded or compared, so the
-      #   caller can skip the candidate rather than inventing a boundary.
-      # - a `pkg_version` String when the walk hits `:affected`.
+      #   caller can skip the candidate rather than inventing a boundary. This
+      #   includes a version that moved backwards, leaving no later fixed
+      #   version above the affected one.
+      # - `:shared_fixed_version` when the current `pkg_version` also has an
+      #   affected build, so no released version is fixed yet.
+      # - a `pkg_version` String when the walk hits `:affected`. A fix that
+      #   changed a resource without a revision bump shares its version with
+      #   affected builds, which the version cannot distinguish, so the boundary
+      #   is the next version with only fixed builds.
       sig { params(formula: Formula, hit: Hit).returns(T.nilable(T.any(String, Symbol))) }
       def first_fixed_version(formula, hit)
         return unless range_status(hit, formula_name: formula.name)&.first&.fixed?
 
-        last_fixed = T.let(formula.pkg_version.to_s, String)
+        fixed_versions = T.let([formula.pkg_version], T::Array[PkgVersion])
         result = @history.walk(formula) do |old|
           aggregate = aggregate_state_at(old, hit)
+          version = old.pkg_version
           case aggregate
           when :fixed
-            last_fixed = old.pkg_version.to_s
+            fixed_versions << version if fixed_versions.last != version
             nil
-          when :affected then last_fixed
+          when :affected
+            later = fixed_versions.take_while { |fixed| fixed != version }
+            boundary = later.last
+            if boundary.nil?
+              :shared_fixed_version
+            elsif boundary > version
+              boundary.to_s
+            else
+              :history_unavailable
+            end
           when :not_applicable then :never_affected
           when nil then :history_unavailable
           else raise TypeError, "unexpected historical aggregate: #{aggregate.inspect}"
@@ -801,18 +861,29 @@ module Homebrew
       # Unlike first_fixed_version, this must visit builds before the first
       # transition, including below-introduced versions and removed resources.
       # An unresolved or protected result never supplies replacement boundaries.
-      sig { params(formula: Formula, hit: Hit).returns(ReconciledHistory) }
-      def reconcile_history(formula, hit)
-        if @overrides&.preserve_homebrew_ranges?(formula.name, hit.identifiers)
+      sig {
+        params(formula: Formula, hit: Hit, require_resource_presence: T::Boolean).returns(ReconciledHistory)
+      }
+      def reconcile_history(formula, hit, require_resource_presence: false)
+        if preserve_homebrew_ranges?(formula.name, hit.identifiers)
           return ReconciledHistory.new(state: :preserved, reasons: [])
         end
 
-        observations = [reconciliation_observation(formula, hit)]
+        unseen = require_resource_presence ? hit.evidence.select(&:resource).dup : []
+        observe = lambda do |build|
+          unseen.reject! do |ev|
+            present, version = subject_version_at(build, ev)
+            present && !version.nil?
+          end
+          reconciliation_observation(build, hit)
+        end
+        observations = [observe.call(formula)]
         result = @history.walk(formula, complete: true) do |old|
-          observations << reconciliation_observation(old, hit)
+          observations << observe.call(old)
           nil
         end
         reasons = observations.flat_map(&:reasons)
+        reasons << :resource_not_found if unseen.any?
         reasons << :history_unavailable unless result.nil?
         if @overrides&.advisory_override(formula.name, hit.identifiers)
           reasons << :upstream_override_requires_review
@@ -891,8 +962,9 @@ module Homebrew
       end
 
       # Return the earliest affected `pkg_version` for a new record. Check all
-      # history: one interval must cover every affected build and no known
-      # non-affected build, including resource changes without a revision bump.
+      # history: one interval must cover every affected version and no version
+      # with only non-affected builds. A resource change without a revision bump
+      # leaves the shared version affected if any of its builds were affected.
       # Unreadable history and unrepresentable intervals require manual review.
       sig { params(formula: Formula, hit: Hit, first_fixed: T.nilable(String)).returns(T.any(String, Symbol)) }
       def first_introduced_version(formula, hit, first_fixed: nil)
@@ -917,6 +989,8 @@ module Homebrew
 
         fixed = PkgVersion.parse(first_fixed) if first_fixed
         return :history_unavailable if fixed && affected_versions.any? { |version| version >= fixed }
+
+        unaffected_versions -= affected_versions
         if unaffected_versions.any? { |version| version >= introduced && (!fixed || version < fixed) }
           return :history_unavailable
         end
@@ -971,24 +1045,30 @@ module Homebrew
 
       sig { params(formula: Formula, hit: Hit).returns(T.nilable(Symbol)) }
       def aggregate_state_at(formula, hit)
-        results = hit.evidence.filter_map do |ev|
-          # Evidence built without a subject_version (distro queries, own-
-          # identity rows for a formula with no derivable tag) is deliberately
-          # uncheckable and must stay that way at historical revisions too;
-          # substituting the historical formula version would compare it
-          # against the distro record's distro-versioned range.
-          next if ev.subject_version.nil?
+        # Evidence built without a subject_version (distro queries, own-
+        # identity rows for a formula with no derivable tag) is deliberately
+        # uncheckable and must stay that way at historical revisions too;
+        # substituting the historical formula version would compare it
+        # against the distro record's distro-versioned range.
+        subjects = hit.evidence.reject { |ev| ev.subject_version.nil? }.group_by(&:resource)
+        results = subjects.flat_map do |_, evidence|
+          states = evidence.map do |ev|
+            present, subject = subject_version_at(formula, ev)
+            # Absence means this formula revision did not ship the vulnerable
+            # package. Treat it as fixed for boundary walking so a temporary
+            # removal can be the fix boundary while still allowing the walk to
+            # find an older affected revision.
+            next :absent unless present
+            next :unknown if subject.nil?
+            next :prerelease_boundary if evidence_prerelease_boundary?(ev, subject)
 
-          present, subject = subject_version_at(formula, ev)
-          # Absence means this formula revision did not ship the vulnerable
-          # package. Treat it as fixed for boundary walking so a temporary
-          # removal can be the fix boundary while still allowing the walk to
-          # find an older affected revision.
-          next :fixed unless present
-          next :unknown if subject.nil?
-          next :prerelease_boundary if evidence_prerelease_boundary?(ev, subject)
-
-          evidence_range_status(ev, subject)&.state || :unknown
+            evidence_range_status(ev, subject)&.state || :unknown
+          end
+          # As in `range_status`, a source that cannot be compared (such as a
+          # commit-only GIT range) does not hide a comparison of the same
+          # subject from another source. Other subjects still fail closed.
+          states -= [:unknown] if states.intersect?([:affected, :fixed, :not_applicable])
+          states.map { |state| (state == :absent) ? :fixed : state }
         end
         return if results.empty? || results.include?(:prerelease_boundary)
         return :affected if results.include?(:affected)

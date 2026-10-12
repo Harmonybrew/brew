@@ -1,6 +1,8 @@
 # typed: strict
 # frozen_string_literal: true
 
+require "test_runner_formula"
+
 module Homebrew
   module TestBot
     class FormulaeDependents < TestFormulae
@@ -217,8 +219,11 @@ module Homebrew
         installable_bottles.each do |formula_name|
           formula = Formulary.factory(formula_name)
           next if formula.latest_version_installed?
+          next unless TestRunnerFormula.new(formula).compatible_with_tag?(Utils::Bottles.tag)
 
           install_formula_from_bottle!(formula_name, testing_formulae_dependents: true, dry_run: args.dry_run?)
+        rescue FormulaUnavailableError, TapFormulaAmbiguityError => e
+          opoo e
         end
       end
 
@@ -425,6 +430,8 @@ module Homebrew
 
         unless dependent_was_previously_installed
           build_args = []
+          fetch_args = ["--retry"]
+          fetch_args << "--test" if testable_dependents.include?(dependent)
 
           fetch_formulae = dependent_dependencies.reject(&:satisfied?).map(&:name)
 
@@ -435,8 +442,10 @@ module Homebrew
             install_subversion_if_needed(required_dependent_deps, required_dependent_reqs)
 
             build_args << "--build-from-source"
+          end
 
-            test "brew", "fetch", "--build-from-source", "--retry", dependent.full_name
+          if build_from_source || testable_dependents.include?(dependent)
+            test "brew", "fetch", *build_args, *fetch_args, dependent.full_name
             return if steps.fetch(-1).failed?
           else
             fetch_formulae << dependent.full_name

@@ -129,13 +129,23 @@ Control Homebrew's anonymous aggregate user behaviour analytics. Read more at
 
 : Turn Homebrew's analytics off.
 
+### `as-brew-user` *`command`* \[*`args`* ...\]
+
+Run a Homebrew command as the owner of `HOMEBREW_PREFIX` on macOS or Linux.
+
+Uses the owner's home and a clean environment. Changing users requires
+permission to use `sudo` or an already-root process; running as the owner does
+not. When `sudo` is disabled or unavailable, root can switch users directly.
+
 ### `as-console-user` *`command`* \[*`args`* ...\]
 
 Run a Homebrew command as the active macOS console user.
 
 This is intended for MDM, Munki and Jamf workflows where `brew` is invoked as
-root but Homebrew operations should run as the logged-in console user. The
-nested command is always dispatched through `HOMEBREW_BREW_FILE`.
+root but Homebrew operations should run as the logged-in console user. Uses
+their home and a clean environment, dispatching through `HOMEBREW_BREW_FILE`.
+Use `as-brew-user` to select the prefix owner. When `sudo` is disabled or
+unavailable, root can switch users directly.
 
 ### `autoremove` \[`--dry-run`\]
 
@@ -1227,6 +1237,10 @@ binaries for *`cask`*s. For files, also print SHA-256 checksums.
 
 : Also download dependencies for any listed *`formula`*.
 
+`--test`
+
+: Also download test resources and their patches for each *`formula`*.
+
 `-s`, `--build-from-source`
 
 : Download source packages rather than a bottle.
@@ -1474,7 +1488,8 @@ upgrade *`formula`* if it is already installed but outdated.
 
 : Download and patch *`formula`*, then open a shell. This allows the user to run
   `./configure --help` and otherwise determine how to turn the software package
-  into a Homebrew package.
+  into a Homebrew package. If *`formula`* has a `fetch` block, first open a
+  shell with network access after it runs.
 
 `-g`, `--git`
 
@@ -1892,7 +1907,8 @@ for the reinstalled formulae and casks or, every 30 days, for all packages.
 
 : Download and patch *`formula`*, then open a shell. This allows the user to run
   `./configure --help` and otherwise determine how to turn the software package
-  into a Homebrew package.
+  into a Homebrew package. If *`formula`* has a `fetch` block, first open a
+  shell with network access after it runs.
 
 `--force-bottle`
 
@@ -2448,7 +2464,8 @@ for the upgraded formulae and casks or, every 30 days, for all packages.
 
 : Download and patch *`formula`*, then open a shell. This allows the user to run
   `./configure --help` and otherwise determine how to turn the software package
-  into a Homebrew package.
+  into a Homebrew package. If *`formula`* has a `fetch` block, first open a
+  shell with network access after it runs.
 
 `--force-bottle`
 
@@ -3017,11 +3034,19 @@ supplied by the user.
 
 `--version-arm`
 
-: Specify the new cask *`version`* for the ARM architecture.
+: Specify the new cask *`version`* for macOS on ARM.
 
 `--version-intel`
 
-: Specify the new cask *`version`* for the Intel architecture.
+: Specify the new cask *`version`* for macOS on Intel.
+
+`--version-linux-arm`
+
+: Specify the new cask *`version`* for Linux on ARM.
+
+`--version-linux-intel`
+
+: Specify the new cask *`version`* for Linux on Intel.
 
 `--message`
 
@@ -3218,7 +3243,7 @@ Display the source of a *`formula`* or *`cask`*.
 
 : Treat all named arguments as casks.
 
-### `contributions` \[`--user=`\] \[`--repositories=`\] \[`--quarter=`\] \[`--from=`\] \[`--to=`\] \[`--csv`\] \[`--maintainer-report-csv=`\]
+### `contributions` \[`--user=`\] \[`--repositories=`\] \[`--quarter=`\] \[`--from=`\] \[`--to=`\] \[`--csv`\] \[`--maintainer-report-csv`\]
 
 Summarise contributions to Homebrew repositories.
 
@@ -3227,7 +3252,7 @@ Summarise contributions to Homebrew repositories.
 : Specify a comma-separated list of GitHub usernames or email addresses to find
   contributions from. Omitting this flag searches Homebrew maintainers and
   requires access to the `Homebrew/maintainers` team. With
-  `--maintainer-report-csv`, only matching quarter-end Maintainers are included.
+  `--maintainer-report-csv`, only matching period-end Maintainers are included.
 
 `--repositories`
 
@@ -3268,17 +3293,20 @@ Summarise contributions to Homebrew repositories.
 
 : Print a CSV of Maintainer and Lead Maintainer activity criteria using fetched
   Git histories and GitHub's existing approved-review search for the Homebrew
-  governance quarter, for example `--maintainer-report-csv=2026-2`. Also write
-  it in the current directory as `brew-contributions-FROM-to-TO.csv`, or
+  governance quarter, for example `--maintainer-report-csv=2026-2`.
+  Alternatively, omit the value and set `--from` and `--to` for any reporting
+  period. Also write it in the current directory as
+  `brew-contributions-FROM-to-TO.csv`, or
   `brew-contributions-FROM-to-TO-USER.csv` when filtered with `--user`. Only
-  Maintainers listed at the end of that quarter are included. Review searches
-  return at most 100 results and other counts are capped at 500 per repository
-  and contribution type. Repository-scoped follow-up searches ensure role
-  activity checks remain accurate when a count is capped. Completed-period
-  GitHub searches are cached in Homebrew's cache and removed by normal cache
-  pruning. `YEAR-1` is December of the previous year through February, `YEAR-2`
-  is March through May, `YEAR-3` is June through August and `YEAR-4` is
-  September through November.
+  Maintainers listed at the end of that period are included. Activity checks use
+  the latest completed governance quarter; role recommendations use up to four
+  full quarters of reports. Review searches return at most 100 results and other
+  counts are capped at 500 per repository and contribution type.
+  Repository-scoped follow-up searches ensure role activity checks remain
+  accurate when a count is capped. Completed-period GitHub searches are cached
+  in Homebrew's cache and removed by normal cache pruning. `YEAR-1` is December
+  of the previous year through February, `YEAR-2` is March through May, `YEAR-3`
+  is June through August and `YEAR-4` is September through November.
 
 ### `create` \[*`options`*\] *`URL`*
 
@@ -4980,6 +5008,13 @@ command execution (e.g. `$(cat file)`).
 
 : If set, do not relocate bottles built for a different prefix at install time.
   Homebrew will build from source instead.
+
+`HOMEBREW_NO_SUDO`
+
+: If set, do not run commands with `sudo`(8). Automatically enabled when `sudo`
+  is missing, reports a recognised inability to elevate privileges or explicitly
+  denies access. A password requirement or an inconclusive check preserves
+  normal `sudo` behaviour.
 
 `HOMEBREW_NO_UPDATE_REPORT_NEW`
 

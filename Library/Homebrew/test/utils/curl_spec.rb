@@ -687,6 +687,23 @@ RSpec.describe "Utils::Curl" do
     it "downloads the body when `head_only` is not set" do
       expect(curl_args_for(head_only: false)).to include("--output")
     end
+
+    it "uses the last value of a header that was sent more than once" do
+      output = "HTTP/1.1 301 Moved Permanently\r\n" \
+               "Location: https://brew.sh/a\r\n" \
+               "Location: https://brew.sh/b\r\n" \
+               "\r\n" \
+               "HTTP/1.1 200 OK\r\n" \
+               "ETag: \"aaa\"\r\n" \
+               "ETag: \"bbb\"\r\n" \
+               "\r\n"
+      allow(self).to receive(:curl_output)
+        .and_return([output, "", instance_double(Process::Status, success?: false, exitstatus: 0)])
+
+      response = curl_http_content_headers_and_checksum("https://brew.sh/", head_only: true)
+      expect(response[:etag]).to eq("bbb")
+      expect(response[:final_url]).to eq("https://brew.sh/b")
+    end
   end
 
   describe "::curl_check_http_content" do
@@ -761,6 +778,86 @@ RSpec.describe "Utils::Curl" do
       record_head_only(response.merge(status_code: nil, exit_status: 28))
       expect(curl_check_http_content("https://brew.sh/", "homepage URL"))
         .to include("is not reachable")
+    end
+  end
+
+  describe "curl request deadlines" do
+    let(:url) { "https://example.com/download.zip" }
+    let(:start_time) { Time.at(1_700_000_000) }
+    let(:result) do
+      instance_double(SystemCommand::Result, success?: true, stdout: "HTTP/1.1 200 OK\r\n\r\n")
+    end
+
+    before do
+      allow(Time).to receive(:now).and_return(start_time)
+      allow(self).to receive(:curl_version).and_return(Version.new("8.10"))
+    end
+
+    context "when an unexpected EOF requires an HTTP/1.1 retry" do
+      let(:retry_time) { start_time + 2 }
+
+      before do
+        allow(self).to receive(:system_command).and_return(
+          instance_double(SystemCommand::Result, success?: false, exit_status: 56,
+                                                status: instance_double(Process::Status, exitstatus: 56)),
+        )
+        allow(self).to receive(:curl_output).with("-V") do
+          allow(Time).to receive(:now).and_return(retry_time)
+          instance_double(SystemCommand::Result, stdout: "curl 7.59.0\nFeatures: HTTP2\n")
+        end
+      end
+
+      it "passes the remaining timeout to the retry" do
+        expect(self).to receive(:system_command).with(
+          anything, hash_including(args: array_including("--http1.1"), timeout: 1)
+        ).and_return(result)
+
+        curl_with_workarounds(url, timeout: 3)
+      end
+
+      context "when the deadline has expired" do
+        let(:retry_time) { start_time + 3 }
+
+        it "raises instead of starting the retry" do
+          expect { curl_with_workarounds(url, timeout: 3) }.to raise_error(Timeout::Error)
+        end
+      end
+    end
+
+    it "shares an explicit deadline between HEAD and its GET fallback" do
+      timeouts = []
+      allow(self).to receive(:curl_output) do |*_args, **options|
+        timeouts << options[:timeout]
+        allow(Time).to receive(:now).and_return(start_time + 2)
+        result
+      end
+
+      curl_headers(url, wanted_headers: ["content-disposition"], deadline: start_time + 3)
+
+      expect(timeouts).to eq([3, 1])
+    end
+
+    it "does not start the GET fallback after the deadline" do
+      allow(self).to receive(:curl_output) do
+        allow(Time).to receive(:now).and_return(start_time + 3)
+        result
+      end
+
+      expect { curl_headers(url, wanted_headers: ["content-disposition"], deadline: start_time + 3) }
+        .to raise_error(Timeout::Error)
+    end
+
+    it "subtracts the resume probe from the download timeout" do
+      destination = mktmpdir/"download.zip"
+      destination.write("partial")
+      allow(self).to receive(:curl_headers)
+        .with(any_args, wanted_headers: ["accept-ranges"], deadline: start_time + 3) do
+          allow(Time).to receive(:now).and_return(start_time + 2)
+          { responses: [{ headers: { "accept-ranges" => "bytes" } }] }
+        end
+      expect(self).to receive(:curl).with(any_args, timeout: 1)
+
+      curl_download(url, to: destination, try_partial: true, timeout: 3)
     end
   end
 
@@ -932,6 +1029,19 @@ RSpec.describe "Utils::Curl" do
     it "returns nil when the response hash doesn't contain a location header" do
       expect(curl_response_last_location([response_hash[:ok]])).to be_nil
     end
+
+    it "uses the last location when the header was sent more than once" do
+      duplicated = {
+        status_code: "301",
+        headers:     { "location" => ["https://brew.sh/a", "/b"] },
+      }
+
+      expect(curl_response_last_location([duplicated, response_hash[:ok]])).to eq("/b")
+      expect(
+        curl_response_last_location([duplicated, response_hash[:ok]], absolutize: true,
+                                                                      base_url:   "https://brew.sh/test"),
+      ).to eq("https://brew.sh/b")
+    end
   end
 
   describe "::curl_response_follow_redirections" do
@@ -942,6 +1052,15 @@ RSpec.describe "Utils::Curl" do
           "https://brew.sh/test1/test2",
         ),
       ).to eq("https://brew.sh/test1/test2")
+    end
+
+    it "uses the last location when the header was sent more than once" do
+      expect(
+        curl_response_follow_redirections(
+          [{ status_code: "301", headers: { "location" => ["/a", "/b"] } }, response_hash[:ok]],
+          "https://brew.sh/test1/test2",
+        ),
+      ).to eq("https://brew.sh/b")
     end
 
     it "returns the URL relative to base when locations are relative" do

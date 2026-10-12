@@ -1,7 +1,7 @@
 {
   "$schema" : "https://json-schema.org/draft/2019-09/schema",
   "$id" : "http://spdx.org/rdf/terms/2.3",
-  "title" : "SPDX 2.3.1-dev",
+  "title" : "SPDX 2.3.1",
   "type" : "object",
   "properties" : {
     "$schema": {
@@ -93,6 +93,7 @@
               },
               "checksumValue" : {
                 "description" : "The checksumValue property provides a lower case hexadecimal encoded digest value produced using a specific algorithm.",
+                "pattern" : "^[0-9a-fA-F]+$",
                 "type" : "string"
               }
             },
@@ -243,6 +244,7 @@
         "properties" : {
           "SPDXID" : {
             "type" : "string",
+            "pattern" : "^SPDXRef-[a-zA-Z0-9.-]+$",
             "description" : "Uniquely identify any element in an SPDX document which may be referenced by other elements."
           },
           "annotations" : {
@@ -300,6 +302,7 @@
                 },
                 "checksumValue" : {
                   "description" : "The checksumValue property provides a lower case hexadecimal encoded digest value produced using a specific algorithm.",
+                  "pattern" : "^[0-9a-fA-F]+$",
                   "type" : "string"
                 }
               },
@@ -464,6 +467,7 @@
         "properties" : {
           "SPDXID" : {
             "type" : "string",
+            "pattern" : "^SPDXRef-[a-zA-Z0-9.-]+$",
             "description" : "Uniquely identify any element in an SPDX document which may be referenced by other elements."
           },
           "annotations" : {
@@ -524,6 +528,7 @@
                 },
                 "checksumValue" : {
                   "description" : "The checksumValue property provides a lower case hexadecimal encoded digest value produced using a specific algorithm.",
+                  "pattern" : "^[0-9a-fA-F]+$",
                   "type" : "string"
                 }
               },
@@ -602,6 +607,7 @@
         "properties" : {
           "SPDXID" : {
             "type" : "string",
+            "pattern" : "^SPDXRef-[a-zA-Z0-9.-]+$",
             "description" : "Uniquely identify any element in an SPDX document which may be referenced by other elements."
           },
           "annotations" : {

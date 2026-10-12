@@ -1,6 +1,8 @@
 # typed: strict
 # frozen_string_literal: true
 
+require "shellwords"
+
 require "utils/path"
 require "utils/popen"
 
@@ -64,10 +66,9 @@ module Utils
         FileUtils.touch "#{home}/.zshrc"
       end
 
-      term = ENV.fetch("HOMEBREW_TERM", ENV.fetch("TERM", nil))
-      with_env(TERM: term) do
-        Process.wait fork { exec preferred_path(default: "/bin/bash") }
-      end
+      Process.wait Process.spawn(
+        { "TERM" => ENV.fetch("HOMEBREW_TERM", ENV.fetch("TERM", nil)) }, preferred_path(default: "/bin/bash")
+      )
 
       return if $CHILD_STATUS.success?
       raise "Aborted due to non-zero exit status (#{$CHILD_STATUS.exitstatus})" if $CHILD_STATUS.exited?
@@ -79,11 +80,9 @@ module Utils
     # return `nil` if there's no match.
     sig { params(path: String).returns(T.nilable(Symbol)) }
     def from_path(path)
-      # we only care about the basename
-      shell_name = File.basename(path)
       # handle possible version suffix like `zsh-5.2`
-      shell_name.sub!(/-.*\z/m, "")
-      shell_name.to_sym if %w[bash csh fish ksh mksh pwsh rc sh tcsh zsh].include?(shell_name)
+      shell = File.basename(path).sub(/-.*\z/m, "").to_sym
+      shell if SHELL_PROFILE_MAP.key?(shell)
     end
 
     sig { params(default: String).returns(String) }
@@ -115,7 +114,7 @@ module Utils
       when :pwsh
         "$env:#{key} = #{pwsh_quote(value)}"
       when :rc
-        "#{key}=(#{sh_quote(value)})"
+        "#{key}=(#{pwsh_quote(value)})"
       when :csh, :tcsh
         "setenv #{key} #{csh_quote(value)};"
       else
@@ -140,26 +139,38 @@ module Utils
         return "#{ENV["HOMEBREW_ZDOTDIR"]}/.zshrc" if ENV["HOMEBREW_ZDOTDIR"].present?
       end
 
-      shell = preferred
       return "~/.zshrc" if OS.ohos?
-      return "~/.profile" if shell.nil?
 
-      SHELL_PROFILE_MAP.fetch(shell, "~/.profile")
+      SHELL_PROFILE_MAP.fetch(preferred || :sh, "~/.profile")
+    end
+
+    # Return {profile} quoted for redirection in the user's shell.
+    sig { returns(String) }
+    def profile_redirect_target
+      target = profile
+      case preferred
+      when :rc, :pwsh
+        target.start_with?("~/") ? target : pwsh_quote(target)
+      when :csh, :tcsh
+        csh_quote(target)
+      else
+        sh_quote(target)
+      end
     end
 
     sig { params(variable: String, value: String).returns(T.nilable(String)) }
     def set_variable_in_profile(variable, value)
       case preferred
       when :bash, :ksh, :mksh, :sh, :zsh, nil
-        "echo #{sh_single_quote("export #{variable}=#{sh_quote(value)}")} >> #{profile}"
+        "printf '%s\\n' #{sh_quote("export #{variable}=#{sh_quote(value)}")} >> #{profile_redirect_target}"
       when :pwsh
-        "#{pwsh_quote("$env:#{variable} = #{pwsh_quote(value)}")} >> #{profile}"
+        "#{pwsh_quote("$env:#{variable} = #{pwsh_quote(value)}")} >> #{profile_redirect_target}"
       when :rc
-        "echo #{sh_single_quote("#{variable}=(#{sh_quote(value)})")} >> #{profile}"
+        "echo #{pwsh_quote("#{variable}=(#{pwsh_quote(value)})")} >> #{profile_redirect_target}"
       when :csh, :tcsh
-        "echo #{sh_single_quote("setenv #{variable} #{csh_quote(value)}")} >> #{profile}"
+        "printf '%s\\n' #{csh_quote("setenv #{variable} #{csh_quote(value)}")} >> #{profile_redirect_target}"
       when :fish
-        "echo #{sh_single_quote("set -gx #{variable} #{sh_quote(value)}")} >> #{profile}"
+        "printf '%s\\n' #{sh_quote("set -gx #{variable} #{sh_quote(value)}")} >> #{profile_redirect_target}"
       end
     end
 
@@ -167,13 +178,13 @@ module Utils
     def prepend_path_in_profile(path)
       case preferred
       when :bash, :ksh, :mksh, :sh, :zsh, nil
-        "echo #{sh_single_quote("export PATH=#{sh_quote(path)}:$PATH")} >> #{profile}"
+        "printf '%s\\n' #{sh_quote("export PATH=#{sh_quote(path)}:$PATH")} >> #{profile_redirect_target}"
       when :pwsh
-        "#{pwsh_quote("$env:PATH = #{pwsh_quote(path)} + \":$env:PATH\"")} >> #{profile}"
+        "#{pwsh_quote("$env:PATH = #{pwsh_quote(path)} + \":$env:PATH\"")} >> #{profile_redirect_target}"
       when :rc
-        "echo #{sh_single_quote("path=(#{sh_quote(path)} $path)")} >> #{profile}"
+        "echo #{pwsh_quote("path=(#{pwsh_quote(path)} $path)")} >> #{profile_redirect_target}"
       when :csh, :tcsh
-        "echo #{sh_single_quote("setenv PATH #{csh_quote(path)}:$PATH")} >> #{profile}"
+        "printf '%s\\n' #{csh_quote("setenv PATH #{csh_quote(path)}:$PATH")} >> #{profile_redirect_target}"
       when :fish
         "fish_add_path #{sh_quote(path)}"
       end
@@ -195,32 +206,13 @@ module Utils
       T::Hash[Symbol, String],
     )
 
-    UNSAFE_SHELL_CHAR = %r{([^A-Za-z0-9_\-.,:/@~+\n])}
-
     sig { params(str: String).returns(String) }
     def csh_quote(str)
-      # Ruby's implementation of `shell_escape`.
-      str = str.to_s
-      return "''" if str.empty?
-
-      str = str.dup
-      # Anything that isn't a known safe character is padded.
-      str.gsub!(UNSAFE_SHELL_CHAR, '\\\\\\1')
       # Newlines have to be specially quoted in `csh`.
-      str.gsub!("\n", "'\\\n'")
-      str
+      sh_quote(str).gsub("'\n'", "'\\\n'")
     end
 
-    # A single-quoted string ends at the first `'`, so an embedded one has to
-    # close the string, escape the quote and reopen it. Nothing else is special
-    # inside single quotes, so one pass is enough.
-    sig { params(str: String).returns(String) }
-    def sh_single_quote(str)
-      "'#{str.gsub("'", "'\\\\''")}'"
-    end
-
-    # PowerShell single-quoted strings take a literal `'` as `''` and expand
-    # nothing else, so one pass covers `$`, `"` and backticks too.
+    # PowerShell and rc single-quoted strings escape `'` as `''`.
     sig { params(str: String).returns(String) }
     def pwsh_quote(str)
       "'#{str.gsub("'", "''")}'"
@@ -228,22 +220,14 @@ module Utils
 
     sig { params(str: String).returns(String) }
     def sh_quote(str)
-      # Ruby's implementation of `shell_escape`.
-      str = str.to_s
-      return "''" if str.empty?
-
-      str = str.dup
-      # Anything that isn't a known safe character is padded.
-      str.gsub!(UNSAFE_SHELL_CHAR, '\\\\\\1')
-      str.gsub!("\n", "'\n'")
-      str
+      # Allow tilde expansion in paths such as ~/tmp.
+      Shellwords.escape(str).gsub("\\~", "~")
     end
 
     sig { params(type: String, preferred_path: String, notice: T.nilable(String), home: String).returns(String) }
     def shell_with_prompt(type, preferred_path:, notice:, home: Dir.home)
-      preferred = from_path(preferred_path)
       path = ENV.fetch("PATH")
-      subshell = case preferred
+      subshell = case from_path(preferred_path)
       when :zsh
         zdotdir = Pathname.new(HOMEBREW_TEMP/"brew-zsh-prompt-#{Process.euid}")
         zdotdir.mkpath

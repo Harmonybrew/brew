@@ -81,14 +81,20 @@ try_exec_non_system() {
   local file="$1"
   shift
 
+  local cmd_paths=()
   local cmd_path
   while read -r cmd_path
   do
     if [[ "${cmd_path}" != "/usr/bin/${file}" ]]
     then
-      safe_exec "${cmd_path}" "$@"
+      cmd_paths+=("${cmd_path}")
     fi
   done < <(whence -a "${file}")
+
+  for cmd_path in "${cmd_paths[@]}"
+  do
+    safe_exec "${cmd_path}" "$@"
+  done
 }
 
 # SHIM_FILE="${0##*/}"

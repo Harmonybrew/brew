@@ -105,15 +105,7 @@ module Homebrew
 
         # Sort keg-only before non-keg-only formulae to avoid any needless conflicts
         # with outdated, non-keg-only versions of formulae being upgraded.
-        formulae_to_install.sort! do |a, b|
-          if !a.keg_only? && b.keg_only?
-            1
-          elsif a.keg_only? && !b.keg_only?
-            -1
-          else
-            0
-          end
-        end
+        formulae_to_install.replace(formulae_to_install.partition(&:keg_only?).flatten(1))
 
         dependency_graph = Utils::TopologicalHash.graph_package_dependencies(formulae_to_install)
         sorted = dependency_graph.tsort_with_cycles do |cycles|
@@ -354,6 +346,7 @@ module Homebrew
                build_from_source_formulae: T::Array[String], interactive: T::Boolean, keep_tmp: T::Boolean,
                debug_symbols: T::Boolean, force: T::Boolean, debug: T::Boolean, quiet: T::Boolean,
                verbose: T::Boolean, skip_formula_names: T::Array[String], cleanup: T::Boolean,
+               show_pinned_summary: T::Boolean,
                prefetched_formula_installers: T.nilable(T::Array[FormulaInstaller])).returns(T::Array[Formula])
       }
       def upgrade_dependents(deps, formulae,
@@ -371,13 +364,14 @@ module Homebrew
                              verbose: false,
                              skip_formula_names: [],
                              cleanup: true,
+                             show_pinned_summary: true,
                              prefetched_formula_installers: nil)
         return [] if deps.blank?
 
         upgradeable = deps.upgradeable.dup
         pinned      = deps.pinned
         skipped     = deps.skipped
-        if pinned.present?
+        if pinned.present? && show_pinned_summary
           plural = Utils.pluralize("dependent", pinned.count)
           opoo "Not upgrading #{pinned.count} pinned #{plural}:"
           puts(pinned.map do |f|

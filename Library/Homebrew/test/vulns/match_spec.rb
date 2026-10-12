@@ -1602,6 +1602,40 @@ RSpec.describe Homebrew::Vulns::Match do
           .to have_attributes(state: :unresolved, introduced: nil, fixed: nil, reasons: [:subject_changed])
       end
 
+      it "requires every recovered resource identity to occur in history" do
+        stub_history([["2.31.0", "1.3"], ["2.30.0", "1.2"]])
+        hit = resource_hit
+        missing = ev(:registry, ecosystem: "PyPI", name: "missing", subject_version: "1.2", resource: "missing")
+        combined = make_hit(hit.vulnerability, *hit.evidence, missing)
+
+        expect(matcher.reconcile_history(requests, combined, require_resource_presence: true))
+          .to have_attributes(state: :unresolved, reasons: [:resource_not_found])
+      end
+
+      it "witnesses a renamed resource by its source package rather than its label" do
+        stub_history([["2.30.0", "1.2", "renamed"]])
+
+        expect(matcher.reconcile_history(requests, resource_hit, require_resource_presence: true))
+          .to have_attributes(state: :never_affected, reasons: [])
+      end
+
+      it "does not use a stale stored subject version as a historical verdict" do
+        stub_history([["2.30.0", "1.0"], ["2.29.0", "0.9"]])
+        hit = resource_hit
+        evidence = hit.evidence.fetch(0).to_h.merge(subject_version: "99.0")
+        stale = make_hit(hit.vulnerability, Homebrew::Vulns::Match::Evidence.new(**evidence))
+
+        expect(matcher.reconcile_history(requests, stale, require_resource_presence: true))
+          .to have_attributes(state: :range, introduced: "2.29.0", fixed: "2.31.0", reasons: [])
+      end
+
+      it "holds unreadable history even after witnessing a recovered resource" do
+        stub_history([["2.30.0", "1.3"], nil])
+
+        expect(matcher.reconcile_history(requests, resource_hit, require_resource_presence: true))
+          .to have_attributes(state: :unresolved, reasons: [:history_unavailable])
+      end
+
       it "still treats an absent resource as unaffected" do
         stub_history(["2.31.0", "2.30.0"])
 
@@ -1701,12 +1735,123 @@ RSpec.describe Homebrew::Vulns::Match do
         expect(matcher.first_introduced_version(current, hit)).to eq "2.0"
       end
 
-      it "rejects affected and non-affected builds sharing a pkg_version" do
+      it "includes affected and non-affected builds sharing a pkg_version" do
         stub_history(["2.31.0", "2.30.0", "2.30.0"])
         allow(matcher).to receive(:aggregate_state_at).and_return(:affected, :affected, :affected, :not_applicable)
 
         expect(matcher.first_introduced_version(requests, hit_fixed_at("2.32.0")))
-          .to eq :history_unavailable
+          .to eq "2.30.0"
+      end
+
+      context "when a bundled resource changes without a formula revision" do
+        let(:hit) do
+          make_hit(
+            vuln("id" => "CVE-1", "affected" => [
+              { "package" => { "ecosystem" => "PyPI", "name" => "certifi" },
+                "ranges"  => [{ "type" => "ECOSYSTEM", "events" => [
+                  { "introduced" => "1.0" }, { "fixed" => "1.2" }
+                ] }] },
+            ]),
+            ev(:registry, ecosystem: "PyPI", name: "certifi", subject_version: "1.2", resource: "certifi"),
+          )
+        end
+
+        it "includes a label whose resource moved into the affected range" do
+          stub_history([["2.31.0", "1.2"], ["2.30.0", "1.1"], ["2.30.0", "0.9"], ["2.29.0", "0.9"]])
+          first_fixed = matcher.first_fixed_version(requests, hit)
+
+          expect(first_fixed).to eq "2.31.0"
+          expect(matcher.first_introduced_version(requests, hit, first_fixed:)).to eq "2.30.0"
+        end
+
+        it "includes a mixed label regardless of the order of its builds" do
+          stub_history([["2.31.0", "1.2"], ["2.30.0", "1.1"], ["2.30.0", "1.2"], ["2.29.0", "0.9"]])
+          first_fixed = matcher.first_fixed_version(requests, hit)
+
+          expect(first_fixed).to eq "2.31.0"
+          expect(matcher.first_introduced_version(requests, hit, first_fixed:)).to eq "2.30.0"
+        end
+
+        it "includes a label where the affected resource was added" do
+          stub_history([["2.31.0", "1.2"], ["2.30.0", "1.1"], ["2.30.0"], ["2.29.0"]])
+
+          expect(matcher.first_introduced_version(requests, hit, first_fixed: "2.31.0")).to eq "2.30.0"
+        end
+
+        def conditional_resource_introduction(os)
+          Homebrew::SimulateSystem.with(os:, arch: :arm) do
+            current = formula("requests") do
+              T.bind(self, T.class_of(Formula))
+              url "https://files.pythonhosted.org/packages/aa/bb/cc/requests-2.30.0.tar.gz"
+              on_linux do
+                resource("certifi") { url "https://files.pythonhosted.org/packages/11/22/33/certifi-1.1.tar.gz" }
+              end
+            end
+            formulae = stub_history(["2.30.0", "2.30.0"])
+            allow(formulae.fetch(0)).to receive(:resources).and_return(current.resources)
+
+            matcher.first_introduced_version(current, hit)
+          end
+        end
+
+        it "does not invent an affected macOS build for a Linux-only resource" do
+          expect(conditional_resource_introduction(:macos)).to eq :history_unavailable
+        end
+
+        it "includes a mixed Linux label for a Linux-only resource" do
+          expect(conditional_resource_introduction(:linux)).to eq "2.30.0"
+        end
+
+        it "still holds unreadable history after a mixed label" do
+          stub_history([["2.31.0", "1.2"], ["2.30.0", "1.1"], ["2.30.0", "1.2"], nil])
+
+          expect(matcher.first_introduced_version(requests, hit, first_fixed: "2.31.0"))
+            .to eq :history_unavailable
+        end
+
+        it "still holds an uncomparable resource sharing an affected label" do
+          formulae = stub_history([["2.31.0", "1.2"], ["2.30.0", "1.1"], ["2.30.0", "1.2"]])
+          allow(formulae.fetch(2).resource("certifi")).to receive(:url)
+            .and_return("https://example.com/certifi.tar.gz")
+
+          expect(matcher.first_introduced_version(requests, hit, first_fixed: "2.31.0"))
+            .to eq :history_unavailable
+        end
+
+        it "moves a fix that shares a label with affected builds to the next version" do
+          stub_history([["2.31.0", "1.2"], ["2.30.0", "1.2"], ["2.30.0", "1.1"], ["2.29.0", "0.9"]])
+          first_fixed = matcher.first_fixed_version(requests, hit)
+
+          expect(first_fixed).to eq "2.31.0"
+          expect(matcher.first_introduced_version(requests, hit, first_fixed:)).to eq "2.30.0"
+        end
+
+        it "holds a fix while the current version also has an affected build" do
+          stub_history([["2.31.0", "1.2"], ["2.31.0", "1.1"], ["2.30.0", "1.1"]])
+
+          expect(matcher.first_fixed_version(requests, hit)).to eq :shared_fixed_version
+        end
+
+        it "holds a fix whose version had an affected build before moving backwards" do
+          stub_history([["2.31.0", "1.2"], ["2.0", "1.2"], ["2.31.0", "1.1"]])
+
+          expect(matcher.first_fixed_version(requests, hit)).to eq :shared_fixed_version
+        end
+
+        it "does not close a range below an affected version that moved backwards" do
+          stub_history([["2.31.0", "1.2"], ["2.0", "1.2"], ["2.5", "1.1"]])
+
+          expect(matcher.first_fixed_version(requests, hit)).to eq :history_unavailable
+        end
+
+        it "still holds a distinct unaffected label between affected runs" do
+          stub_history([
+            ["2.31.0", "1.2"], ["2.30.0", "1.1"], ["2.29.0", "1.2"], ["2.28.0", "1.1"], ["2.28.0", "0.9"]
+          ])
+
+          expect(matcher.first_introduced_version(requests, hit, first_fixed: "2.31.0"))
+            .to eq :history_unavailable
+        end
       end
 
       it "does not treat an affected state override as evidence of an affected historical build" do
@@ -2168,11 +2313,8 @@ RSpec.describe Homebrew::Vulns::Match do
       expect(matcher.first_fixed_version(requests, hit_fixed_at("2.28.1"))).to eq :history_unavailable
     end
 
-    it "does not let fixed evidence mask another uncheckable historical subject" do
-      previous = formula("requests") do
-        T.bind(self, T.class_of(Formula))
-        url "https://files.pythonhosted.org/packages/aa/bb/cc/requests-2.30.0.tar.gz"
-      end
+    it "ignores an uncomparable source when another source compares the same subject" do
+      stub_history(["2.31.0", "2.30.0", "2.28.1", "2.28.0"])
       hit = make_hit(
         vuln("id" => "CVE-1", "affected" => [
           { "package" => { "ecosystem" => "PyPI", "name" => "requests" },
@@ -2184,6 +2326,30 @@ RSpec.describe Homebrew::Vulns::Match do
         ]),
         ev(:registry, ecosystem: "PyPI", name: "requests", subject_version: "2.31.0"),
         ev(:git, ecosystem: "GIT", name: "https://github.com/psf/requests", subject_version: "e" * 40),
+      )
+
+      expect(matcher.first_fixed_version(requests, hit)).to eq "2.28.1"
+    end
+
+    it "does not let fixed evidence mask another uncheckable historical subject" do
+      previous = formula("requests") do
+        T.bind(self, T.class_of(Formula))
+        url "https://files.pythonhosted.org/packages/aa/bb/cc/requests-2.30.0.tar.gz"
+        resource "certifi" do
+          url "https://example.test/downloads/certifi-2024.2.2.tar.gz"
+        end
+      end
+      hit = make_hit(
+        vuln("id" => "CVE-1", "affected" => [
+          { "package" => { "ecosystem" => "PyPI", "name" => "requests" },
+            "ranges"  => [{ "type"   => "ECOSYSTEM",
+                            "events" => [{ "introduced" => "0" }, { "fixed" => "2.28.1" }] }] },
+          { "package" => { "ecosystem" => "PyPI", "name" => "certifi" },
+            "ranges"  => [{ "type"   => "ECOSYSTEM",
+                            "events" => [{ "introduced" => "0" }, { "fixed" => "2024.1.0" }] }] },
+        ]),
+        ev(:registry, ecosystem: "PyPI", name: "requests", subject_version: "2.31.0"),
+        ev(:registry, ecosystem: "PyPI", name: "certifi", subject_version: "2024.2.2", resource: "certifi"),
       )
 
       expect(matcher.aggregate_state_at(previous, hit)).to be_nil

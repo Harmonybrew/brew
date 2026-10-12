@@ -17,6 +17,140 @@ RSpec.describe Utils::AST::FormulaAST do
     RUBY
   end
 
+  describe "#remove_patches" do
+    let(:patch) do
+      <<~RUBY.chomp
+        patch do
+          url "https://github.com/example/project/commit/#{"a" * 40}.patch"
+          sha256 "#{"b" * 64}"
+        end
+      RUBY
+    end
+
+    it "preserves surrounding comments and removes only the selected HEAD patch" do
+      ast = described_class.new("class Foo < Formula\n# Keep this explanation\n" \
+                                "#{patch}\nhead do\n#{patch.sub("a" * 40, "c" * 40)}\nend\nend\n")
+      ast.remove_patches do |node|
+        [node].select { |patch_node| patch_node.source.include?("https://github.com/example/project/commit/#{"c" * 40}.patch") }
+      end
+
+      expect(ast.process).to eq("class Foo < Formula\n# Keep this explanation\n#{patch}\nhead do\nend\nend\n")
+    end
+
+    it "removes empty platform wrappers including comments inside removed patches" do
+      ast = described_class.new("class Foo < Formula\n# Patches\non_macos do\n# Platform explanation\non_arm do\n" \
+                                "#{patch.sub("patch do", "patch do\n# Patch-specific explanation")}\nend\nend\nend\n")
+      ast.remove_patches { |node| [node] }
+
+      expect(ast.process).to eq("class Foo < Formula\nend\n")
+    end
+
+    it "removes adjoining comments and redundant blank lines for adjacent and separated patches" do
+      ast = described_class.new <<~RUBY
+        class Foo < Formula
+          # Keep the dependency explanation.
+          depends_on "foo" # Keep the inline comment.
+
+          # Backport a build fix.
+          # These commits will be included in the next release.
+          patch do
+            url "https://example.com/first.patch"
+          end
+          patch do
+            url "https://example.com/second.patch"
+          end
+
+          # Backport another fix.
+          patch do
+            url "https://example.com/third.patch"
+          end
+
+          # Keep the installation explanation.
+          def install
+            bin.install "foo"
+          end
+        end
+      RUBY
+      ast.remove_patches { |node| [node] }
+
+      expect(ast.process).to eq <<~RUBY
+        class Foo < Formula
+          # Keep the dependency explanation.
+          depends_on "foo" # Keep the inline comment.
+
+          # Keep the installation explanation.
+          def install
+            bin.install "foo"
+          end
+        end
+      RUBY
+    end
+
+    it "preserves general comments separated from a patch comment by a blank line" do
+      ast = described_class.new <<~RUBY
+        class Foo < Formula
+          # These build notes also apply without the patch.
+          # Keep them when updating the formula.
+
+          # Backport a build fix.
+          patch do
+            url "https://example.com/fix.patch"
+          end
+
+          def install
+            bin.install "foo"
+          end
+        end
+      RUBY
+      ast.remove_patches { |node| [node] }
+
+      expect(ast.process).to eq <<~RUBY
+        class Foo < Formula
+          # These build notes also apply without the patch.
+          # Keep them when updating the formula.
+
+          def install
+            bin.install "foo"
+          end
+        end
+      RUBY
+    end
+
+    it "preserves an adjoining dependency's inline comment and a retained patch's comment" do
+      ast = described_class.new <<~RUBY
+        class Foo < Formula
+          depends_on "foo" # The system library is too old.
+          # Backport a build fix.
+          patch do
+            url "https://example.com/first.patch"
+          end
+          # This other fix is still needed.
+          patch do
+            url "https://example.com/second.patch"
+          end
+        end
+      RUBY
+      ast.remove_patches { |node| node.source.include?("first.patch") ? [node] : [] }
+
+      expect(ast.process).to eq <<~RUBY
+        class Foo < Formula
+          depends_on "foo" # The system library is too old.
+          # This other fix is still needed.
+          patch do
+            url "https://example.com/second.patch"
+          end
+        end
+      RUBY
+    end
+
+    it "preserves a platform wrapper containing other declarations" do
+      ast = described_class.new("class Foo < Formula\non_macos do\n# Keep\ndepends_on 'foo'\n#{patch}\nend\nend\n")
+      ast.remove_patches { |node| [node] }
+
+      expect(ast.process).to eq("class Foo < Formula\non_macos do\n# Keep\ndepends_on 'foo'\nend\nend\n")
+    end
+  end
+
   describe "#resource" do
     it "finds resource block in a formula" do
       formula_ast = described_class.new <<~RUBY

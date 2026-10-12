@@ -26,6 +26,13 @@ class GitDownloadStrategy < VCSDownloadStrategy
     @ref ||= T.let("master", T.untyped)
   end
 
+  sig { override.params(timeout: T.nilable(T.any(Float, Integer))).void }
+  def fetch(timeout: nil)
+    require "utils/git"
+    Utils::Git.ensure_installed!
+    super
+  end
+
   # Returns the most recent modified time for all files in the current working directory after stage.
   #
   # @api public
@@ -77,11 +84,42 @@ class GitDownloadStrategy < VCSDownloadStrategy
 
   private
 
+  sig { override.returns(Symbol) }
+  def fetch_home_read_exception = :git
+
+  sig { override.params(sandbox: Sandbox).void }
+  def allow_fetch_credentials(sandbox)
+    # Let Git and SSH resolve configuration, includes, URL rewrites and agent sockets.
+    sandbox.allow_network(path: "/", type: :subpath)
+  end
+
   # Read user Git config so credential helpers work for private downloads,
   # but never block on an interactive credential prompt.
   sig { override.returns(T::Hash[String, String]) }
   def env
-    { "GIT_TERMINAL_PROMPT" => "0" }
+    { "GIT_TERMINAL_PROMPT" => "0" }.tap do |env|
+      if fetching? && Sandbox.isolate_operation?
+        env["HOME"] = Dir.home(ENV.fetch("USER"))
+        env["PATH"] = PATH.new(ENV.fetch("PATH"), ORIGINAL_PATHS).to_s
+        env["SSH_ASKPASS"] = "/usr/bin/false"
+        env["SSH_ASKPASS_REQUIRE"] = "force"
+        if (socket = ENV.fetch("SSH_AUTH_SOCK", nil))
+          env["SSH_AUTH_SOCK"] = socket
+        end
+      end
+      next if !fetching? || !(token = Homebrew::EnvConfig.github_api_token) || !which("gh", ORIGINAL_PATHS)
+
+      env["PATH"] ||= PATH.new(ENV.fetch("PATH"), ORIGINAL_PATHS).to_s
+      # Resolve rewrites and helpers with the same configuration Git will use.
+      git_options = { env:, chdir: cached_location.directory? ? cached_location : HOMEBREW_CACHE,
+                      print_stderr: false }
+      remote = system_command("git", args: ["ls-remote", "--get-url", "--", url], **git_options)
+      next if !remote.success? || !remote.stdout.start_with?("https://", "http://")
+
+      helpers = system_command("git", args: ["config", "--get-urlmatch", "credential.helper", remote.stdout.chomp],
+                                      **git_options)
+      env["GH_TOKEN"] = token if helpers.success? && helpers.stdout.lines.last&.strip.present?
+    end
   end
 
   # Local, read-only repository inspections (`git --git-dir … rev-parse`/`show`)
@@ -91,7 +129,7 @@ class GitDownloadStrategy < VCSDownloadStrategy
   sig { returns(T::Hash[String, String]) }
   def local_git_env
     require "utils/git"
-    env.merge(Utils::Git.no_global_config_env)
+    env.except("GH_TOKEN").merge(Utils::Git.no_global_config_env)
   end
 
   sig { override.returns(String) }
@@ -280,6 +318,10 @@ class GitDownloadStrategy < VCSDownloadStrategy
       # Only check and fix if `.git` is a regular file, not a directory.
       dot_git = work_dir/".git"
       next unless dot_git.file?
+
+      # This Ruby write runs in the parent, outside Git's sandbox.
+      Utils::Path.ensure_child_of!(cached_location, dot_git,
+                                   message: "Git submodule metadata escapes the download directory: #{dot_git}")
 
       git_dir = dot_git.read.chomp[/^gitdir: (.*)$/, 1]
       if git_dir.nil?
