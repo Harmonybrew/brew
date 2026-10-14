@@ -270,9 +270,19 @@ module Utils
         end
 
         bundle_installed = if bundle_install_required
+          # Snapshot installed gems to roll back a partially failed `bundle install`.
+          gems_dir = File.join(Gem.dir, "gems")
+          gems_before = Dir.children(gems_dir)
           if system bundle, "install", out: :err
             true
           else
+            require "fileutils"
+            # Remove newly added gems without a specification, i.e. that failed to install.
+            (Dir.children(gems_dir) - gems_before).each do |gem|
+              next if File.exist?(File.join(Gem.dir, "specifications", "#{gem}.gemspec"))
+
+              FileUtils.rm_rf(File.join(gems_dir, gem))
+            end
             message = <<~EOS
               failed to run `#{bundle} install`!
             EOS
