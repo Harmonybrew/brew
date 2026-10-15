@@ -76,6 +76,13 @@ module OS
 
           return unless gcc_opt_prefix.readable?
 
+          # OHOS: the brewed GCC on OHOS is musl-based, so its runtime libraries
+          # must not be added to glibc's default library search path (a
+          # glibc-linked process cannot load them).  Keep using the
+          # HOMEBREW_PREFIX/lib symlinks, which musl-linked programs resolve
+          # through their runpath, even when glibc is installed.
+          glibc_installed = false if OS.ohos?
+
           if glibc_installed
             ld_so_conf_d = HOMEBREW_PREFIX/"etc/ld.so.conf.d"
             unless ld_so_conf_d.exist?
