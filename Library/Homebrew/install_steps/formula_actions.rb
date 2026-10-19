@@ -98,15 +98,16 @@ module Homebrew
         end
         locales = (locales + ["en_US.UTF-8"]).sort.uniq
         ohai "Installing locale data for #{locales.join(" ")}"
+        no_archive = OS.ohos? ? ["--no-archive"] : []
         locales.each do |locale|
           lang, charmap = locale.split(".", 2)
           next if lang.nil?
 
           if charmap.present?
             charmap = "UTF-8" if charmap == "utf8"
-            run_command context_path("bin")/"localedef", "-i", lang, "-f", charmap, locale
+            run_command context_path("bin")/"localedef", *no_archive, "-i", lang, "-f", charmap, locale
           else
-            run_command context_path("bin")/"localedef", "-i", lang, locale
+            run_command context_path("bin")/"localedef", *no_archive, "-i", lang, locale
           end
         end
 
