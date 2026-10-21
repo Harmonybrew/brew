@@ -556,6 +556,7 @@ module Homebrew
         package_types = []
         package_types << "formulae" unless args.cask?
         package_types << "casks" unless args.formula?
+        package_types = ["formulae"] if OS.ohos?
 
         ohai "Searching for similarly named #{package_types.join(" and ")}..."
 

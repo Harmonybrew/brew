@@ -762,6 +762,7 @@ module Homebrew
 
       sig { returns(T.nilable(Finding)) }
       def check_casktap_integrity
+        return if OS.ohos?
         core_cask_tap = CoreCaskTap.instance
         return unless core_cask_tap.installed?
 

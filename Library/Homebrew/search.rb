@@ -72,6 +72,7 @@ module Homebrew
           Descriptions.search(string_or_regex, search_type, cache_store).print
         end
       end
+      return if OS.ohos?
       return if !args.cask? && !both
 
       puts if both
@@ -178,6 +179,8 @@ module Homebrew
       ).returns([T::Array[String], T::Array[String]])
     }
     def self.search_names(string_or_regex, args)
+      return [search_formulae(string_or_regex), []] if OS.ohos?
+
       if !args.formula? && !args.cask? # both
         [search_formulae(string_or_regex), search_casks(string_or_regex)]
       elsif args.formula?

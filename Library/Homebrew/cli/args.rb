@@ -118,6 +118,8 @@ module Homebrew
           :formula
         elsif @table[:cask?] && !@table[:formula?]
           :cask
+        elsif OS.ohos?
+          :formula
         end
       end
 
