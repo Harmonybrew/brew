@@ -542,6 +542,10 @@ module Homebrew
           exit
         end
 
+        if OS.ohos? && @args.respond_to?(:cask?) && @args.public_send(:cask?)
+          odie "Harmonybrew does not support casks."
+        end
+
         @args
       end
 
