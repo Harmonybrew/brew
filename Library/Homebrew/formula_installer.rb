@@ -647,10 +647,10 @@ on_request: installed_on_request?, options:)
 
     build_bottle_postinstall if build_bottle?
 
-    if Homebrew::EnvConfig.ohos_bottle_binary_sign? && build_bottle? &&  formula.name != "ohos-sdk"
+    # Do not overwrite the certificate signature made by OpenAtom Foundation for ohos-sdk packages
+    if Homebrew::EnvConfig.ohos_bottle_binary_sign? && build_bottle? && !formula.name.start_with?("ohos-sdk")
       sign_ohos_bottle_binaries
     end
-
 
     opoo "Nothing was installed to #{formula.prefix}" unless formula.latest_version_installed?
     end_time = Time.now
