@@ -4,6 +4,7 @@
 require "utils/ruby"
 
 require "utils/text"
+require "utils/output"
 
 require "homebrew"
 require "cli/parser"
@@ -36,6 +37,8 @@ module Commands
     "tc"           => "typecheck",
     "x"            => "exec",
   }.freeze, T::Hash[String, String])
+  UNRESTRICTED_INTERNET_CHECK_URL = "https://www.google.com"
+  private_constant :UNRESTRICTED_INTERNET_CHECK_URL
   # This pattern is used to split descriptions at full stops. We only consider a
   # dot as a full stop if it is either followed by a whitespace or at the end of
   # the description. In this way we can prevent cutting off a sentence in the
@@ -56,6 +59,43 @@ module Commands
   sig { params(cmd: String).returns(T::Boolean) }
   def self.valid_internal_dev_cmd?(cmd)
     internal_cmd_name?(cmd) && Utils::Ruby.require?(HOMEBREW_DEV_CMD_PATH/cmd)
+  end
+
+  # Whether the current machine is a HarmonyOS PC.
+  sig { returns(T::Boolean) }
+  def self.harmonyos_pc?
+    OS.kernel_name == "HarmonyOS" || File.exist?("/usr/bin/param") || Process.euid > 20_000_000
+  end
+
+  # Whether curl can reach an endpoint outside a restricted network.
+  sig { returns(T::Boolean) }
+  def self.unrestricted_internet_available?
+    require "utils/curl"
+
+    Utils::Curl.curl_output(
+      "--fail",
+      "--location",
+      UNRESTRICTED_INTERNET_CHECK_URL,
+      connect_timeout: 5,
+      max_time:        10,
+      retries:         0,
+      show_error:      false,
+    ).success?
+  end
+
+  sig { void }
+  def self.ensure_build_operation_allowed!
+    if harmonyos_pc?
+      Utils::Output.odie "Build operations are disabled on HarmonyOS PC. Please use 'ci-runner' instead. " \
+                         "See the documentation: " \
+                         "https://atomgit.com/Harmonybrew/docs/blob/main/zh-CN/contributor/contribute-formula.md"
+    end
+
+    unless unrestricted_internet_available?
+      Utils::Output.odie "Your host cannot reach https://www.google.com with curl, so it does not have " \
+                         "unrestricted internet access. See the documentation: " \
+                         "https://atomgit.com/Harmonybrew/docs/blob/main/zh-CN/contributor/contribute-formula.md"
+    end
   end
 
   sig { params(cmd: String).returns(T::Boolean) }
