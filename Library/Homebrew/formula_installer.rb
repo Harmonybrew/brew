@@ -1169,6 +1169,7 @@ on_request: installed_on_request?, options:)
     with_env(HOMEBREW_BUILD_STAGING_PATH: staging_path, HOMEBREW_BUILD_FETCH_PHASE: nil) do
       Sandbox.run_or_fork(*build_args(formula_path), step: "building", retain_tmp:, debug: debug?) do |sandbox|
         add_build_sandbox_rules(sandbox, formula_path, log_name: "build")
+        sandbox.allow_write_ohos_data_paths
         if interactive?
           sandbox.allow_write_path(Dir.home)
         else

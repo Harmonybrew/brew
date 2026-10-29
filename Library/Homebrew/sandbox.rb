@@ -26,6 +26,10 @@ class Sandbox
   # A read-only descriptor identifies Homebrew's sandbox across exec, without trusting ENV.
   INHERITANCE_FD = 198
 
+  # OHOS data directories used by toolchain caches (e.g. Go's GOCACHE/GOTMPDIR).
+  OHOS_DATA_PATHS = %w[/data/storage/el2/base/files /data/storage/el2/base/cache].freeze
+  private_constant :OHOS_DATA_PATHS
+
   class SandboxPathFilter
     sig { returns(String) }
     attr_reader :path
@@ -596,6 +600,16 @@ class Sandbox
   def allow_write_temp_and_cache
     allow_write_system_temp
     allow_write_path HOMEBREW_CACHE
+  end
+
+  sig { void }
+  def allow_write_ohos_data_paths
+    return unless OS.ohos?
+
+    OHOS_DATA_PATHS.each do |path|
+      allow_read_if_exists path:, type: :subpath
+      allow_write_path_if_exists path
+    end
   end
 
   sig { params(network_access_allowed: T::Boolean).void }
