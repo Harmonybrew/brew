@@ -200,6 +200,7 @@ module OS
         sig { returns(T.nilable(::Homebrew::Diagnostic::Finding)) }
         def check_linux_sandbox
           return unless Homebrew::EnvConfig.sandbox_linux?
+          return if OS.harmonyos?
 
           return if OS::Linux.inside_docker? && !GitHub::Actions.env_set?
 

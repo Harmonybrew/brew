@@ -247,6 +247,7 @@ class Sandbox
       sig { returns(Symbol) }
       def compute_state
         return :config_disabled unless Homebrew::EnvConfig.sandbox_linux?
+        return :unsupported if OS.harmonyos?
 
         begin
           require "fiddle"
