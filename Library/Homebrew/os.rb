@@ -36,6 +36,14 @@ module OS
     RbConfig::CONFIG["host_os"].include? "ohos"
   end
 
+  # Check whether the current machine is a HarmonyOS PC.
+  #
+  # @api public
+  sig { returns(T::Boolean) }
+  def self.harmonyos?
+    kernel_name == "HarmonyOS"
+  end
+
   # Check whether the operating system is Linux on windows (WSL).
   #
   # @api public

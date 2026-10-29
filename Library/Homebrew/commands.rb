@@ -61,12 +61,6 @@ module Commands
     internal_cmd_name?(cmd) && Utils::Ruby.require?(HOMEBREW_DEV_CMD_PATH/cmd)
   end
 
-  # Whether the current machine is a HarmonyOS PC.
-  sig { returns(T::Boolean) }
-  def self.harmonyos_pc?
-    OS.kernel_name == "HarmonyOS" || File.exist?("/usr/bin/param") || Process.euid > 20_000_000
-  end
-
   # Whether curl can reach an endpoint outside a restricted network.
   sig { returns(T::Boolean) }
   def self.unrestricted_internet_available?
@@ -85,7 +79,7 @@ module Commands
 
   sig { void }
   def self.ensure_build_operation_allowed!
-    if harmonyos_pc?
+    if OS.harmonyos?
       Utils::Output.odie "Build operations are disabled on HarmonyOS PC. Please use 'ci-runner' instead. " \
                          "See the documentation: " \
                          "https://atomgit.com/Harmonybrew/docs/blob/main/zh-CN/contributor/contribute-formula.md"
