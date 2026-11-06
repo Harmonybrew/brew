@@ -53,7 +53,9 @@ module Stdenv
     end
 
     # Os is the default Apple uses for all its stuff so let's trust them
-    define_cflags "-Os #{SAFE_CFLAGS_FLAGS} -fno-emulated-tls"
+    cflags = "-Os #{SAFE_CFLAGS_FLAGS}"
+    cflags += " -fno-emulated-tls" if compiler.to_s.include?("clang")
+    define_cflags cflags
 
     begin
       send(compiler)
