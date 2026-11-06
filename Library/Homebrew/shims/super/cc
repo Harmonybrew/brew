@@ -308,10 +308,14 @@ class Cmd
     end
   end
 
+  def clang?
+    tool.to_s.include?("clang")
+  end
+
   def cflags
     args = []
 
-    return ["-fno-emulated-tls"] if !refurbish_args? && !configure?
+    return ["-fno-emulated-tls"] if clang? && !refurbish_args? && !configure?
 
     # Apple Clang on macOS 26 can default to arm64 on Apple Silicon even
     # when Homebrew runs under Rosetta 2, making Intel-only optimisation
@@ -329,7 +333,7 @@ class Cmd
     end
     args << "-std=#{@arg0}" if /c[89]9/.match?(@arg0)
     args << "-g" if debug_symbols?
-    args << "-fno-emulated-tls"
+    args << "-fno-emulated-tls" if clang?
     args
   end
 
