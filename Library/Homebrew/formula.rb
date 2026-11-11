@@ -3160,7 +3160,7 @@ class Formula
       "disable_args"                    => disable_args,
       "post_install_steps"              => post_install_steps,
       "post_install_defined"            => post_install_defined?,
-      "service"                         => (service.to_hash if service?),
+      "service"                         => (service.to_hash if service? && !OS.ohos?),
       "tap_git_head"                    => tap_git_head,
       "ruby_source_path"                => ruby_source_path,
       "ruby_source_checksum"            => {},

@@ -285,6 +285,7 @@ class Caveats
 
   sig { returns(T.nilable(String)) }
   def service_caveats
+    return if OS.ohos?
     return if !formula.service? && !Utils::Service.installed?(formula) && !keg&.plist_installed?
     return if formula.service? && !formula.service.command? && !Utils::Service.installed?(formula)
 
