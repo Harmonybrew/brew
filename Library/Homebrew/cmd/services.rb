@@ -35,6 +35,10 @@ module Homebrew
 
       sig { override.void }
       def run
+        if OS.ohos?
+          raise UsageError, "`brew services` is not supported on OpenHarmony."
+        end
+
         Homebrew::Cmd::Services.dispatch(args)
       end
     end
