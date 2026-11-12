@@ -166,8 +166,8 @@ module AtomGit
   def self.fetch_open_pull_requests(name, tap_remote_repo, version: nil)
     return [] if tap_remote_repo.blank?
 
-    # Bust the cache every three minutes.
-    cache_expiry = 3 * 60
+    # Bust the cache every 30 minutes.
+    cache_expiry = 30 * 60
     cache_epoch = Time.now - (Time.now.to_i % cache_expiry)
     cache_key = "#{tap_remote_repo}_#{cache_epoch.to_i}"
 
@@ -181,10 +181,12 @@ module AtomGit
         pull_requests.concat(result)
       end
       pull_requests.map do |pr|
-        pr.merge({
-          "html_url" => pr["html_url"] || "#{API_URL.gsub('/api/v5', '')}/#{tap_remote_repo}/pulls/#{pr["number"]}",
+        {
+          "number"   => pr["number"],
+          "title"    => pr["title"],
+          "html_url" => pr["html_url"],
           "state"    => pr.fetch("state", "open").downcase,
-        })
+        }
       end
     end
 
