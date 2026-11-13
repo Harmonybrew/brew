@@ -419,8 +419,8 @@ module Homebrew
               #{formula_checkboxes.join("\n")}
             EOS
           end
-
-          if new_url =~ %r{^https://github\.com/([\w-]+)/([\w-]+)/archive/refs/tags/(v?[.0-9]+)\.tar\.}
+          # don't append github release notes to pr message on ohos
+          if !OS.ohos? && new_url =~ %r{^https://github\.com/([\w-]+)/([\w-]+)/archive/refs/tags/(v?[.0-9]+)\.tar\.}
             owner = Regexp.last_match(1)
             repo = Regexp.last_match(2)
             tag = Regexp.last_match(3)
