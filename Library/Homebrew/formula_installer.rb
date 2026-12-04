@@ -647,8 +647,13 @@ on_request: installed_on_request?, options:)
 
     build_bottle_postinstall if build_bottle?
 
-    # Do not overwrite the certificate signature made by OpenAtom Foundation for ohos-sdk packages
-    if Homebrew::EnvConfig.ohos_bottle_binary_sign? && build_bottle? && !formula.name.start_with?("ohos-sdk")
+    # ohos-sdk ships signatures made by the OpenAtom Foundation. Julia signs
+    # its own executables and shared libraries in the formula and keeps the
+    # patched-lld signatures on pkgimage caches; signing the keg here would
+    # invalidate the native code checksums recorded in the matching .ji files.
+    formula_handles_signing = formula.name.start_with?("ohos-sdk") || formula.name == "julia"
+
+    if Homebrew::EnvConfig.ohos_bottle_binary_sign? && build_bottle? && !formula_handles_signing
       sign_ohos_bottle_binaries
     end
 
